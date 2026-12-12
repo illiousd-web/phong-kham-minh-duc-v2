@@ -4,7 +4,6 @@ use axum::{
     http::{HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
 };
 use serde_json::json;
 use std::{
@@ -96,9 +95,11 @@ async fn health(State(url): State<Arc<str>>) -> Response {
     }
 }
 
+mod routes;
+
 pub fn router(url: String) -> Router {
-    Router::new()
-        .route("/api/v2/health", get(health))
+    routes::registered()
+        .route_layer(middleware::from_fn(routes::require_declaration))
         .fallback(|| async { ApiError::NotFound })
         .method_not_allowed_fallback(|| async { ApiError::Method })
         .with_state(Arc::<str>::from(url))

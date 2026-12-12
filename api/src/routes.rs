@@ -1,0 +1,324 @@
+use super::*;
+use axum::{
+    body::Bytes,
+    extract::DefaultBodyLimit,
+    http::{HeaderMap, header},
+    routing::{MethodFilter, on},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
+use store::auth::{self, Error, Permission, Result, Session, User};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Endpoint {
+    Health,
+    Login,
+    Logout,
+    Current,
+    Change,
+    List,
+    Create,
+    Edit,
+    Lock,
+    Unlock,
+    Roles,
+    Reset,
+    DebtRead,
+    DebtWrite,
+    ApproveDiscount,
+}
+use Endpoint::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Access {
+    Public,
+    Required(Permission),
+}
+
+impl Endpoint {
+    // Exhaustive by construction. No default public policy for new operations.
+    fn access(self) -> Access {
+        use Permission::*;
+        match self {
+            Health | Login => Access::Public,
+            Current | Change | Logout => Access::Required(Session),
+            List | Create | Edit | Lock | Unlock | Roles | Reset => Access::Required(Admin),
+            DebtRead | DebtWrite => Access::Required(Debt),
+            ApproveDiscount => Access::Required(Discount),
+        }
+    }
+}
+
+const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (MethodFilter::GET, "health", Health),
+    (MethodFilter::POST, "login", Login),
+    (MethodFilter::POST, "logout", Logout),
+    (MethodFilter::GET, "session", Current),
+    (MethodFilter::POST, "password", Change),
+    (MethodFilter::GET, "users", List),
+    (MethodFilter::POST, "users", Create),
+    (MethodFilter::PATCH, "users", Edit),
+    (MethodFilter::POST, "users/lock", Lock),
+    (MethodFilter::POST, "users/unlock", Unlock),
+    (MethodFilter::POST, "users/roles", Roles),
+    (MethodFilter::POST, "users/reset-password", Reset),
+    (MethodFilter::GET, "debts", DebtRead),
+    (MethodFilter::POST, "debts", DebtWrite),
+    (MethodFilter::POST, "discounts/approve", ApproveDiscount),
+];
+
+// Also reject routes added directly to the router outside the registry.
+pub(super) async fn require_declaration(req: Request, next: Next) -> Response {
+    let path = req.uri().path().strip_prefix("/api/v2/");
+    let method = MethodFilter::try_from(req.method().clone()).ok();
+    if !ROUTES.iter().any(|(_, p, _)| Some(*p) == path) {
+        return failure(Error::Forbidden);
+    }
+    if !ROUTES
+        .iter()
+        .any(|(m, p, _)| Some(*p) == path && Some(*m) == method)
+    {
+        return ApiError::Method.into_response();
+    }
+    next.run(req).await
+}
+
+pub(super) fn registered() -> Router<Arc<str>> {
+    let mut router = Router::new();
+    for &(method, path, op) in ROUTES {
+        router = router.route(
+            &format!("/api/v2/{path}"),
+            on(
+                method,
+                move |state: State<Arc<str>>, headers: HeaderMap, body: Bytes| async move {
+                    if op == Health && op.access() == Access::Public {
+                        return health(state).await;
+                    }
+                    let mut response = match dispatch(&state.0, op, headers, body).await {
+                        Ok(value) => Json(value).into_response(),
+                        Err(e) => failure(e),
+                    };
+                    response
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    response
+                },
+            ),
+        );
+    }
+    router.layer(DefaultBodyLimit::max(8192))
+}
+
+fn failure(e: Error) -> Response {
+    use Error::*;
+    let (status, code, message) = match e {
+        Invalid => (
+            StatusCode::BAD_REQUEST,
+            "INVALID_INPUT",
+            "Dữ liệu không hợp lệ",
+        ),
+        Conflict => (StatusCode::CONFLICT, "CONFLICT", "Dữ liệu bị trùng"),
+        Login => (
+            StatusCode::UNAUTHORIZED,
+            "LOGIN_FAILED",
+            "Đăng nhập không thành công",
+        ),
+        Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            "INVALID_SESSION",
+            "Phiên không hợp lệ",
+        ),
+        Forbidden => (
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "Không có quyền thực hiện",
+        ),
+        NotFound => (
+            StatusCode::NOT_FOUND,
+            "USER_NOT_FOUND",
+            "Không tìm thấy người dùng",
+        ),
+        Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "Dịch vụ chưa sẵn sàng",
+        ),
+        NotImplemented => (
+            StatusCode::NOT_IMPLEMENTED,
+            "NOT_IMPLEMENTED",
+            "Chưa triển khai nghiệp vụ",
+        ),
+    };
+    (
+        status,
+        Json(json!({"code":code,"status":status.as_u16(),"message":message})),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Credentials {
+    username: String,
+    password: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewUser {
+    username: String,
+    display_name: String,
+    password: String,
+    roles: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordChange {
+    current_password: String,
+    new_password: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    id: i64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Name {
+    id: i64,
+    display_name: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assignment {
+    id: i64,
+    roles: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetPassword {
+    id: i64,
+    new_password: String,
+}
+
+fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T> {
+    serde_json::from_slice(body).map_err(|_| Error::Invalid)
+}
+
+fn profile(u: &User) -> Value {
+    json!({"id":u.id,"username":u.username,"display_name":u.display_name,"roles":u.roles,"locked":u.locked})
+}
+
+async fn dispatch(url: &str, op: Endpoint, headers: HeaderMap, body: Bytes) -> Result<Value> {
+    let permission = match op.access() {
+        Access::Public if op == Login => {
+            let c: Credentials = parse(&body)?;
+            let mut client = store::connect(url).await.map_err(|_| Error::Unavailable)?;
+            let token = auth::login(&mut client, &c.username, c.password).await?;
+            return Ok(json!({"token":token}));
+        }
+        Access::Public => return Err(Error::Forbidden),
+        Access::Required(permission) => permission,
+    };
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let token = values
+        .next()
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .ok_or(Error::Unauthorized)?;
+    if values.next().is_some() {
+        return Err(Error::Unauthorized);
+    }
+    let mut client = store::connect(url).await.map_err(|_| Error::Unavailable)?;
+    let session = Session::begin(&mut client, token, permission).await?;
+    let result = perform(&session, op, &body).await?;
+    session.commit().await?;
+    Ok(result)
+}
+
+async fn perform(session: &Session<'_>, op: Endpoint, body: &Bytes) -> Result<Value> {
+    match op {
+        Health | Login => return Err(Error::Forbidden),
+        Current => return Ok(profile(session.current().await?)),
+        Logout => session.logout().await?,
+        Change => {
+            let p: PasswordChange = parse(body)?;
+            session.change(p.current_password, p.new_password).await?;
+        }
+        List => {
+            return Ok(json!(
+                session
+                    .users()
+                    .await?
+                    .iter()
+                    .map(profile)
+                    .collect::<Vec<_>>()
+            ));
+        }
+        Create => {
+            let p: NewUser = parse(body)?;
+            let id = session
+                .create(&p.username, &p.display_name, p.password, &p.roles)
+                .await?;
+            return Ok(json!({"id":id}));
+        }
+        Edit => {
+            let p: Name = parse(body)?;
+            session.rename(p.id, &p.display_name).await?;
+        }
+        Lock | Unlock => {
+            session
+                .set_locked(parse::<Target>(body)?.id, op == Lock)
+                .await?
+        }
+        Roles => {
+            let p: Assignment = parse(body)?;
+            session.roles(p.id, &p.roles).await?;
+        }
+        Reset => {
+            let p: ResetPassword = parse(body)?;
+            session.reset(p.id, p.new_password).await?;
+        }
+        // Permission boundaries only. No financial reads or writes in K1.
+        DebtRead | DebtWrite | ApproveDiscount => return Err(Error::NotImplemented),
+    }
+    Ok(json!({"ok":true}))
+}
+
+#[test]
+fn every_route_has_an_explicit_policy() {
+    let mut keys = std::collections::HashSet::new();
+    for &(method, path, op) in ROUTES {
+        assert!(keys.insert((format!("{method:?}"), path)));
+        let expected = match path {
+            "health" | "login" => Access::Public,
+            "session" | "password" | "logout" => Access::Required(Permission::Session),
+            "debts" => Access::Required(Permission::Debt),
+            "discounts/approve" => Access::Required(Permission::Discount),
+            "users" | "users/lock" | "users/unlock" | "users/roles" | "users/reset-password" => {
+                Access::Required(Permission::Admin)
+            }
+            _ => panic!("Missing policy for {path}"),
+        };
+        assert_eq!(op.access(), expected);
+    }
+    assert_eq!(keys.len(), 15);
+}
+
+#[tokio::test]
+async fn undeclared_route_is_blocked_before_handler() {
+    use tower::ServiceExt;
+    let router = Router::new()
+        .route(
+            "/api/v2/unlisted",
+            axum::routing::get(|| async { StatusCode::OK }),
+        )
+        .route_layer(middleware::from_fn(require_declaration));
+    let req = Request::builder()
+        .uri("/api/v2/unlisted")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+}
