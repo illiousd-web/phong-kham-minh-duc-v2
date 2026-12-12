@@ -22,6 +22,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .await
         .map_err(|_| "Không kết nối được CSDL V2")?;
     match env::args().nth(1).as_deref() {
+        Some("bootstrap-admin") => {
+            use std::io::{self, IsTerminal};
+            let username = env::args().nth(2).ok_or("Thiếu tên đăng nhập")?;
+            if env::args().len() != 3
+                || store::version(&client).await.map_err(|e| e.message())? != store::LATEST
+            {
+                return Err("Kiểm tra cú pháp và chạy migrate trước".into());
+            }
+            let password = if io::stdin().is_terminal() {
+                rpassword::prompt_password("Mật khẩu quản trị: ")?
+            } else {
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                line.trim_end_matches(['\r', '\n']).to_owned()
+            };
+            store::auth::bootstrap(&mut client, &username, password)
+                .await
+                .map_err(|e| match e {
+                    store::auth::Error::Conflict => "Đã có tài khoản, từ chối khởi tạo lại",
+                    _ => "Không thể khởi tạo quản trị viên",
+                })?;
+        }
         Some("migrate") => {
             store::migrate(&mut client).await.map_err(|e| e.message())?;
             if store::version(&client).await.map_err(|e| e.message())? != store::LATEST {
@@ -32,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let current = store::version(&client).await.map_err(|e| e.message())?;
             if current != store::LATEST {
                 return Err(format!(
-                    "CSDL đang ở phiên bản {current}, yêu cầu phiên bản {}. Hãy chạy cargo run --locked -p api -- migrate trong thư mục v2 rồi khởi động lại.",
+                    "CSDL đang ở phiên bản {current}, yêu cầu phiên bản {}. Hãy chạy cargo run --locked -p api -- migrate từ gốc repo rồi khởi động lại.",
                     store::LATEST
                 ).into());
             }
@@ -40,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let listener = tokio::net::TcpListener::bind(bind(env::var("V2_BIND"))?).await?;
             axum::serve(listener, api::router(url)).await?;
         }
-        _ => return Err("Chỉ hỗ trợ lệnh migrate hoặc chạy máy chủ".into()),
+        _ => return Err("Chỉ hỗ trợ bootstrap-admin, migrate hoặc chạy máy chủ".into()),
     }
     Ok(())
 }

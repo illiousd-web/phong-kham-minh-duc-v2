@@ -1,6 +1,11 @@
 use tokio_postgres::{Client, Config, Error, GenericClient, NoTls};
 
-const STEPS: &[&str] = &[include_str!("../migrations/001.sql")];
+pub mod auth;
+
+const STEPS: &[&str] = &[
+    include_str!("../migrations/001.sql"),
+    include_str!("../migrations/002.sql"),
+];
 
 pub async fn connect(url: &str) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
     let config = url.parse::<Config>()?;
@@ -119,7 +124,7 @@ mod tests {
         );
         let mut a = connect(&url).await.unwrap();
         let mut b = connect(&url).await.unwrap();
-        a.batch_execute("DROP TABLE IF EXISTS v2.schema_migrations; DROP SCHEMA IF EXISTS v2")
+        a.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
             .await
             .unwrap();
         assert_eq!(version(&a).await.unwrap(), 0);
@@ -142,25 +147,26 @@ mod tests {
         );
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
         migrate(&mut a).await.unwrap();
-        assert_eq!(version(&a).await.unwrap(), 1);
+        assert_eq!(version(&a).await.unwrap(), LATEST);
         assert!(
             apply(
                 &mut a,
                 &[
                     STEPS[0],
-                    "INSERT INTO v2.schema_migrations VALUES (2); SELECT 1/0;"
+                    STEPS[1],
+                    "INSERT INTO v2.schema_migrations VALUES (3); SELECT 1/0;"
                 ]
             )
             .await
             .is_err()
         );
-        assert_eq!(version(&a).await.unwrap(), 1);
+        assert_eq!(version(&a).await.unwrap(), LATEST);
         assert_eq!(
             a.query("SELECT version FROM v2.schema_migrations", &[])
                 .await
                 .unwrap()
                 .len(),
-            1
+            LATEST as usize
         );
     }
 }

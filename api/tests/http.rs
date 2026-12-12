@@ -35,6 +35,11 @@ async fn request(addr: SocketAddr, line: &str, status: u16) -> (String, Value) {
 async fn postgres_health() {
     let url = std::env::var("V2_API_TEST_URL").unwrap();
     assert!(url.ends_with("/v2_api_test"));
+    let guard = store::connect(&url).await.unwrap();
+    guard
+        .query_one("SELECT pg_advisory_lock(20261212, 4)", &[])
+        .await
+        .unwrap();
     verify_startup(&url).await;
     let mut c = store::connect(&url).await.unwrap();
     store::migrate(&mut c).await.unwrap();
@@ -42,12 +47,12 @@ async fn postgres_health() {
     let (_, body) = request(addr, "GET /api/v2/health", 200).await;
     assert_eq!(
         body,
-        json!({"version":env!("CARGO_PKG_VERSION"),"database_ok":true,"migration_version":1})
+        json!({"version":env!("CARGO_PKG_VERSION"),"database_ok":true,"migration_version":store::LATEST})
     );
 
     for (n, code, message) in [
-        (3, "MIGRATION_HISTORY_INVALID", "Lịch sử migration"),
-        (2, "DATABASE_NEWER", "CSDL mới hơn"),
+        (4, "MIGRATION_HISTORY_INVALID", "Lịch sử migration"),
+        (3, "DATABASE_NEWER", "CSDL mới hơn"),
     ] {
         c.execute("INSERT INTO v2.schema_migrations VALUES ($1)", &[&n])
             .await
@@ -73,7 +78,7 @@ async fn postgres_health() {
             .unwrap();
         assert_eq!(
             rows.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(),
-            [1, n]
+            [1, 2, n]
         );
         c.execute("DELETE FROM v2.schema_migrations WHERE version=$1", &[&n])
             .await
@@ -82,7 +87,7 @@ async fn postgres_health() {
         assert_eq!(error["database_ok"], true);
         assert_eq!(
             error["migration_version"],
-            if n == 2 { json!(2) } else { Value::Null }
+            if n == 3 { json!(3) } else { Value::Null }
         );
     }
     assert_eq!(request(addr, "GET /api/v2/health", 200).await.1, body);
@@ -126,7 +131,7 @@ async fn verify_startup(url: &str) {
             .get::<_, String>(0),
         "v2_api_test"
     );
-    c.batch_execute("DROP TABLE IF EXISTS v2.schema_migrations; DROP SCHEMA IF EXISTS v2")
+    c.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
         .await
         .unwrap();
     assert_eq!(store::version(&c).await.unwrap(), 0);

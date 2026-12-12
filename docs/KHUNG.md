@@ -1,5 +1,7 @@
 # Khung V2-0A
 
+> Đây là mô tả lịch sử V2-0A. Từ [K1](XAC_THUC.md), phiên bản CSDL là 2, có xác thực và phân quyền. Cả hai bộ test API và store đều xóa schema v2 trong CSDL thử riêng.
+
 **Bản mới CHƯA thay thế bản cũ.** Bản cũ tiếp tục vận hành. Dùng kiểm kê 247 thao tác trong [tài liệu kiến trúc](../../docs/KIEN_TRUC_RUST_WINUI.md) làm đầu vào cho V2-1 và V2-1.1. Không nhập, đọc hoặc ghi dữ liệu cũ ở giai đoạn này.
 
 ## Biên crate
