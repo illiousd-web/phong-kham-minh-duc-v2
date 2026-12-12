@@ -61,8 +61,8 @@ async fn postgres_health() {
         for args in [vec![], vec!["migrate"]] {
             let result = std::process::Command::new(env!("CARGO_BIN_EXE_api"))
                 .env("V2_DATABASE_URL", &url)
-                // Invalid bind also prevents a regression from hanging this test.
-                .env("V2_BIND", "invalid")
+                // Use the already occupied loopback port to avoid hanging on regression.
+                .env("V2_BIND", addr.to_string())
                 .args(args)
                 .output()
                 .unwrap();
@@ -183,4 +183,31 @@ async fn verify_startup(url: &str) {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn rejects_non_loopback_before_database_or_listener_startup() {
+    for value in [
+        "0.0.0.0",
+        "0.0.0.0:8082",
+        "192.168.1.10",
+        "192.168.1.10:3100",
+        "203.0.113.1:8082",
+        "::",
+        "[::]:8082",
+        "[fd00::1]:8082",
+        "[::ffff:192.168.1.10]:8082",
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_api"))
+            .env_remove("V2_DATABASE_URL")
+            .env("V2_BIND", value)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{value}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("Chưa có HTTPS nên V2_BIND chỉ được phép dùng địa chỉ loopback"),
+            "{value}: {error}"
+        );
+    }
 }
