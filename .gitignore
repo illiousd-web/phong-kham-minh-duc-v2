@@ -1,1 +1,13 @@
 /target/
+clinic.env
+*.env
+*.mdbackup
+*.dump
+*.backup
+*.sql.gz
+*.key
+*.pfx
+*.p12
+backups/
+logs/
+data/
