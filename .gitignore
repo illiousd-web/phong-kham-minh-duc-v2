@@ -11,3 +11,10 @@ clinic.env
 backups/
 logs/
 data/
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.pem
+*.crt
