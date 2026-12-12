@@ -12,7 +12,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
@@ -26,15 +26,17 @@ jobs:
           V2_API_TEST_URL: postgresql://postgres@127.0.0.1:55432/v2_api_test
         run: |
           set -euo pipefail
+          options="-h 127.0.0.1 -p 55432"
           if [[ "$RUNNER_OS" == Windows ]]; then
             bin=$(ls -d "/c/Program Files/PostgreSQL"/*/bin | sort -V | tail -1)
           else
-            bin=$(pg_config --bindir)
+            bin=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)
+            options="$options -k $RUNNER_TEMP"
           fi
           export PATH="$bin:$PATH"
           db="$RUNNER_TEMP/pgdata"
           initdb -D "$db" -U postgres -A trust -E UTF8 --locale=C
-          pg_ctl -D "$db" -l "$RUNNER_TEMP/postgres.log" -o "-h 127.0.0.1 -p 55432" -w start
+          pg_ctl -D "$db" -l "$RUNNER_TEMP/postgres.log" -o "$options" -w start
           trap 'pg_ctl -D "$db" -m fast -w stop' EXIT
           createdb -h 127.0.0.1 -p 55432 -U postgres v2_store_test
           createdb -h 127.0.0.1 -p 55432 -U postgres v2_api_test
@@ -49,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           fetch-depth: 0
           persist-credentials: false

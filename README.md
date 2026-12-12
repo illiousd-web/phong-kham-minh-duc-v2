@@ -1,0 +1,10 @@
+# Phòng khám Minh Đức V2
+
+**Đang xây dựng, chưa dùng thật.** Chỉ dùng dữ liệu giả. Hiện có kiểu tiền, migration PostgreSQL và API kiểm tra sức khỏe. Chưa có xác thực, TLS, giao diện WinUI 3 hay quy trình khám chữa bệnh.
+
+Để chạy thử, làm theo [hướng dẫn môi trường Codex](docs/MOI_TRUONG_CODEX.md) từ thư mục chứa Cargo.toml. Đọc [quy tắc an toàn repo công khai](docs/AN_TOAN_REPO_PUBLIC.md) trước khi đưa bất kỳ tệp nào lên GitHub.
+
+- [Yêu cầu tối thiểu và các quyết định còn mở](docs/YEU_CAU_TOI_THIEU.md)
+- [Kiến trúc đích và bảng đối chiếu bất biến](docs/KIEN_TRUC.md)
+- [Khung V2-0A](docs/KHUNG.md) — tài liệu gốc dùng đường dẫn v2/ và có tham chiếu ngoài phần đã chép. Trong repo này, v2/ tương ứng thư mục gốc.
+- [Nguồn gốc mã và tài liệu](PROVENANCE.md)
