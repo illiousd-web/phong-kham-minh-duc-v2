@@ -1,6 +1,6 @@
 namespace MinhDuc.Core;
 
-public enum Screen { Reception, Queue, Exam, Prescription, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, MyPassword }
+public enum Screen { Reception, Queue, Exam, Prescription, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, MyPassword }
 public enum Shortcut { None, Reception, PrintPreview }
 
 /// <summary>Navigation only. The API makes all actual authorization decisions.</summary>
@@ -17,15 +17,22 @@ public static class NavigationPolicy
         Screen.Prices => roles.Contains("reception") || roles.Contains("manager") || roles.Contains("doctor"),
         Screen.Stock or Screen.DrugSales => roles.Any(r => r is "stockkeeper" or "manager" or "doctor" or "reception"),
         Screen.Accounts => roles.Contains("admin"),
+        Screen.Catalogs => roles.Any(r => r is "admin" or "manager" or "reception" or "doctor" or "lab" or "stockkeeper"),
+        Screen.ClinicProfile or Screen.Practitioners => roles.Contains("manager"),
         Screen.MyPassword => roles.Count > 0, // Any authenticated identity; not an admin operation.
         _ => false
     };
+
+    public static bool AllowsCatalog(string kind, IReadOnlyCollection<string> roles) =>
+        roles.Any(r => r is "admin" or "manager" or "reception" or "doctor" or "stockkeeper") ||
+        (roles.Contains("lab") && kind is "clinical_index" or "technical_pl01" or "technical_pl02");
 
     public static bool CanPrint(Screen screen, IReadOnlyCollection<string> roles) =>
         screen switch
         {
             Screen.Billing or Screen.DrugSales => roles.Contains("reception"),
-            Screen.Settlement or Screen.Prices or Screen.Stock or Screen.Accounts or Screen.MyPassword => false,
+            Screen.Settlement or Screen.Prices or Screen.Stock or Screen.Accounts or Screen.Catalogs
+                or Screen.ClinicProfile or Screen.Practitioners or Screen.MyPassword => false,
             _ => Allows(screen, roles)
         };
 

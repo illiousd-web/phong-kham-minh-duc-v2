@@ -80,6 +80,7 @@ async fn layout(client: &Client) -> Result<bool, String> {
                     coalesce(pg_catalog.to_regprocedure('v2.reject_record_change()')::oid,0),
                     coalesce(pg_catalog.to_regprocedure('v2.reject_audit_change()')::oid,0),
                     coalesce(pg_catalog.to_regprocedure('v2.phone_key(text)')::oid,0),
+                    coalesce(pg_catalog.to_regprocedure('v2.patient_profile(v2.patients)')::oid,0),
                     coalesce(pg_catalog.to_regprocedure('v2.clinic_now()')::oid,0),
                     coalesce(pg_catalog.to_regprocedure('v2.settlement_gate(date)')::oid,0),
                     coalesce(pg_catalog.to_regprocedure('v2.guard_settlement_write()')::oid,0),

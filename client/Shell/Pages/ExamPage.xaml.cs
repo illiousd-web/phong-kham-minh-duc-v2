@@ -200,6 +200,7 @@ public sealed partial class ExamPage : UserControl, IDisposable
 
         var patient = editor.Patient;
         var visit = editor.Visit;
+        ProfileButton.IsEnabled = !editor.Busy && !editor.NeedsReload && visit.DoctorId == api.User.Id;
         PatientName.Text = patient.FullName ?? patient.Code;
         var day = DateOnly.TryParseExact(visit.ServiceDate, "yyyy-MM-dd", CultureInfo.InvariantCulture,
             DateTimeStyles.None, out var service) ? service.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture) : "—";
@@ -266,6 +267,13 @@ public sealed partial class ExamPage : UserControl, IDisposable
     {
         await editor.LoadAsync(scope);
         FillInputs();
+    }
+
+    private async void ProfileClicked(object sender, RoutedEventArgs args)
+    {
+        if (disposed || !editor.Loaded || editor.Busy || editor.NeedsReload || dialogs.IsOpen || navigating ||
+            XamlRoot is null || editor.Visit.DoctorId != api.User.Id) return;
+        await ProfileDialog.ReadOnlyAsync(editor, dialogs, XamlRoot, scope);
     }
 
     private async void ReloadClicked(object sender, RoutedEventArgs args)

@@ -1,3 +1,4 @@
+mod catalog_cli;
 #[cfg(any(windows, test))]
 mod service;
 mod tls;
@@ -35,6 +36,9 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| catalog_cli::accepts(a)) {
+        return catalog_cli::run(&args).await;
+    }
     if args.as_slice() == ["deployment-info"] {
         println!(
             "{}",
@@ -67,7 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ) {
         return backup_cli(&args).await;
     }
-    const USAGE: &str = "Dùng backup, backup-init, backup-verify, restore, import-icd, import-drugs, tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
+    const USAGE: &str = "Dùng backup, backup-init, backup-verify, restore, import-icd, import-drugs, import-dvhc, import-ethnic, import-occupation, import-tt23, import-qd1227, tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
     let command = match args.first().map(String::as_str) {
         Some("tls-ca") if args.len() == 2 => return Ok(tls::issue::ca(args[1].as_ref())?),
         Some("tls-csr") if args.len() >= 3 => {

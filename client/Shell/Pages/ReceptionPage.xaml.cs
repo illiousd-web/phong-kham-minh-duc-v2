@@ -16,6 +16,7 @@ public sealed partial class ReceptionPage : UserControl
     private string lastQuery = "";
     private bool busy;
     private bool suppressSelection;
+    private bool editAfterCreate;
 
     public ReceptionPage(ClinicApi api, DialogGate dialogs, CancellationToken scope)
     {
@@ -52,6 +53,14 @@ public sealed partial class ReceptionPage : UserControl
         if (data.Items.Length == 0) Message("Không tìm thấy hồ sơ phù hợp.", InfoBarSeverity.Informational);
     }
 
+    private async void AdministrativeClicked(object sender, RoutedEventArgs args) => await RunAsync(async () =>
+    {
+        if (selected is not Patient patient) return;
+        var saved = await ProfileDialog.PatientAsync(api, dialogs, this, patient, scope);
+        if (saved is null) return;
+        Message("Đã lưu hồ sơ hành chính.", InfoBarSeverity.Success);
+    });
+
     private async void PatientSelected(object sender, SelectionChangedEventArgs args)
     {
         if (suppressSelection || busy || Results.SelectedItem is not ListViewItem { Tag: Patient item }) return;
@@ -72,6 +81,7 @@ public sealed partial class ReceptionPage : UserControl
 
     private async void CreateClicked(object sender, RoutedEventArgs args)
     {
+        if (!workflow.Creating && !busy) editAfterCreate = ReferenceEquals(sender, CreateAndEditButton);
         var input = new PatientInput(FullName.Text, Optional(BirthDate.Text), Optional(Phone.Text));
         await RunAsync(async () =>
         {
@@ -127,8 +137,22 @@ public sealed partial class ReceptionPage : UserControl
             suppressSelection = true;
             Results.SelectedIndex = -1;
             suppressSelection = false;
-            await SelectAsync(patient with { FullName = patient.FullName ?? input.FullName });
-            Message("Đã tạo hồ sơ. Chọn Đưa vào hàng chờ để tiếp tục.", InfoBarSeverity.Success);
+            // K3 creation is committed. A profile failure must never return to the create/retry stage.
+            var created = patient with { FullName = patient.FullName ?? input.FullName };
+            try
+            {
+                await SelectAsync(created);
+                if (editAfterCreate && !scope.IsCancellationRequested &&
+                    await ProfileDialog.PatientAsync(api, dialogs, this, created, scope) is not null)
+                    Message("Đã tạo hồ sơ và lưu thông tin hành chính.", InfoBarSeverity.Success);
+                else Message("Đã tạo hồ sơ. Chọn Hồ sơ hành chính để bổ sung hoặc Đưa vào hàng chờ để tiếp tục.",
+                    InfoBarSeverity.Success);
+            }
+            catch (Exception error) when (PageErrors.Expected(error))
+            {
+                Message("Đã tạo bệnh nhân. Không tạo lại. Mở Hồ sơ hành chính của bệnh nhân đang chọn để kiểm tra. "
+                    + PageErrors.Text(error), InfoBarSeverity.Warning);
+            }
         });
     }
 
@@ -159,8 +183,10 @@ public sealed partial class ReceptionPage : UserControl
     private void UpdateControls()
     {
         Query.IsEnabled = SearchButton.IsEnabled = Results.IsEnabled = !busy && !workflow.Admitting && !workflow.Creating;
+        AdministrativeButton.IsEnabled = SearchButton.IsEnabled && selected is not null;
         MoreButton.IsEnabled = SearchButton.IsEnabled && next is not null;
         FullName.IsEnabled = BirthDate.IsEnabled = Phone.IsEnabled = !busy && !workflow.Admitting && !workflow.Creating;
+        CreateAndEditButton.IsEnabled = !busy && !workflow.Creating && !workflow.Admitting;
         CreateButton.IsEnabled = !busy && !workflow.Admitting;
         CreateButton.Content = workflow.Creating ? "Thử lại tạo hồ sơ" : "Tạo bệnh nhân";
         AdmitButton.IsEnabled = !busy && selected is not null && !workflow.Creating;

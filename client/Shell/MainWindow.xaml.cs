@@ -26,6 +26,8 @@ public sealed partial class MainWindow : Window
     private ExamPage? examPage;
     private PrescriptionPage? prescriptionPage;
     private AccountPage? accountPage;
+    private CatalogPage? catalogPage;
+    private PracticePage? practicePage;
     private BillingPage? billingPage;
     private StockPage? stockPage;
     private DrugSalesPage? salesPage;
@@ -193,7 +195,7 @@ public sealed partial class MainWindow : Window
     {
         if (closed || changingPage || printing || dialogs.IsOpen ||
             session?.User is not Identity user || !NavigationPolicy.Allows(target, user.Roles)) return;
-        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
+        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
         changingPage = true;
         try
         {
@@ -223,6 +225,10 @@ public sealed partial class MainWindow : Window
         salesPage = null;
         settlementPage?.Dispose();
         settlementPage = null;
+        practicePage?.Dispose();
+        practicePage = null;
+        catalogPage?.Dispose();
+        catalogPage = null;
         accountPage?.Dispose();
         accountPage = null;
         screen = selected;
@@ -247,6 +253,9 @@ public sealed partial class MainWindow : Window
             Screen.Settlement or Screen.Reports => settlementPage = new SettlementPage(clinic!, dialogs,
                 selected == Screen.Reports, workspaceLifetime!.Token),
             Screen.Stock => stockPage = new StockPage(clinic!, dialogs, workspaceLifetime!.Token),
+            Screen.Catalogs => catalogPage = new CatalogPage(clinic!, workspaceLifetime!.Token),
+            Screen.ClinicProfile or Screen.Practitioners => practicePage = new PracticePage(clinic!, dialogs,
+                selected == Screen.Practitioners, workspaceLifetime!.Token),
             Screen.Accounts or Screen.MyPassword => accountPage = new AccountPage(clinic!, dialogs,
                 selected == Screen.MyPassword, workspaceLifetime!.Token, ReturnToLogin),
             _ => null
@@ -269,7 +278,7 @@ public sealed partial class MainWindow : Window
     private async void WindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         if (allowClose) return;
-        if (billingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || printing) { args.Cancel = true; return; }
+        if (billingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || printing) { args.Cancel = true; return; }
         if (examPage is null && prescriptionPage is null) return;
         if (examPage?.RequiresCloseGuard != true && prescriptionPage?.RequiresCloseGuard != true &&
             !dialogs.IsOpen && !printing) return;
@@ -289,7 +298,7 @@ public sealed partial class MainWindow : Window
 
     private async void LogoutClicked(object sender, RoutedEventArgs args)
     {
-        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true) return;
+        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true) return;
         if (examPage is not null || prescriptionPage is not null)
         {
             changingPage = true;
@@ -361,6 +370,10 @@ public sealed partial class MainWindow : Window
         salesPage = null;
         settlementPage?.Dispose();
         settlementPage = null;
+        practicePage?.Dispose();
+        practicePage = null;
+        catalogPage?.Dispose();
+        catalogPage = null;
         accountPage?.Dispose();
         accountPage = null;
         workspaceLifetime?.Cancel();
@@ -460,6 +473,8 @@ public sealed partial class MainWindow : Window
         Screen.DrugSales => session!.User!.Roles.Any(r => r is "manager" or "reception")
             ? "Bán thuốc theo đơn" : session.User.Roles.Contains("stockkeeper") ? "Thuốc trả và giá" : "Giá thuốc",
         Screen.Settlement => "Quyết toán ngày", Screen.Reports => "Báo cáo quyết toán",
+        Screen.Catalogs => "Danh mục chuẩn", Screen.ClinicProfile => "Hồ sơ phòng khám",
+        Screen.Practitioners => "Người hành nghề",
         Screen.Stock => "Kho thuốc", Screen.Accounts => "Quản trị tài khoản", Screen.MyPassword => "Đổi mật khẩu", _ => ""
     };
 }

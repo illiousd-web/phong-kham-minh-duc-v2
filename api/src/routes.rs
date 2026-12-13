@@ -11,6 +11,8 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Endpoint {
+    CatalogList,
+    CatalogVersions,
     SettlementDay,
     SettlementReports,
     AssignCashier,
@@ -45,11 +47,18 @@ enum Endpoint {
     Lock,
     Unlock,
     Roles,
+    PractitionerRead,
+    PractitionerEdit,
+    PractitionerList,
+    ClinicProfileRead,
+    ClinicProfileEdit,
     Reset,
     DebtRead,
     DebtWrite,
     ApproveDiscount,
     PatientRead,
+    AdministrativeGet,
+    AdministrativePatch,
     PatientSearch,
     PatientCreate,
     PatientEdit,
@@ -99,6 +108,7 @@ impl Endpoint {
     fn access(self) -> Access {
         use Permission::*;
         match self {
+            CatalogList | CatalogVersions => Access::Required(CatalogRead),
             SettlementDay | MatchTransfer => Access::Required(BillRead),
             Handover => Access::Required(Reception),
             AssignCashier | SettlementReports | ReturnHandover | CloseDay | CorrectReceipt => {
@@ -126,6 +136,8 @@ impl Endpoint {
             ApproveChange => Access::Required(StockApprove),
             Current | Change | Logout => Access::Required(Session),
             List | Create | Edit | Lock | Unlock | Roles | Reset => Access::Required(Admin),
+            PractitionerRead | PractitionerEdit | PractitionerList | ClinicProfileRead
+            | ClinicProfileEdit => Access::Required(ProfileManage),
             DebtRead | DebtWrite => Access::Required(Debt),
             ApproveDiscount => Access::Required(Discount),
             Prices => Access::Required(PriceRead),
@@ -136,6 +148,8 @@ impl Endpoint {
             }
             Billing(Action::Select | Action::Pay | Action::Print) => Access::Required(Reception),
             PatientRead | PatientSearch | VisitRead => Access::Required(ClinicRead),
+            AdministrativeGet => Access::Required(AdministrativeRead),
+            AdministrativePatch => Access::Required(Reception),
             QueueRead => Access::Required(ReadQueue),
             VisitCancel => Access::Required(CancelVisit),
             VisitTransfer => Access::Required(TransferVisit),
@@ -181,6 +195,8 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::POST, "stock/issue", Issue),
     (MethodFilter::POST, "stock/request", RequestChange),
     (MethodFilter::POST, "stock/approve", ApproveChange),
+    (MethodFilter::GET, "catalogs", CatalogList),
+    (MethodFilter::GET, "catalogs/versions", CatalogVersions),
     (MethodFilter::GET, "icd", Icd),
     (MethodFilter::GET, "drugs", Drugs),
     (MethodFilter::GET, "prescriptions", PrescriptionRead),
@@ -201,7 +217,22 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::POST, "users/unlock", Unlock),
     (MethodFilter::POST, "users/roles", Roles),
     (MethodFilter::POST, "users/reset-password", Reset),
+    (MethodFilter::GET, "users/practitioner", PractitionerRead),
+    (MethodFilter::PATCH, "users/practitioner", PractitionerEdit),
+    (MethodFilter::GET, "practitioners", PractitionerList),
+    (MethodFilter::GET, "clinic-profile", ClinicProfileRead),
+    (MethodFilter::PATCH, "clinic-profile", ClinicProfileEdit),
     (MethodFilter::GET, "patients", PatientRead),
+    (
+        MethodFilter::GET,
+        "patients/administrative",
+        AdministrativeGet,
+    ),
+    (
+        MethodFilter::PATCH,
+        "patients/administrative",
+        AdministrativePatch,
+    ),
     (MethodFilter::POST, "patients/search", PatientSearch),
     (MethodFilter::POST, "patients", PatientCreate),
     (MethodFilter::PATCH, "patients", PatientEdit),
@@ -304,6 +335,28 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
 fn failure(e: Error) -> Response {
     use Error::*;
     let (status, code, message) = match e {
+        Catalog { code, .. } => match code {
+            "CATALOG_STALE" => (
+                StatusCode::CONFLICT,
+                code,
+                "Danh mục hoặc nội dung đã đổi. Hãy xem trước lại bằng chính tài khoản này.",
+            ),
+            "CATALOG_DUPLICATE" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "Trùng mã hoặc tên trong danh mục. Kiểm tra dòng được đánh dấu.",
+            ),
+            "CATALOG_PARENT" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "Kiểm tra mã tỉnh đang dùng và các xã trực thuộc.",
+            ),
+            _ => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "Kiểm tra loại, nguồn và định dạng trường danh mục.",
+            ),
+        },
         SettlementNotEnded => (
             StatusCode::CONFLICT,
             "SETTLEMENT_NOT_ENDED",
@@ -407,6 +460,23 @@ fn failure(e: Error) -> Response {
             StatusCode::CONFLICT,
             "STOCK_REVERSED",
             "Không thể đảo dòng đã đảo hoặc dòng đảo",
+        ),
+        AdministrativeField(field) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_ADMINISTRATIVE_FIELD",
+            match field {
+                "patient" => "Cần gửi ít nhất một trường hành chính",
+                "emergency_phone" => "Số điện thoại liên hệ khẩn cần có 7–15 chữ số",
+                "sex" => "Chọn Nam, Nữ, Khác, Không rõ hoặc để trống",
+                "reason" => "Cần nhập lý do lưu hồ sơ phòng khám",
+                "issued_on" => "Nhập ngày cấp hợp lệ theo dạng YYYY-MM-DD",
+                "logo_path" => "Dùng đường dẫn tương đối trong thư mục logo của máy chủ",
+                "commune_code" => "Xã/phường không thuộc tỉnh đã chọn hoặc đã ngừng dùng",
+                "occupation_code" | "province_code" | "ethnicity_code" => {
+                    "Hãy chọn mã đang sử dụng trong danh mục"
+                }
+                _ => "Giá trị trường hành chính không hợp lệ",
+            },
         ),
         Field(_) => (
             StatusCode::BAD_REQUEST,
@@ -617,9 +687,16 @@ fn failure(e: Error) -> Response {
         StockStale => body["field"] = json!("version"),
         StockDuplicate => body["field"] = json!("document"),
         StockReversed => body["field"] = json!("original_id"),
+        Catalog { field, line, .. } => {
+            body["field"] = json!(field);
+            if let Some(line) = line {
+                body["line"] = json!(line);
+            }
+        }
         StockUnverified => body["field"] = json!("drug_code"),
         StockUnit => body["field"] = json!("unit"),
         StockInvalid(field) | Field(field) => body["field"] = json!(field),
+        AdministrativeField(field) => body["field"] = json!(field),
         RxOverrideReason => body["field"] = json!("override_reason"),
         RxLine { line, field, .. } => {
             body["line"] = json!(line);
@@ -729,7 +806,15 @@ async fn dispatch(
     // Fresh snapshots after waiting on K8 patient/catalog locks or the K16
     // posting fence (both ways into pending). Other Examine operations
     // retain the database isolation policy. One connection per request.
-    if matches!(op, PrescriptionSave | QueueProgress | ExamFinish) {
+    if matches!(
+        op,
+        PrescriptionSave
+            | QueueProgress
+            | ExamFinish
+            | PractitionerEdit
+            | ClinicProfileEdit
+            | AdministrativePatch
+    ) {
         client
             .batch_execute("SET default_transaction_isolation TO 'read committed'")
             .await?;
@@ -903,10 +988,21 @@ async fn perform(
             let p: Assignment = parse(body)?;
             session.roles(p.id, &p.roles).await?;
         }
+        PractitionerRead => return session.practitioner(query(uri)?).await,
+        PractitionerEdit => return session.save_practitioner(key(headers)?, parse(body)?).await,
+        PractitionerList => return session.practitioners().await,
+        ClinicProfileRead => return session.clinic_profile().await,
+        ClinicProfileEdit => {
+            return session
+                .save_clinic_profile(key(headers)?, parse(body)?)
+                .await;
+        }
         Reset => {
             let p: ResetPassword = parse(body)?;
             session.reset(p.id, p.new_password).await?;
         }
+        CatalogList => return session.catalogs(query(uri)?).await,
+        CatalogVersions => return session.catalog_versions(query(uri)?).await,
         Icd => {
             let p: IcdFilter = query(uri)?;
             return session
@@ -939,6 +1035,12 @@ async fn perform(
                 .await;
         }
         PatientRead => return session.patient(query::<Target>(uri)?.id).await,
+        AdministrativeGet => return session.administrative(query::<Target>(uri)?.id).await,
+        AdministrativePatch => {
+            return session
+                .patch_administrative(key(headers)?, parse(body)?)
+                .await;
+        }
         PatientSearch => {
             let p: Search = parse(body)?;
             return session.search(&p.q, p.after, p.limit).await;
@@ -1146,6 +1248,7 @@ fn every_route_has_an_explicit_policy() {
     for &(method, path, op) in ROUTES {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
+            "catalogs" | "catalogs/versions" => Access::Required(Permission::CatalogRead),
             "icd" | "drugs" | "prescriptions" | "exams" | "exams/finish" | "exams/corrections" => {
                 Access::Required(Permission::Examine)
             }
@@ -1185,6 +1288,10 @@ fn every_route_has_an_explicit_policy() {
                 Access::Required(Permission::ClinicRead)
             }
             "patients/search" => Access::Required(Permission::ClinicRead),
+            "patients/administrative" if method == MethodFilter::PATCH => {
+                Access::Required(Permission::Reception)
+            }
+            "patients/administrative" => Access::Required(Permission::AdministrativeRead),
             "patients/allergies" => Access::Required(Permission::Clinical),
             "visits" if method == MethodFilter::PATCH => Access::Required(Permission::CancelVisit),
             "visits/transfer" => Access::Required(Permission::TransferVisit),
@@ -1204,11 +1311,14 @@ fn every_route_has_an_explicit_policy() {
             "users" | "users/lock" | "users/unlock" | "users/roles" | "users/reset-password" => {
                 Access::Required(Permission::Admin)
             }
+            "users/practitioner" | "practitioners" | "clinic-profile" => {
+                Access::Required(Permission::ProfileManage)
+            }
             _ => panic!("Missing policy for {path}"),
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 79);
+    assert_eq!(keys.len(), 88);
 }
 
 #[tokio::test]

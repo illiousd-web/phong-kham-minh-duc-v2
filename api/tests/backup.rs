@@ -165,6 +165,28 @@ impl Fixture {
                 VALUES(3,2,456,'cash',1,'Người thu giả');
             SELECT setval('v2.bills_id_seq',89,false);
             SELECT setval('v2.patients_id_seq',77,false);
+            -- K17: all sample catalog and administrative rows are synthetic.
+            INSERT INTO v2.catalog_versions(kind,source_doc,effective_from,sha256,imported_by,row_count)
+                VALUES ('province','Văn bản giả','2030-01-01',repeat('1',64),1,1),
+                       ('commune','Văn bản giả','2030-01-01',repeat('2',64),1,1);
+            INSERT INTO v2.standard_catalog(kind,code,name,search_key,active,import_id)
+                VALUES ('province','99','Tỉnh giả','tinh gia',true,1);
+            INSERT INTO v2.standard_catalog(kind,code,name,search_key,active,import_id,parent_kind,parent_code,official_code)
+                VALUES ('commune','00017','Xã giả','xa gia',false,2,'province','99','00017');
+            INSERT INTO v2.catalog_version_items(import_id,kind,code,name,parent_code,aliases,official_code,details)
+                VALUES (2,'commune','00017','Xã giả','99','','00017','{}');
+            INSERT INTO v2.patient_administrative_history(patient_id,actor_id,before_profile,after_profile)
+                VALUES(1,1,'{}','{"province_code":"99"}');
+            UPDATE v2.patients SET administrative_version=1,province_code='99',province='Tỉnh giả lúc chọn',
+                commune_code='00017',commune='Xã giả lúc chọn',emergency_name='Liên hệ giả' WHERE id=1;
+            INSERT INTO v2.practitioner_profiles(user_id,version,print_name,professional_title,license_number,scope,issued_on,issued_at,actor_id)
+                VALUES(1,1,'BS Mẫu','Chức danh giả','GP GIA K17','Phạm vi giả','2030-01-01','Nơi cấp giả',1);
+            INSERT INTO v2.clinic_profile(version,name,reason,actor_id)
+                VALUES(1,'Phòng khám giả','Chạy thử giả',1);
+            INSERT INTO v2.audit_log(actor_id,action,catalog_import_id)
+                VALUES(1,'catalog.import',2);
+            SELECT setval('v2.catalog_versions_id_seq',75,false);
+
         "#).await.unwrap();
         self.seed_stock(url).await;
     }
@@ -464,6 +486,12 @@ impl Fixture {
             "settlement_matches",
             "settlement_closures",
             "settlement_corrections",
+            "catalog_versions",
+            "standard_catalog",
+            "catalog_version_items",
+            "patient_administrative_history",
+            "clinic_profile",
+            "practitioner_profiles",
             "audit_log",
         ] {
             hash.update(table);
@@ -490,6 +518,8 @@ impl Fixture {
             "settlement_handovers",
             "settlement_matches",
             "settlement_corrections",
+            "catalog_versions",
+            "patient_administrative_history",
             "audit_log",
         ] {
             let sql = format!("SELECT last_value,is_called FROM v2.{table}_id_seq");
@@ -807,6 +837,11 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         "settlement_matches",
         "settlement_closures",
         "settlement_corrections",
+        "catalog_versions",
+        "catalog_version_items",
+        "patient_administrative_history",
+        "clinic_profile",
+        "practitioner_profiles",
     ] {
         let error = restored
             .db

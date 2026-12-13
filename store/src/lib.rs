@@ -4,6 +4,7 @@ pub mod auth;
 pub mod backup;
 pub mod clinic;
 mod local;
+pub mod practitioner;
 pub mod transfer;
 
 const STEPS: &[&str] = &[
@@ -22,6 +23,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/013.sql"),
     include_str!("../migrations/014.sql"),
     include_str!("../migrations/015.sql"),
+    include_str!("../migrations/016.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -224,7 +226,7 @@ mod tests {
         )
         .await
         .unwrap();
-        tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
+        tokio::try_join!(apply(&mut a, &STEPS[..15]), apply(&mut b, &STEPS[..15])).unwrap();
         // Do not collect twice for historical completions. Active visits
         // through the cutover are eligible when they complete in K13.
         assert!(
@@ -246,7 +248,7 @@ mod tests {
         )
         .await
         .unwrap();
-        migrate(&mut a).await.unwrap();
+        upgrade_k17(&mut a, &mut b).await;
         assert!(
             !a.query_one(
                 "SELECT completed_before_k13 FROM v2.visits WHERE queue_number=4",
@@ -334,5 +336,59 @@ mod tests {
             LATEST as usize
         );
         crate::clinic::settlement::report::projection_test(&mut a).await;
+    }
+
+    // Continue the occupied synthetic database fixture from the exact K16 boundary.
+    // No extra schema drops; the caller holds the same lock as settlement_lock.
+    async fn upgrade_k17(a: &mut Client, b: &mut Client) {
+        assert_eq!(version(a).await.unwrap(), 15);
+        a.batch_execute(
+            r#"INSERT INTO v2.exam_snapshots(visit_id,revision,doctor_id,content)
+               SELECT id,1,1,'{"patient":{"full_name":"Mẫu K16"},"content":{}}'
+               FROM v2.visits WHERE queue_number=4;
+               INSERT INTO v2.request_receipts(actor_id,operation,key_hash,payload_mac,receipt)
+               VALUES(1,'exam.finish',decode(repeat('01',32),'hex'),decode(repeat('02',32),'hex'),
+                      '{"revision":1}');"#,
+        )
+        .await
+        .unwrap();
+        // Compare all pre-existing fields, including the original snapshot and the
+        // prior idempotency receipt. New optional fields must not be inferred.
+        let legacy = "SELECT jsonb_build_array(
+            (SELECT jsonb_agg(jsonb_build_array(id,code,full_name,search_name,birth_date,phone,
+                version,phone_key) ORDER BY id) FROM v2.patients),
+            (SELECT jsonb_agg(to_jsonb(s) ORDER BY visit_id,revision) FROM v2.exam_snapshots s),
+            (SELECT jsonb_agg(to_jsonb(r) ORDER BY actor_id,operation,key_hash) FROM v2.request_receipts r)
+        )";
+        let before: serde_json::Value = a.query_one(legacy, &[]).await.unwrap().get(0);
+        assert_eq!(before[1].as_array().unwrap().len(), 1);
+        tokio::try_join!(apply(a, &STEPS[..16]), apply(b, &STEPS[..16])).unwrap();
+        apply(a, &STEPS[..16]).await.unwrap();
+        assert_eq!(version(a).await.unwrap(), 16);
+        assert_eq!(
+            a.query_one(legacy, &[])
+                .await
+                .unwrap()
+                .get::<_, serde_json::Value>(0),
+            before
+        );
+        let empty = a.query_one(
+            "SELECT NOT EXISTS (SELECT FROM v2.catalog_versions)
+             AND NOT EXISTS (SELECT FROM v2.catalog_version_items)
+             AND NOT EXISTS (SELECT FROM v2.standard_catalog)
+             AND NOT EXISTS (SELECT FROM v2.clinic_profile)
+             AND NOT EXISTS (SELECT FROM v2.practitioner_profiles)
+             AND NOT EXISTS (SELECT FROM v2.patient_administrative_history)
+             AND NOT EXISTS (SELECT FROM v2.patients
+                WHERE administrative_version IS DISTINCT FROM 0 OR
+                    num_nonnulls(sex,ethnicity_code,ethnicity,occupation_code,occupation,
+                        province_code,province,commune_code,commune,address_detail,
+                        emergency_name,emergency_relationship,emergency_phone)<>0)
+             AND NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='v2'
+                 AND table_name IN ('patients','patient_administrative','patient_administrative_history')
+                 AND column_name IN ('document_number','document_type','citizen_id','cccd','identity_number'))",
+            &[],
+        ).await.unwrap();
+        assert!(empty.get::<_, bool>(0));
     }
 }

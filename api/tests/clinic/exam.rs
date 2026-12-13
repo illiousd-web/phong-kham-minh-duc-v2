@@ -39,6 +39,17 @@ async fn exam_workflow() {
         "Đau giả lập 1"
     );
     a.post(&r, "patients", json!({"full_name":"Giả lập"})).await;
+    a.send(
+        &r,
+        "PATCH",
+        "patients/administrative",
+        &random(),
+        json!({
+            "id":1,"version":0,"patient":{"sex":"Khác","address_detail":"Địa chỉ giả khi khám","emergency_name":"Người liên hệ giả khi khám"}
+        }),
+        200,
+    )
+    .await;
     a.post(&r, "visits", json!({"patient_id":1})).await;
     a.post(&r, "queue", json!({"visit_id":1,"version":1})).await;
     a.send(
@@ -130,6 +141,47 @@ async fn exam_workflow() {
     a.send(&doctor, "PATCH", "exams", "", draft(2, data.clone()), 409)
         .await;
     let original = a.get(&doctor, "exams?visit_id=1").await;
+    assert_eq!(
+        original["data"]["patient"]["administrative"]["address_detail"],
+        "Địa chỉ giả khi khám"
+    );
+    assert_eq!(
+        original["data"]["patient"]["administrative"]["emergency_name"],
+        "Người liên hệ giả khi khám"
+    );
+    a.send(
+        &r,
+        "PATCH",
+        "patients/administrative",
+        &random(),
+        json!({
+            "id":1,"version":1,"patient":{"address_detail":"Địa chỉ giả sau khám","emergency_name":"Người liên hệ giả sau khám"}
+        }),
+        200,
+    )
+    .await;
+    a.send(
+        &r,
+        "PATCH",
+        "patients",
+        "",
+        json!({
+            "id":1,"version":1,"patient":{"full_name":"Đổi tên giả sau khám"}
+        }),
+        200,
+    )
+    .await;
+    assert_eq!(a.get(&doctor, "exams?visit_id=1").await, original);
+    assert_eq!(
+        a.get(&doctor, "exams?visit_id=1&revision=1").await,
+        original
+    );
+    for path in ["exams?visit_id=1", "exams?visit_id=1&revision=1"] {
+        assert_eq!(
+            a.send(&other, "GET", path, "", Value::Null, 403).await["code"],
+            "FORBIDDEN"
+        );
+    }
     let s = Session::begin(&mut a.db, &admin, Permission::Admin)
         .await
         .unwrap();
@@ -160,6 +212,10 @@ async fn exam_workflow() {
     .await;
     a.post(&doctor, "exams/corrections", correction).await;
     assert_eq!(
+        a.get(&doctor, "exams?visit_id=1").await["data"]["patient"],
+        original["data"]["patient"]
+    );
+    assert_eq!(
         a.get(&doctor, "exams?visit_id=1&revision=1").await,
         original
     );
@@ -176,4 +232,101 @@ async fn exam_workflow() {
     }
     a.check("SELECT count(*)=1 FROM v2.audit_log WHERE action='exam.finish' AND visit_id=1")
         .await;
+}
+
+#[tokio::test]
+async fn k17_exam_draft_reads_live_administrative_data_only_for_active_owner() {
+    let a = App::start().await;
+    let reception = a.actor("reception").await;
+    let doctor = a.actor("doctor").await;
+    let other = a.actor("doctor").await;
+    a.post(
+        &reception,
+        "patients",
+        json!({"full_name":"Bệnh nhân giả K17"}),
+    )
+    .await;
+    a.send(
+        &reception,
+        "PATCH",
+        "patients/administrative",
+        &random(),
+        json!({"id":1,"version":0,"patient":{"emergency_name":"Người liên hệ giả K17"}}),
+        200,
+    )
+    .await;
+    a.post(&reception, "visits", json!({"patient_id":1})).await;
+    a.post(&reception, "queue", json!({"visit_id":1,"version":1}))
+        .await;
+    a.send(
+        &doctor,
+        "PATCH",
+        "queue",
+        "",
+        json!({"visit_id":1,"version":2,"status":"in_progress"}),
+        200,
+    )
+    .await;
+    a.send(
+        &doctor,
+        "PATCH",
+        "exams",
+        "",
+        json!({"visit_id":1,"version":0,"content":{"clinical":"Ghi chú giả K17"}}),
+        200,
+    )
+    .await;
+    // Seed the two pre-exam states with an assigned owner and a retained draft
+    // to prove the read policy; the API needs in_progress to create the draft.
+    let path = "exams?visit_id=1";
+    for (state, number) in [
+        ("registered", None),
+        ("waiting", Some(1_i64)),
+        ("in_progress", Some(1_i64)),
+    ] {
+        a.db.execute(
+            "UPDATE v2.visits SET status=$1,queue_number=$2 WHERE id=1",
+            &[&state, &number],
+        )
+        .await
+        .unwrap();
+        let data = a.get(&doctor, path).await;
+        assert_eq!(data["state"], "draft");
+        assert_eq!(
+            data["data"]["patient"]["administrative"]["emergency_name"], "Người liên hệ giả K17",
+            "{state}"
+        );
+        assert_eq!(
+            a.send(&other, "GET", path, "", Value::Null, 403).await["code"],
+            "FORBIDDEN",
+            "{state}"
+        );
+    }
+    // A completed legacy row with a lingering draft must never re-render the
+    // live profile; the normal immutable snapshot path is tested separately.
+    a.db.execute("UPDATE v2.visits SET status='completed' WHERE id=1", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        a.send(&doctor, "GET", path, "", Value::Null, 403).await["code"],
+        "FORBIDDEN"
+    );
+    a.db.execute("UPDATE v2.visits SET status='in_progress' WHERE id=1", &[])
+        .await
+        .unwrap();
+    a.send(
+        &doctor,
+        "PATCH",
+        "visits",
+        "",
+        json!({"visit_id":1,"version":3,"status":"cancelled","reason":"Hủy lượt giả K17"}),
+        200,
+    )
+    .await;
+    a.check("SELECT EXISTS(SELECT FROM v2.exam_drafts WHERE visit_id=1)")
+        .await;
+    assert_eq!(
+        a.send(&doctor, "GET", path, "", Value::Null, 403).await["code"],
+        "FORBIDDEN"
+    );
 }

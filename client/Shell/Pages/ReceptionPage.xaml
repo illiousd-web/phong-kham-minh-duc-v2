@@ -27,6 +27,7 @@
                             <TextBlock Text="Hồ sơ đang chọn" FontSize="{StaticResource ClinicSectionSize}" FontWeight="SemiBold"/>
                             <TextBlock x:Name="SelectedPatient" Text="Chưa chọn bệnh nhân." TextWrapping="Wrap" />
                             <ContentControl x:Name="PatientAllergy" HorizontalContentAlignment="Left" />
+                            <Button x:Name="AdministrativeButton" Content="Hồ sơ hành chính" Click="AdministrativeClicked" IsEnabled="False" />
                             <Button x:Name="AdmitButton" Content="Đưa vào hàng chờ" Click="AdmitClicked" IsEnabled="False"
                                     Background="{StaticResource ClinicAccent}" Foreground="{StaticResource ClinicWhite}" />
                         </StackPanel>
@@ -35,12 +36,13 @@
                             BorderThickness="1" CornerRadius="{StaticResource ClinicCardRadius}" Padding="16">
                         <StackPanel Spacing="10">
                             <TextBlock Text="Tạo hồ sơ mới" FontSize="{StaticResource ClinicSectionSize}" FontWeight="SemiBold"/>
-                            <TextBlock Text="Tìm hồ sơ trước khi tạo. Chỉ họ tên là bắt buộc." TextWrapping="Wrap"
+                            <TextBlock Text="Tìm hồ sơ trước khi tạo. Chỉ họ tên là bắt buộc. Sau khi tạo, chọn Hồ sơ hành chính để bổ sung thông tin." TextWrapping="Wrap"
                                        Foreground="{StaticResource ClinicQuiet}" />
                             <TextBox x:Name="FullName" Header="Họ và tên" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"/>
                             <TextBox x:Name="BirthDate" Header="Ngày sinh (YYYY-MM-DD)" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"/>
                             <TextBox x:Name="Phone" Header="Số điện thoại" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"/>
                             <Button x:Name="CreateButton" Content="Tạo bệnh nhân" Click="CreateClicked" />
+                            <Button x:Name="CreateAndEditButton" Content="Tạo và bổ sung hành chính" Click="CreateClicked" />
                         </StackPanel>
                     </Border>
                 </StackPanel>

@@ -130,9 +130,27 @@ async fn visit_and_exam_role_matrix() {
         200,
     )
     .await;
+    // Cancellation preserves the draft on disk, but cannot grant a live
+    // read of the patient's current K17 administrative data.
+    let draft =
+        a.db.query_one(
+            "SELECT version FROM v2.exam_drafts WHERE visit_id=$1",
+            &[&pending],
+        )
+        .await
+        .unwrap();
+    assert_eq!(draft.get::<_, i64>(0), 1);
     assert_eq!(
-        a.get(&d, &format!("exams?visit_id={pending}")).await["version"],
-        1
+        a.send(
+            &d,
+            "GET",
+            &format!("exams?visit_id={pending}"),
+            "",
+            Value::Null,
+            403
+        )
+        .await["code"],
+        "FORBIDDEN"
     );
     a.send(
         &d,
