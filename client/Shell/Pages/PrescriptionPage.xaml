@@ -1,0 +1,76 @@
+<UserControl x:Class="MinhDuc.Shell.Pages.PrescriptionPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid RowSpacing="9">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <Border x:Name="PatientHeader" Visibility="Collapsed" Style="{StaticResource ExamCard}" Padding="12,8">
+            <StackPanel Spacing="3">
+                <TextBlock x:Name="Person" Style="{StaticResource ExamSectionTitle}" TextWrapping="Wrap" />
+                <TextBlock x:Name="Context" Foreground="{StaticResource ClinicQuiet}" TextWrapping="Wrap" />
+            </StackPanel>
+        </Border>
+        <!-- Banner stays within the prescription and outside either scrolling pane. -->
+        <Border x:Name="AllergyBanner" Grid.Row="1" Visibility="Collapsed" BorderThickness="4,1,1,1" Padding="12,7"
+                CornerRadius="{StaticResource NavigationViewItemCornerRadius}" AutomationProperties.Name="Cảnh báo dị ứng trong đơn">
+            <StackPanel Spacing="3">
+                <TextBlock x:Name="AllergyStatus" FontWeight="SemiBold" AutomationProperties.LiveSetting="Polite" />
+                <ScrollViewer x:Name="AllergyDetailScroll" MaxHeight="52" VerticalScrollBarVisibility="Auto">
+                    <TextBlock x:Name="AllergyDetail" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                </ScrollViewer>
+            </StackPanel>
+        </Border>
+        <Grid Grid.Row="2" x:Name="Workspace" Visibility="Collapsed" ColumnSpacing="10">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="5*" /><ColumnDefinition Width="2*" MaxWidth="346" /></Grid.ColumnDefinitions>
+            <Border x:Name="OrderPanel" Style="{StaticResource ExamCard}">
+                <Grid RowSpacing="8">
+                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                    <TextBlock Text="Các dòng trong đơn" Style="{StaticResource ExamSectionTitle}" />
+                    <ScrollViewer x:Name="RxScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Enabled" SizeChanged="RxScrollSizeChanged">
+                        <StackPanel x:Name="MedicationRows" Width="512" MinWidth="512" AutomationProperties.Name="Bảng dòng thuốc của đơn" />
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+            <Border Grid.Column="1" Style="{StaticResource ExamCard}" x:Name="CatalogPanel">
+                <Grid RowSpacing="7">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" /><RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="Danh mục thuốc" Style="{StaticResource ExamSectionTitle}" />
+                    <TextBox x:Name="Query" Grid.Row="1" PlaceholderText="Mã, tên hoặc hoạt chất"
+                             AutomationProperties.Name="Tìm thuốc trong danh mục máy chủ" MaxLength="120"
+                             IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" />
+                    <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="6">
+                        <Button x:Name="FindButton" Content="Tìm thuốc" Click="FindClicked" />
+                        <Button x:Name="MoreButton" Content="Trang tiếp" Click="MoreClicked" IsEnabled="False" />
+                    </StackPanel>
+                    <ListView x:Name="CatalogResults" Grid.Row="3" SelectionMode="Single" SelectionChanged="CatalogSelected"
+                              AutomationProperties.Name="Kết quả tìm trong danh mục thuốc" />
+                    <StackPanel Grid.Row="4" Spacing="5">
+                        <TextBlock x:Name="CatalogHint" TextWrapping="Wrap" Foreground="{StaticResource ClinicQuiet}"
+                                   FontSize="{StaticResource ClinicSmallSize}" AutomationProperties.LiveSetting="Polite" />
+                        <Button x:Name="AddButton" Content="Thêm thuốc đã chọn" Click="AddClicked" IsEnabled="False" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+        <Border Grid.Row="3" Style="{StaticResource ExamCard}" Padding="10,7">
+            <StackPanel Spacing="6">
+                <TextBlock x:Name="Status" Text="Đang đọc đơn thuốc…" TextWrapping="Wrap"
+                           AutomationProperties.LiveSetting="Polite" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="Về phiếu khám" Click="BackClicked" />
+                    <Button x:Name="ReloadButton" Content="Tải lại từ máy chủ" Click="ReloadClicked" />
+                    <Button x:Name="SaveButton" Content="Lưu đơn" Click="SaveClicked" IsEnabled="False"
+                            Background="{StaticResource ClinicAccent}" Foreground="{StaticResource ClinicWhite}" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>

@@ -32,6 +32,11 @@ public sealed class ApiProblem
     public DuplicateCandidate[]? Candidates { get; init; }
     public string? ConfirmationToken { get; init; }
     public Visit? ActiveVisit { get; init; }
+    public int? Line { get; init; }
+    public Allergy? Allergy { get; init; }
+    public string? ReviewConfirmationToken { get; init; }
+    [JsonInclude] internal RxSnapshot[]? ReviewItems { get; init; }
+    [JsonInclude] internal RxBlock[]? BlockingLines { get; init; }
 }
 
 public sealed class ClinicProblem(int status, ApiProblem? problem)
