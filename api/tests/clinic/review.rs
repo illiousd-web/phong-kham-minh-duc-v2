@@ -372,7 +372,7 @@ async fn live_queue_at_vietnam_midnight() {
         "PATCH",
         "visits",
         "",
-        transition(3, 2, "cancelled"),
+        json!({"visit_id":3,"version":2,"status":"cancelled","reason":"Mẫu"}),
         200,
     )
     .await;
@@ -438,7 +438,7 @@ async fn cancellation_matrix_and_audit() {
                     invalid["reason"] = json!(s)
                 }
                 assert_eq!(
-                    a.send(&d, "PATCH", "visits", "", invalid, 400).await["code"],
+                    a.send(&d, "PATCH", "visits", "", invalid, 422).await["code"],
                     "CANCEL_REASON"
                 );
             }

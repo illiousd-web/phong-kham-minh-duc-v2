@@ -17,6 +17,11 @@ public sealed partial class MainWindow : Window
     private readonly CancellationTokenSource lifetime = new();
     private ClinicSession? session;
     private Screen? screen;
+    private CancellationTokenSource? workspaceLifetime;
+    private ClinicApi? clinic;
+    private readonly DialogGate dialogs = new();
+    private ReceptionPage? receptionPage;
+    private QueuePage? queuePage;
     private bool busy;
     private bool closed;
     private bool rebuilding;
@@ -35,6 +40,7 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) =>
         {
             closed = true;
+            ReleaseWorkspace();
             lifetime.Cancel();
             session?.Dispose();
             session = null;
@@ -62,7 +68,7 @@ public sealed partial class MainWindow : Window
         {
             var user = session?.User;
             var action = NavigationPolicy.Resolve(user is not null, user?.Roles ?? [], screen, number);
-            if (action == Shortcut.None || printing) return;
+            if (action == Shortcut.None || printing || dialogs.IsOpen) return;
             args.Handled = true;
             if (action == Shortcut.Reception) Select(Screen.Reception);
             else await PreviewAsync();
@@ -121,6 +127,8 @@ public sealed partial class MainWindow : Window
 
     private void ShowWorkspace(Identity user)
     {
+        workspaceLifetime = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        clinic = new ClinicApi(session!);
         rebuilding = true;
         Navigation.MenuItems.Clear();
         foreach (var candidate in Enum.GetValues<Screen>())
@@ -140,7 +148,7 @@ public sealed partial class MainWindow : Window
         IdentityLabel.Text = user.DisplayName;
         LoginView.Visibility = Visibility.Collapsed;
         Navigation.Visibility = Visibility.Visible;
-        StatusText.Text = "Đã xác thực qua HTTPS · Chỉ dùng dữ liệu thử";
+        StatusText.Text = "Đã xác thực qua HTTPS · Minh Đức";
         StatusDot.Fill = (Brush)Application.Current.Resources["ClinicGreen"];
         rebuilding = false;
         if (Navigation.MenuItems.Count > 0)
@@ -151,7 +159,7 @@ public sealed partial class MainWindow : Window
         else
         {
             PageTitle.Text = "Không gian làm việc";
-            PageContent.Content = Placeholder("Vai trò này chưa có màn hình trong phạm vi K5.");
+            PageContent.Content = Placeholder("Vai trò này chưa có màn hình trong phạm vi K6.");
             PrintButton.Visibility = Visibility.Collapsed;
         }
     }
@@ -171,9 +179,10 @@ public sealed partial class MainWindow : Window
         PrintButton.Visibility = Visibility.Visible;
         PageContent.Content = selected switch
         {
-            Screen.Queue => new QueuePage(),
+            Screen.Queue => queuePage ??= new QueuePage(clinic!, dialogs, workspaceLifetime!.Token),
+            Screen.Reception => receptionPage ??= new ReceptionPage(clinic!, dialogs, workspaceLifetime!.Token),
             Screen.Exam or Screen.Prescription => new ClinicalPlaceholder(Label(selected)),
-            _ => Placeholder("Trang giữ chỗ. K5 chưa tìm hồ sơ hoặc tạo lượt tiếp đón.")
+            _ => null
         };
         Navigation.SelectedItem = Navigation.MenuItems.OfType<NavigationViewItem>()
             .FirstOrDefault(item => item.Tag as string == selected.ToString());
@@ -193,8 +202,9 @@ public sealed partial class MainWindow : Window
 
     private async void LogoutClicked(object sender, RoutedEventArgs args)
     {
-        if (busy || session is null || printing) return;
+        if (busy || session is null || printing || dialogs.IsOpen) return;
         var current = session;
+        ReleaseWorkspace();
         session = null;
         busy = true;
         LoginView.IsEnabled = false;
@@ -209,7 +219,7 @@ public sealed partial class MainWindow : Window
         Navigation.Visibility = Visibility.Collapsed;
         LoginView.Visibility = Visibility.Visible;
         LoginError.IsOpen = false;
-        StatusText.Text = "Chưa đăng nhập · Chỉ dùng dữ liệu thử";
+        StatusText.Text = "Chưa đăng nhập · Kết nối HTTPS";
         StatusDot.Fill = (Brush)Application.Current.Resources["ClinicQuiet"];
         rebuilding = false;
         try { await signOut; }
@@ -227,11 +237,22 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void ReleaseWorkspace()
+    {
+        dialogs.Close();
+        workspaceLifetime?.Cancel();
+        workspaceLifetime?.Dispose();
+        workspaceLifetime = null;
+        clinic = null;
+        receptionPage = null;
+        queuePage = null;
+    }
+
     private async void PrintClicked(object sender, RoutedEventArgs args) => await PreviewAsync();
 
     private async Task PreviewAsync()
     {
-        if (printing || screen is not Screen active || session?.User is not Identity user ||
+        if (printing || dialogs.IsOpen || screen is not Screen active || session?.User is not Identity user ||
             !NavigationPolicy.Allows(active, user.Roles)) return;
         printing = true;
         try
@@ -252,7 +273,7 @@ public sealed partial class MainWindow : Window
                 XamlRoot = Root.XamlRoot, Title = "Xem trước khi in", Content = content,
                 PrimaryButtonText = "In", CloseButtonText = "Đóng", DefaultButton = ContentDialogButton.Close
             };
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary || closed) return;
+            if (await dialogs.ShowAsync(dialog) != ContentDialogResult.Primary || closed) return;
             try
             {
                 printer ??= new ShellPrint(this);
@@ -262,10 +283,10 @@ public sealed partial class MainWindow : Window
             {
                 // The OS may not have a printer or may disallow printing on this device.
             }
-            if (!closed) await new ContentDialog
+            if (!closed) await dialogs.ShowAsync(new ContentDialog
             {
                 XamlRoot = Root.XamlRoot, Title = "Không mở được hộp thoại in của Windows", CloseButtonText = "Đóng"
-            }.ShowAsync();
+            });
         }
         finally { printing = false; }
     }

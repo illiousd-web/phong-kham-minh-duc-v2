@@ -112,7 +112,7 @@ async fn visit_and_exam_role_matrix() {
     for who in [&d, &manager] {
         for reason in [None, Some(" \u{200b} ")] {
             let reply = a
-                .send(who, "PATCH", "visits", "", cancel(pending, 3, reason), 400)
+                .send(who, "PATCH", "visits", "", cancel(pending, 3, reason), 422)
                 .await;
             assert_eq!(reply["code"], "CANCEL_REASON");
         }
@@ -174,7 +174,7 @@ async fn visit_and_exam_role_matrix() {
                 "visits/transfer",
                 "",
                 transfer(handoff, 2, other_id, why),
-                400,
+                422,
             )
             .await;
         assert_eq!(response["field"], "reason");
@@ -254,7 +254,7 @@ async fn visit_and_exam_role_matrix() {
                 "visits/transfer",
                 "",
                 transfer(handoff, 4, other_id, reason),
-                400,
+                422,
             )
             .await;
         assert_eq!(response["field"], "reason");
@@ -331,8 +331,15 @@ async fn visit_and_exam_role_matrix() {
             a.send(who, "PATCH", "visits", "", cancel(id, ver, None), 403)
                 .await;
         }
-        a.send(allowed, "PATCH", "visits", "", cancel(id, ver, None), 200)
-            .await;
+        a.send(
+            allowed,
+            "PATCH",
+            "visits",
+            "",
+            cancel(id, ver, Some("Mẫu")),
+            200,
+        )
+        .await;
     }
 
     let id = waiting(&a, &reception, "chu huy dang kham").await;
@@ -429,4 +436,217 @@ async fn transfer_rechecks_recipient_after_role_change() {
     assert!(visit["doctor_id"].is_null());
     a.check("SELECT NOT EXISTS (SELECT FROM v2.audit_log WHERE action='queue.transfer')")
         .await;
+}
+
+#[tokio::test]
+async fn k6_not_owner_error_on_each_owner_checked_write() {
+    let a = App::start().await;
+    let reception = a.actor("reception").await;
+    let manager = a.actor("manager").await;
+    let doctor = a.actor("doctor").await;
+    let other = a.actor("doctor").await;
+    let doctor_id = a.get(&doctor, "session").await["id"].as_i64().unwrap();
+    let other_id = a.get(&other, "session").await["id"].as_i64().unwrap();
+    let id = waiting(&a, &reception, "kiểm tra chủ lượt").await;
+    a.post(
+        &manager,
+        "visits/transfer",
+        transfer(id, 2, doctor_id, Some("Phân công mẫu")),
+    )
+    .await;
+
+    let check = |reply: Value| {
+        assert_eq!(reply["status"], 403);
+        assert_eq!(reply["code"], "khong_phai_chu_luot");
+        assert!(!reply["message"].as_str().unwrap().is_empty());
+        assert_eq!(reply.as_object().unwrap().len(), 3);
+    };
+    let start = progress(id, 3, "in_progress");
+    check(
+        a.send(&other, "PATCH", "queue", "", start.clone(), 403)
+            .await,
+    );
+    a.send(&doctor, "PATCH", "queue", "", start, 200).await;
+    let end = progress(id, 4, "completed");
+    check(a.send(&other, "PATCH", "queue", "", end.clone(), 403).await);
+    check(
+        a.send(
+            &other,
+            "PATCH",
+            "exams",
+            "",
+            json!({"visit_id":id,"version":0,"content":{}}),
+            403,
+        )
+        .await,
+    );
+    check(
+        a.send(
+            &other,
+            "POST",
+            "exams/finish",
+            &random(),
+            json!({"visit_id":id,"version":1,"visit_version":4}),
+            403,
+        )
+        .await,
+    );
+    check(
+        a.send(
+            &other,
+            "PATCH",
+            "visits",
+            "",
+            cancel(id, 4, Some("Mẫu")),
+            403,
+        )
+        .await,
+    );
+    check(
+        a.send(
+            &other,
+            "POST",
+            "visits/transfer",
+            "",
+            transfer(id, 4, other_id, Some("Mẫu")),
+            403,
+        )
+        .await,
+    );
+    // All denied writes must leave the current version intact for its owner.
+    a.send(&doctor, "PATCH", "queue", "", end, 200).await;
+    check(
+        a.send(
+            &other,
+            "POST",
+            "exams/corrections",
+            &random(),
+            json!({"visit_id":id,"revision":1,"content":{},"reason":"Mẫu"}),
+            403,
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn k6_reasons_required_for_waiting_and_in_progress() {
+    let a = App::start().await;
+    let reception = a.actor("reception").await;
+    let manager = a.actor("manager").await;
+    let doctor = a.actor("doctor").await;
+    let recipient = a.actor("doctor").await;
+    let recipient_id = a.get(&recipient, "session").await["id"].as_i64().unwrap();
+    for started in [false, true] {
+        let id = waiting(&a, &reception, "thử lý do").await;
+        let version = if started {
+            a.send(
+                &doctor,
+                "PATCH",
+                "queue",
+                "",
+                progress(id, 2, "in_progress"),
+                200,
+            )
+            .await;
+            3
+        } else {
+            2
+        };
+        for (method, path, request, expected) in [
+            (
+                "PATCH",
+                "visits",
+                cancel(id, version, None),
+                "CANCEL_REASON",
+            ),
+            (
+                "POST",
+                "visits/transfer",
+                transfer(id, version, recipient_id, None),
+                "INVALID_FIELD",
+            ),
+        ] {
+            for reason in [
+                None,
+                Some(Value::Null),
+                Some(json!("")),
+                Some(json!("  \t ")),
+                Some(json!("\u{200b}\u{a0}")),
+            ] {
+                let mut body = request.clone();
+                if let Some(value) = reason {
+                    body["reason"] = value;
+                } else {
+                    body.as_object_mut().unwrap().remove("reason");
+                }
+                let reply = a.send(&manager, method, path, "", body, 422).await;
+                assert_eq!(reply["status"], 422);
+                assert_eq!(reply["code"], expected);
+                if method == "POST" {
+                    assert_eq!(reply["field"], "reason");
+                }
+            }
+            for invalid in ["x".repeat(501), "a\0b".to_owned()] {
+                let mut body = request.clone();
+                body["reason"] = json!(invalid);
+                a.send(&manager, method, path, "", body, 400).await;
+            }
+        }
+        let moved = a
+            .post(
+                &manager,
+                "visits/transfer",
+                transfer(id, version, recipient_id, Some("Lý do mẫu")),
+            )
+            .await;
+        assert_eq!(moved["doctor_id"], recipient_id);
+        let cancelled = a
+            .send(
+                &recipient,
+                "PATCH",
+                "visits",
+                "",
+                cancel(id, version + 1, Some("Hủy mẫu")),
+                200,
+            )
+            .await;
+        assert_eq!(cancelled["status"], "cancelled");
+    }
+    a.check(
+        "SELECT count(*)=4 FROM v2.audit_log WHERE action IN ('queue.transfer','visit.cancel')",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn k6_manager_queue_visibility_does_not_grant_other_permissions() {
+    let a = App::start().await;
+    let reception = a.actor("reception").await;
+    let manager = a.actor("manager").await;
+    let id = waiting(&a, &reception, "giới hạn quyền quản lý").await;
+    let queue = a.get(&manager, "queue").await;
+    let item = &queue["items"][0];
+    assert_eq!(item["id"], id);
+    assert!(item.get("allergy").is_none());
+    for (method, path, data) in [
+        ("GET", "patients?id=1", Value::Null),
+        ("GET", "patients/allergies?patient_id=1", Value::Null),
+        ("POST", "patients/search", json!({"q":""})),
+        ("GET", "visits?id=1", Value::Null),
+        ("POST", "visits", json!({"patient_id":1})),
+        ("POST", "queue", json!({"visit_id":id,"version":2})),
+        ("PATCH", "queue", progress(id, 2, "in_progress")),
+        (
+            "PATCH",
+            "exams",
+            json!({"visit_id":id,"version":0,"content":{}}),
+        ),
+    ] {
+        let denied = a.send(&manager, method, path, &random(), data, 403).await;
+        assert_eq!(denied["code"], "FORBIDDEN");
+    }
+    assert_eq!(
+        a.get(&manager, "queue").await["items"][0]["status"],
+        "waiting"
+    );
 }

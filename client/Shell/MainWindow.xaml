@@ -76,11 +76,11 @@
               BorderThickness="0,1,0,0" Padding="17,0">
             <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                 <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="{StaticResource ClinicQuiet}" />
-                <TextBlock x:Name="StatusText" Text="Chưa đăng nhập · Chỉ dùng dữ liệu thử"
+                <TextBlock x:Name="StatusText" Text="Chưa đăng nhập · Kết nối HTTPS"
                            Foreground="{StaticResource ClinicStatusInk}" FontSize="{StaticResource ClinicStatusSize}"
                            AutomationProperties.LiveSetting="Polite" />
             </StackPanel>
-            <TextBlock Text="Minh Đức UI  ·  K5" HorizontalAlignment="Right" VerticalAlignment="Center"
+            <TextBlock Text="Minh Đức UI  ·  K6" HorizontalAlignment="Right" VerticalAlignment="Center"
                        Foreground="{StaticResource ClinicStatusInk}" FontSize="{StaticResource ClinicStatusSize}" />
         </Grid>
     </Grid>

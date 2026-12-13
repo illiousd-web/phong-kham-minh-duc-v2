@@ -20,6 +20,9 @@ pub enum Error {
         confirmation: Option<String>,
     },
     CancelReason,
+    MissingCancelReason,
+    MissingTransferReason,
+    NotVisitOwner,
     WrongTransition,
     KeyRequired,
     KeyConflict,
@@ -236,6 +239,7 @@ pub enum Permission {
     Debt,
     Discount,
     ClinicRead,
+    ReadQueue,
     Reception,
     Clinical,
     Examine,
@@ -247,6 +251,7 @@ impl Permission {
     pub fn allows(self, roles: &[String]) -> bool {
         let has = |r: &str| roles.iter().any(|s| s == r);
         match self {
+            Self::ReadQueue => Self::ClinicRead.allows(roles) || has("manager"),
             Self::ClinicRead => has("reception") || has("doctor") || has("nurse"),
             Self::Reception => has("reception"),
             Self::Clinical => has("doctor") || has("nurse"),
@@ -344,7 +349,7 @@ impl<'a> Session<'a> {
                     Permission::Debt => "debt.denied",
                     Permission::Discount => "discount.denied",
                     Permission::Session => "session.denied",
-                    Permission::ClinicRead => "clinic.denied",
+                    Permission::ClinicRead | Permission::ReadQueue => "clinic.denied",
                     Permission::Reception => "reception.denied",
                     Permission::Clinical => "allergy.denied",
                     Permission::CancelVisit => "cancel.denied",

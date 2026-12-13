@@ -19,10 +19,10 @@ Tất cả đường dẫn dưới đây có tiền tố `/api/v2/`, cần `Auth
 | PATCH visits | Chủ lượt, quản lý hoặc lễ tân theo trạng thái | `visit_id`, `version`, `status` bằng `cancelled`, `reason` theo bảng bên dưới |
 | POST visits/transfer | Chủ lượt hoặc quản lý | `visit_id`, `version`, `doctor_id` người nhận, `reason` bắt buộc |
 | POST queue | Lễ tân | `visit_id`, `version` lượt |
-| GET queue | Lễ tân, bác sĩ, điều dưỡng | `?date=2026-12-13&status=waiting&after=0&limit=25`, tất cả tham số đều tùy chọn |
+| GET queue | Lễ tân, bác sĩ, điều dưỡng, quản lý | `?date=2026-12-13&status=waiting&after=0&limit=25`, tất cả tham số đều tùy chọn |
 | PATCH queue | Bác sĩ | `visit_id`, `version`, `status` bằng `in_progress` hoặc `completed` |
 
-Quyền gắn với vai trò K1. Một người có thể kiêm nhiệm. Quản trị không tự có quyền đọc hồ sơ. Lễ tân không được đọc nội dung khai thác dị ứng. Danh sách tìm kiếm và hàng chờ không trả thông tin dị ứng. Khi cần quyết định lâm sàng, bác sĩ hoặc điều dưỡng phải đọc chi tiết bệnh nhân.
+Quyền gắn với vai trò K1. Một người có thể kiêm nhiệm. Quản trị không tự có quyền đọc hồ sơ. Lễ tân không được đọc nội dung khai thác dị ứng. K6 cho phép quản lý xem hàng chờ qua quyền đọc riêng, không cấp thêm quyền đọc chi tiết bệnh nhân, lượt khám hay quyền bắt đầu khám. Danh sách tìm kiếm và hàng chờ không trả thông tin dị ứng. Khi cần quyết định lâm sàng, bác sĩ hoặc điều dưỡng phải đọc chi tiết bệnh nhân.
 
 ### Gửi lại an toàn
 
@@ -99,16 +99,22 @@ Danh sách trả `items` và `next` (null nếu hết). Limit mặc định 25, 
 | Thao tác | Người được phép | Điều kiện |
 |---|---|---|
 | Đăng ký và đưa vào hàng chờ | Lễ tân | Đăng ký tạo lượt mới; đưa vào hàng chờ từ `registered`. |
-| Bắt đầu | Bác sĩ được phân công | Nếu lượt chờ chưa có chủ, bác sĩ đầu tiên bấm bắt đầu nhận lượt trong cùng giao dịch. |
+| Bắt đầu | Bác sĩ được phân công | Không cần lý do. Nếu lượt chờ chưa có chủ, bác sĩ đầu tiên bấm bắt đầu nhận lượt trong cùng giao dịch. |
 | Sửa nháp, hoàn tất K3/K4, điều chỉnh phiếu | Bác sĩ phụ trách hiện tại | Chỉ điều chỉnh phiếu đã hoàn tất. Nếu có nháp, hoàn tất qua phiếu K4. |
-| Hủy lượt `waiting` | Chủ lượt, quản lý hoặc lễ tân | Lý do tùy chọn. Không hủy lượt mới đăng ký chưa vào hàng chờ. |
+| Hủy lượt `waiting` | Chủ lượt, quản lý hoặc lễ tân | Bắt buộc có lý do. Không hủy lượt mới đăng ký chưa vào hàng chờ. |
 | Hủy lượt `in_progress` | Chủ lượt hoặc quản lý | Bắt buộc có lý do. Giữ nháp và khóa sửa. |
 | Chuyển lượt `waiting` hoặc `in_progress` | Chủ lượt hoặc quản lý | Bắt buộc có lý do; chuyển cho bác sĩ khác có tài khoản đang hoạt động. |
 | Hủy hoặc chuyển lượt `completed` / `cancelled` | Không ai | Trạng thái cuối. |
 
 `PATCH /api/v2/visits` nhận `visit_id`, `version`, `status: "cancelled"` và `reason`. `POST /api/v2/visits/transfer` nhận `visit_id`, `version`, `doctor_id` (người nhận) và `reason`; trả lượt với chủ và phiên bản mới, giữ trạng thái, số hàng chờ và nháp. Nếu lượt vẫn đang chờ, chỉ bác sĩ được chuyển đến mới có thể bắt đầu.
 
-Quyền, trạng thái và phiên bản được kiểm tra dưới khóa dòng của lượt. Sai quyền trả 403; trạng thái hoặc phiên bản xung đột trả 409. Lý do sau chuẩn hóa dài 1–500 ký tự, không chứa NUL; nhập sai trả 400. Không ghi bí mật hay nội dung bệnh án trong lý do. Hủy ghi `visit.cancel`; chuyển ghi `queue.transfer` với người chuyển, chủ trước, người nhận và lý do trong cùng giao dịch. Khi hủy, hoàn tất hoặc chuyển cùng phiên bản chỉ một thay đổi được ghi.
+Quyền, trạng thái và phiên bản được kiểm tra dưới khóa dòng của lượt. Từ K6:
+
+- Nếu bác sĩ thiếu quyền **chủ lượt**, trả HTTP 403 với JSON gồm `status: 403`, `code: "khong_phai_chu_luot"` và `message` tiếng Việt. Áp dụng cho PATCH queue (bắt đầu/hoàn tất), PATCH visits (hủy), POST visits/transfer, PATCH exams, POST exams/finish và POST exams/corrections. POST visits và POST queue vẫn kiểm tra vai trò lễ tân, không đòi chủ lượt vì đây là bước tạo và đưa vào hàng chờ.
+- Thiếu vai trò trả 403 `FORBIDDEN`, xung đột phiên bản hoặc trạng thái trả 409. Không ghi thay đổi khi từ chối.
+- Kiểm lý do sau khi kiểm quyền, trạng thái và phiên bản. Hủy/chuyển cả lượt đang chờ và đang khám phải có lý do. Thiếu trường, null, rỗng hoặc chỉ còn khoảng trắng sau chuẩn hóa trả HTTP 422: hủy dùng `CANCEL_REASON`, chuyển dùng `INVALID_FIELD` kèm `field: "reason"`. Dài quá 500 ký tự sau chuẩn hóa hoặc chứa NUL vẫn trả 400. Không áp dụng quy tắc 422 này cho lý do điều chỉnh phiếu K4.
+
+Không ghi bí mật hay nội dung bệnh án trong lý do. Hủy ghi `visit.cancel`; chuyển ghi `queue.transfer` với người chuyển, chủ trước, người nhận và lý do trong cùng giao dịch. Khi hủy, hoàn tất hoặc chuyển cùng phiên bản chỉ một thay đổi được ghi.
 
 ### Ví dụ chỉ dùng dữ liệu giả
 
