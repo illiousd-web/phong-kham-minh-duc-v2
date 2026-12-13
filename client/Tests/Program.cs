@@ -14,11 +14,11 @@ var k5Cases = new (string Name, Func<Task> Run)[]
     {
         Dictionary<string, Screen[]> expected = new()
         {
-            ["reception"] = [Screen.Reception, Screen.Queue, Screen.Billing, Screen.Prices, Screen.Stock, Screen.DrugSales, Screen.Settlement],
-            ["doctor"] = [Screen.Queue, Screen.Exam, Screen.Prescription, Screen.Prices, Screen.Stock, Screen.DrugSales],
-            ["nurse"] = [Screen.Queue], ["lab"] = [], ["pharmacy"] = [], ["cashier"] = [],
-            ["manager"] = [Screen.Queue, Screen.Billing, Screen.Prices, Screen.Stock, Screen.DrugSales, Screen.Settlement, Screen.Reports], ["admin"] = [Screen.Accounts, Screen.Catalogs], ["ksk"] = [],
-            ["stockkeeper"] = [Screen.Stock, Screen.DrugSales]
+            ["reception"] = [Screen.Reception, Screen.Queue, Screen.Billing, Screen.Prices, Screen.Stock, Screen.DrugSales, Screen.Settlement, Screen.Catalogs],
+            ["doctor"] = [Screen.Queue, Screen.Exam, Screen.Prescription, Screen.Prices, Screen.Stock, Screen.DrugSales, Screen.Catalogs],
+            ["nurse"] = [Screen.Queue], ["lab"] = [Screen.Catalogs], ["pharmacy"] = [], ["cashier"] = [],
+            ["manager"] = [Screen.Queue, Screen.Billing, Screen.Prices, Screen.Stock, Screen.DrugSales, Screen.Settlement, Screen.Reports, Screen.Catalogs, Screen.ClinicProfile, Screen.Practitioners], ["admin"] = [Screen.Accounts, Screen.Catalogs], ["ksk"] = [],
+            ["stockkeeper"] = [Screen.Stock, Screen.DrugSales, Screen.Catalogs]
         };
         foreach (var (role, allowed) in expected)
             Check(screens.Where(s => NavigationPolicy.Allows(s, [role])).SequenceEqual(allowed.Append(Screen.MyPassword)), role);

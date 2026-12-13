@@ -69,7 +69,7 @@ internal sealed class ProfileDialog
 
     private static string? Value(ComboBox box) => (box.SelectedItem as ComboBoxItem)?.Tag as string;
 
-    private async Task RunAsync(Func<Task<bool>> work)
+    private async Task RunAsync(Func<Task<bool>> work, bool writing = false)
     {
         if (busy || scope.IsCancellationRequested) return;
         busy = true;
@@ -86,12 +86,14 @@ internal sealed class ProfileDialog
         {
             if (scope.IsCancellationRequested) return;
             field = (error as ClinicProblem)?.Problem?.Field;
-            stale |= error is ClinicProblem { Status: 409 };
+            var uncertain = writing && error is not (ArgumentException or ClinicProblem { Status: < 500 });
+            stale |= uncertain || error is ClinicProblem { Status: 409 };
             status.Message = error switch
             {
                 ClinicProblem { Status: 409 } => "Hồ sơ đã thay đổi. Quay lại rồi mở bản mới để đối chiếu.",
                 ClinicProblem { Status: 422 } e => e.Problem?.Message ?? "Kiểm tra lại trường đã nhập.",
                 ArgumentException => "Chưa có thay đổi hợp lệ để gửi.",
+                _ when uncertain => "Chưa xác nhận đã lưu. Mở lại Hồ sơ hành chính để kiểm tra, không tạo lại bệnh nhân.",
                 _ => PageErrors.Text(error)
             };
             status.IsOpen = true;
@@ -129,61 +131,16 @@ internal sealed class ProfileDialog
         }
     }
 
-    public static async Task<Patient?> FindDocumentAsync(ClinicApi api, DialogGate gate, XamlRoot root, CancellationToken ct)
-    {
-        var form = new ProfileDialog("Tìm theo giấy tờ", "Tìm đúng số", root, ct);
-        var number = form.Text("document_number", "Nhập đủ số định danh hoặc hộ chiếu");
-        var results = new ListView { MaxHeight = 205, SelectionMode = ListViewSelectionMode.Single };
-        AutomationProperties.SetName(results, "Chọn bệnh nhân có giấy tờ khớp");
-        var note = Label("Kết quả chỉ hiện 4 ký tự cuối. Chọn một dòng để mở hồ sơ bệnh nhân.");
-        var more = new Button { Content = "Trang tiếp", Visibility = Visibility.Collapsed };
-        form.fields.Children.Add(note);
-        form.fields.Children.Add(results);
-        form.fields.Children.Add(more);
-        long? after = null;
-        Patient? patient = null;
-        void Clear()
-        {
-            after = null;
-            more.Visibility = Visibility.Collapsed;
-            results.Items.Clear();
-        }
-        number.TextChanged += (_, _) => Clear();
-        Task Search(long? cursor) => form.RunAsync(async () =>
-        {
-            Clear();
-            var page = await api.SearchDocumentAsync(number.Text, cursor, ct);
-            after = page.Next.TryGetInt64Safe();
-            more.Visibility = after is null ? Visibility.Collapsed : Visibility.Visible;
-            note.Text = page.Items.Length == 0 ? "Không tìm thấy hồ sơ." : "Chọn đúng hồ sơ để tiếp tục.";
-            foreach (var row in page.Items)
-                results.Items.Add(new ListViewItem { Tag = row, Content = Label(
-                    $"{row.Code} · {row.FullName} · {row.BirthDate ?? "—"} · {row.Masked}") });
-            return false;
-        });
-        more.Click += async (_, _) => await Search(after);
-        form.submit.Click += async (_, _) => await Search(null);
-        results.SelectionChanged += (_, _) =>
-        {
-            if (form.busy || results.SelectedItem is not ListViewItem { Tag: DocumentMatch row }) return;
-            patient = row.Patient;
-            form.dialog.Hide();
-        };
-        await form.ShowAsync(gate);
-        return patient;
-    }
-
-    // The K7 header may be a frozen snapshot. Read current metadata separately, only on request.
-    public static async Task ReadOnlyAsync(ClinicApi api, DialogGate gate, XamlRoot root,
-        Patient patient, CancellationToken ct)
+    // Do not fill old completed forms with current patient data.
+    public static async Task ReadOnlyAsync(ExamEditor editor, DialogGate gate, XamlRoot root, CancellationToken ct)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var cancel = lifetime.Token;
-        var content = Label("Đang lấy hồ sơ hành chính hiện tại…");
+        var content = Label("Đang lấy hồ sơ hành chính…");
         AutomationProperties.SetLiveSetting(content, AutomationLiveSetting.Polite);
         var view = new ContentDialog
         {
-            Title = $"Hành chính · {patient.Code} · Chỉ xem", XamlRoot = root,
+            Title = $"Hành chính · {editor.Patient.Code} · Chỉ xem", XamlRoot = root,
             CloseButtonText = "Đóng", DefaultButton = ContentDialogButton.Close,
             Content = new ScrollViewer { Content = content, MaxHeight = 360 }
         };
@@ -191,22 +148,23 @@ internal sealed class ProfileDialog
         {
             try
             {
-                var profile = await api.AdministrativeAsync(patient.Id, cancel);
+                var profile = await editor.AdministrativeAsync(cancel);
                 if (cancel.IsCancellationRequested) return;
-                var document = profile.DocumentType switch
+                if (profile is null)
                 {
-                    "passport" => "Hộ chiếu", "identity" => "CCCD / Số định danh",
-                    "none" => "Không có", _ => "Chưa khai"
-                };
+                    content.Text = "Phiếu đã chốt không có bản chụp hành chính. Không lấy thông tin hiện tại thay thế.";
+                    return;
+                }
                 var address = string.Join(", ", new[] { profile.AddressDetail, profile.Commune, profile.Province }
                     .Where(value => !string.IsNullOrWhiteSpace(value)));
                 content.Text = string.Join(Environment.NewLine,
-                    "Dữ liệu hiện tại, không thay đổi nội dung phiếu khám.",
-                    $"Giới tính: {profile.Sex ?? "—"}", $"Giấy tờ: {document} {profile.DocumentNumber}",
+                    editor.Completed ? "Bản chụp lúc hoàn tất phiếu." : "Dữ liệu hiện tại, chỉ xem.",
+                    $"Giới tính: {profile.Sex ?? "—"}",
                     $"Dân tộc: {profile.Ethnicity ?? "—"}", $"Nghề nghiệp: {profile.Occupation ?? "—"}",
-                    $"Nơi làm việc hoặc học tập: {profile.Workplace ?? "—"}",
                     $"Địa chỉ: {(address.Length == 0 ? "—" : address)}",
-                    $"Mã xã TMS: {profile.CommuneCode ?? "—"} · Mã ĐVHC: {profile.OfficialCommuneCode ?? "—"}");
+                    $"Mã tỉnh: {profile.ProvinceCode ?? "—"} · Mã xã: {profile.CommuneCode ?? "—"}",
+                    $"Liên hệ khẩn: {profile.EmergencyName ?? "—"} · {profile.EmergencyRelationship ?? "—"}",
+                    $"Điện thoại liên hệ: {profile.EmergencyPhone ?? "—"}");
             }
             catch (Exception error) when (PageErrors.Expected(error))
             {
@@ -225,44 +183,30 @@ internal sealed class ProfileDialog
         var form = new ProfileDialog("Hồ sơ hành chính", "Lưu thay đổi", root, ct);
         form.fields.Children.Add(Label($"{patient.Code} · {patient.FullName} · Bản {before.Version}"));
         var sex = form.Choice("sex", "Giới tính", before.Sex, (null, "Chưa khai"),
-            ("Nam", "Nam"), ("Nữ", "Nữ"), ("Khác", "Khác"));
-        var type = form.Choice("document_type", "Giấy tờ", before.DocumentType, (null, "Chưa khai"),
-            ("identity", "CCCD / Số định danh"), ("passport", "Hộ chiếu"), ("none", "Không có"));
-        var number = form.Text("document_number", "Số định danh (12 chữ số) / hộ chiếu (6–40 ký tự)", before.DocumentNumber);
-        number.IsEnabled = Value(type) is "identity" or "passport";
-        type.SelectionChanged += (_, _) =>
-        {
-            number.Text = "";
-            number.ClearUndoRedoHistory();
-            number.IsEnabled = Value(type) is "identity" or "passport";
-        };
+            ("Nam", "Nam"), ("Nữ", "Nữ"), ("Khác", "Khác"), ("Không rõ", "Không rõ"));
         var ethnicity = form.Lookup(api, "ethnicity", "Dân tộc", before.EthnicityCode, before.Ethnicity);
-        var occupation = form.Lookup(api, "occupation", "Nghề nghiệp", before.OccupationCode,
-            before.OccupationCode is null ? null : before.Occupation);
-        var free = form.Text("occupation", "Nghề tự nhập khi chưa có mã",
-            before.OccupationCode is null ? before.Occupation : null);
-        free.IsEnabled = occupation.Code is null;
-        occupation.Changed = () => free.IsEnabled = occupation.Code is null;
-        var workplace = form.Text("workplace", "Nơi làm việc hoặc học tập", before.Workplace);
+        var occupation = form.Lookup(api, "occupation", "Nghề nghiệp", before.OccupationCode, before.Occupation);
         var province = form.Lookup(api, "province", "Tỉnh / thành", before.ProvinceCode, before.Province);
-        var commune = form.Lookup(api, "commune", "Xã / phường", before.CommuneCode, before.Commune,
-            before.OfficialCommuneCode, province);
+        var commune = form.Lookup(api, "commune", "Xã / phường", before.CommuneCode, before.Commune, province);
         province.Changed = commune.Reset;
-        var detail = form.Text("address_detail", "Địa chỉ chi tiết", before.AddressDetail);
+        var detail = form.Text("address_detail", "Số nhà, thôn / tổ hoặc địa chỉ cũ", before.AddressDetail);
+        var emergencyName = form.Text("emergency_name", "Họ tên người liên hệ khẩn", before.EmergencyName);
+        var relationship = form.Text("emergency_relationship", "Quan hệ với bệnh nhân", before.EmergencyRelationship);
+        var emergencyPhone = form.Text("emergency_phone", "Điện thoại liên hệ khẩn", before.EmergencyPhone);
 
         AdministrativeSave? saved = null;
         form.submit.Click += async (_, _) => await form.RunAsync(async () =>
         {
             var next = before with
             {
-                Sex = Value(sex), DocumentType = Value(type), DocumentNumber = Read(number),
+                Sex = Value(sex), EmergencyName = Read(emergencyName),
+                EmergencyRelationship = Read(relationship), EmergencyPhone = Read(emergencyPhone),
                 EthnicityCode = ethnicity.Code, OccupationCode = occupation.Code,
-                Occupation = occupation.Code is null ? Read(free) : null, Workplace = Read(workplace),
                 ProvinceCode = province.Code, CommuneCode = commune.Code, AddressDetail = Read(detail)
             };
             saved = await api.SaveAdministrativeAsync(before, next, ct);
             return true;
-        });
+        }, writing: true);
         await form.ShowAsync(gate);
         return saved;
     }
@@ -275,7 +219,7 @@ internal sealed class ProfileDialog
     }
 
     private Pick Lookup(ClinicApi api, string kind, string title, string? code, string? name,
-        string? official = null, Pick? parent = null)
+        Pick? parent = null)
     {
         var query = Text(kind + "_code", title);
         query.PlaceholderText = "Tìm theo tên không dấu hoặc mã";
@@ -295,7 +239,7 @@ internal sealed class ProfileDialog
         fields.Children.Add(result);
         fields.Children.Add(rows);
         var pick = new Pick();
-        pick.Reset = () => Choose(null, null, null);
+        pick.Reset = () => Choose(null, null);
         int offset = 0;
         void ClearRows()
         {
@@ -303,7 +247,7 @@ internal sealed class ProfileDialog
             more.Visibility = rows.Visibility = Visibility.Collapsed;
             rows.Items.Clear();
         }
-        void Choose(string? key, string? label, string? officialCode)
+        void Choose(string? key, string? label)
         {
             var changed = pick.Code != key;
             pick.Code = key;
@@ -312,11 +256,10 @@ internal sealed class ProfileDialog
             query.IsEnabled = find.IsEnabled = parent is null || parent.Code is not null;
             clear.IsEnabled = key is not null;
             chosen.Text = key is null ? (find.IsEnabled ? "Chưa chọn" : "Chọn tỉnh / thành trước.")
-                : $"{label} · {(kind == "commune" ? "TMS " : "")}{key}" +
-                    (officialCode is null ? "" : $" · ĐVHC {officialCode}");
+                : $"{label} · Mã {key}";
             if (changed) pick.Changed?.Invoke();
         }
-        Choose(code, name, official);
+        Choose(code, name);
         Task Fetch(int start) => RunAsync(async () =>
         {
             ClearRows();
@@ -333,37 +276,11 @@ internal sealed class ProfileDialog
         query.TextChanged += (_, _) => ClearRows();
         rows.SelectionChanged += (_, _) =>
         {
-            if (rows.SelectedItem is ListViewItem { Tag: CatalogItem item }) Choose(item.Code, item.Name, item.OfficialCode);
+            if (rows.SelectedItem is ListViewItem { Tag: CatalogItem item }) Choose(item.Code, item.Name);
         };
         clear.Click += (_, _) => pick.Reset();
         find.Click += async (_, _) => await Fetch(0);
         more.Click += async (_, _) => await Fetch(offset);
         return pick;
-    }
-
-    public static async Task<bool> PractitionerAsync(ClinicApi api, DialogGate gate, XamlRoot root,
-        Account account, CancellationToken ct)
-    {
-        var before = await api.PractitionerAsync(account.Id, ct);
-        if (ct.IsCancellationRequested) return false;
-        var form = new ProfileDialog("Hồ sơ người hành nghề", "Lưu hồ sơ", root, ct);
-        form.fields.Children.Add(Label($"{account.DisplayName} ({account.Username}) · Bản {before.Version}"));
-        var name = form.Text("print_name", "Họ tên in", before.PrintName);
-        var title = form.Text("professional_title", "Chức danh", before.ProfessionalTitle);
-        var license = form.Text("license_number", "Số giấy phép", before.LicenseNumber);
-        form.fields.Children.Add(Label("Phạm vi chuyên môn · Không cấp thêm quyền"));
-        var boxes = before.AllowedScopes.Select(value => new CheckBox
-            { Content = value, IsChecked = before.Scopes.Contains(value) }).ToArray();
-        form.inputs.Add("scopes", boxes[0]);
-        foreach (var box in boxes) form.fields.Children.Add(box);
-        var saved = false;
-        form.submit.Click += async (_, _) => await form.RunAsync(async () =>
-        {
-            var scopes = boxes.Where(x => x.IsChecked == true).Select(x => (string)x.Content).ToArray();
-            await api.SavePractitionerAsync(before, Read(name), Read(title), Read(license), scopes, ct);
-            return saved = true;
-        });
-        await form.ShowAsync(gate);
-        return saved;
     }
 }

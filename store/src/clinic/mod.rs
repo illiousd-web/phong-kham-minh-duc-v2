@@ -101,7 +101,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn require(&self, permission: Permission) -> Result<()> {
+    pub(crate) fn require(&self, permission: Permission) -> Result<()> {
         permission
             .allows(&self.user.roles)
             .then_some(())

@@ -1,13 +1,12 @@
-//! K17, L1. All people, document numbers and catalogue rows are synthetic.
+//! K17 B. Only fictitious patients, contact details and catalog samples.
 use super::*;
 
 const PROFILE: &str = "patients/administrative";
 const FIRST: &str = "patients/administrative?id=1";
-const SEARCH: &str = "patients/document-search";
 
-async fn add(a: &App, reception: &str, name: &str) {
+async fn add(a: &App, desk: &str, name: &str) {
     a.post(
-        reception,
+        desk,
         "patients",
         json!({"full_name":format!("Giả lập K17 {name}")}),
     )
@@ -15,26 +14,25 @@ async fn add(a: &App, reception: &str, name: &str) {
 }
 
 fn update(id: i64, version: i64, patient: Value) -> Value {
-    json!({"id":id, "version":version, "patient":patient})
+    json!({"id":id,"version":version,"patient":patient})
 }
 
 #[tokio::test]
-async fn k17_document_visibility_follows_assignment_and_full_access_is_audited() {
+async fn k17_only_reception_edits_and_doctor_read_follows_assignment() {
     let a = App::start().await;
     let desk = a.actor("reception").await;
     let doctor = a.actor("doctor").await;
     let other = a.actor("doctor").await;
-    add(&a, &desk, "giấy tờ").await;
-    let p = a.get(&desk, FIRST).await;
-    assert_eq!(p["version"], 0);
-    assert!(p["document_number"].is_null() && p["ethnicity_code"].is_null());
-    let number = "DEMO17X42";
-    let body = update(
+    add(&a, &desk, "chỉ tên").await;
+    let first = a.get(&desk, FIRST).await;
+    assert_eq!(first["version"], 0);
+    assert!(first["sex"].is_null() && first["ethnicity_code"].is_null());
+    let p = update(
         1,
         0,
-        json!({"document_type":"passport","document_number":number,"sex":"Nữ"}),
+        json!({"sex":"Không rõ","emergency_name":"Liên hệ giả K17",
+        "emergency_phone":"+84 000-000-017","emergency_relationship":"Người thân giả"}),
     );
-    let q = json!({"document_number":number});
     for role in [
         "nurse",
         "admin",
@@ -47,15 +45,12 @@ async fn k17_document_visibility_follows_assignment_and_full_access_is_audited()
     ] {
         let actor = a.actor(role).await;
         a.send(&actor, "GET", FIRST, "", Value::Null, 403).await;
-        a.send(&actor, "POST", SEARCH, "", q.clone(), 403).await;
-        a.send(&actor, "PATCH", PROFILE, "", body.clone(), 403)
+        a.send(&actor, "PATCH", PROFILE, &random(), p.clone(), 403)
             .await;
     }
-    let saved = a.send(&desk, "PATCH", PROFILE, "", body.clone(), 200).await;
-    assert!(!saved.to_string().contains(number));
-    assert_eq!(saved["warnings"], json!([]));
+    a.send(&desk, "PATCH", PROFILE, &random(), p.clone(), 200)
+        .await;
     a.send(&doctor, "GET", FIRST, "", Value::Null, 403).await;
-    assert_eq!(a.post(&doctor, SEARCH, q.clone()).await["items"], json!([]));
     let visit = a.post(&desk, "visits", json!({"patient_id":1})).await;
     let id = &visit["id"];
     a.post(&desk, "queue", json!({"visit_id":id,"version":1}))
@@ -69,285 +64,247 @@ async fn k17_document_visibility_follows_assignment_and_full_access_is_audited()
         200,
     )
     .await;
-    a.send(&doctor, "PATCH", PROFILE, "", body, 403).await;
-    for actor in [&desk, &doctor] {
-        let profile = a.get(actor, FIRST).await;
-        assert_eq!(profile["document_number"], number);
-        let page = a.post(actor, SEARCH, q.clone()).await;
-        assert_eq!(page["items"][0]["document_masked"], "••••7X42");
-        assert_eq!(page["items"][0]["version"], 1);
-        assert!(!page.to_string().contains(number));
-        for s in ["DEMO17", "demo17x42"] {
-            assert_eq!(
-                a.post(actor, SEARCH, json!({"document_number":s})).await["items"],
-                json!([])
-            );
-        }
-        assert!(
-            !a.get(actor, "patients?id=1")
-                .await
-                .to_string()
-                .contains(number)
-        );
-    }
+    a.send(&doctor, "PATCH", PROFILE, &random(), p, 403).await;
+    let profile = a.get(&doctor, FIRST).await;
+    assert_eq!(profile["sex"], "Không rõ");
+    assert_eq!(profile["emergency_phone"], "+84000000017");
     a.send(&other, "GET", FIRST, "", Value::Null, 403).await;
-    let other_id = a.get(&other, "session").await["id"].clone();
+    let next = a.get(&other, "session").await["id"].clone();
     a.post(
         &doctor,
         "visits/transfer",
-        json!({"visit_id":id,"version":3,"doctor_id":other_id,"reason":"Bàn giao giả lập K17"}),
+        json!({"visit_id":id,"version":3,"doctor_id":next,"reason":"Bàn giao giả lập K17"}),
     )
     .await;
     a.send(&doctor, "GET", FIRST, "", Value::Null, 403).await;
+    assert_eq!(a.get(&other, FIRST).await, profile);
     assert!(
-        a.post(&doctor, SEARCH, q).await["items"]
-            .as_array()
-            .unwrap()
-            .is_empty()
+        a.get(&desk, "patients?id=1")
+            .await
+            .get("emergency_name")
+            .is_none()
     );
-    assert_eq!(a.get(&other, FIRST).await["document_number"], number);
-    a.check(
-        "SELECT count(*)=3 AND count(DISTINCT actor_id)=3 FROM v2.audit_log
-             WHERE action='patient_document_viewed' AND patient_id=1",
-    )
-    .await;
-    a.check("SELECT NOT EXISTS (SELECT FROM v2.audit_log a WHERE a::text LIKE '%DEMO17X42%')")
-        .await;
+    a.check("SELECT NOT EXISTS(SELECT FROM v2.audit_log a WHERE a::text LIKE '%Liên hệ giả K17%')
+             AND NOT EXISTS(SELECT FROM v2.request_receipts r WHERE r.receipt::text LIKE '%Liên hệ giả K17%')").await;
 }
 
 #[tokio::test]
-async fn k17_partial_patch_document_validation_duplicate_warning_and_two_editors() {
+async fn k17_idempotence_partial_patch_atomic_history_and_two_editors() {
     let a = App::start().await;
     let desk = a.actor("reception").await;
     let peer = a.actor("reception").await;
     add(&a, &desk, "A").await;
-    add(&a, &desk, "B").await;
     for (fields, field) in [
         (json!({}), "patient"),
-        (
-            json!({"document_type":"identity","document_number":"１２３４５６７８９０１２"}),
-            "document_number",
-        ),
-        (
-            json!({"document_type":"identity","document_number":"000000"}),
-            "document_number",
-        ),
-        (
-            json!({"document_type":"none","document_number":"FAKE17"}),
-            "document_type",
-        ),
-        (
-            json!({"document_type":"passport","document_number":"ABC12"}),
-            "document_number",
-        ),
-        (
-            json!({"document_type":"passport","document_number":"ABC/12"}),
-            "document_number",
-        ),
-        (
-            json!({"document_type":"passport","document_number":"A".repeat(41)}),
-            "document_number",
-        ),
-        (json!({"sex":"unknown"}), "sex"),
-        (json!({"occupation":"x".repeat(181)}), "occupation"),
-        (json!({"workplace":"x".repeat(301)}), "workplace"),
+        (json!({"sex":"other"}), "sex"),
         (json!({"address_detail":"x".repeat(301)}), "address_detail"),
+        (json!({"emergency_name":"x".repeat(121)}), "emergency_name"),
+        (json!({"emergency_phone":"abc1234"}), "emergency_phone"),
+        (json!({"occupation_code":"NO-SUCH-CODE"}), "occupation_code"),
+        (
+            json!({"emergency_relationship":"x".repeat(101)}),
+            "emergency_relationship",
+        ),
     ] {
         let err = a
-            .send(&desk, "PATCH", PROFILE, "", update(1, 0, fields), 422)
+            .send(
+                &desk,
+                "PATCH",
+                PROFILE,
+                &random(),
+                update(1, 0, fields),
+                422,
+            )
             .await;
         assert_eq!(err["code"], "INVALID_ADMINISTRATIVE_FIELD");
         assert_eq!(err["field"], field);
-        assert!(!err.to_string().contains("FAKE17"));
     }
-    a.send(
-        &desk,
-        "PATCH",
-        PROFILE,
-        "",
-        update(1, 0, json!({"province":"Giả mạo"})),
-        400,
-    )
-    .await;
-    a.check("SELECT NOT EXISTS(SELECT FROM v2.patient_administrative)")
-        .await;
-    let fields = json!({"document_type":"identity","document_number":"000000000017","workplace":"Đơn vị giả",
-                      "occupation":"Nghề giả","address_detail":"Số nhà giả"});
-    let (left, right) = tokio::join!(
-        call(
-            &a.router,
+    for invalid in [
+        json!({"document_number":"INVALID"}),
+        json!({"occupation":"Chữ giả"}),
+        json!({"province":"Giả mạo"}),
+    ] {
+        a.send(
             &desk,
             "PATCH",
             PROFILE,
-            "",
-            update(1, 0, fields.clone())
-        ),
-        call(
-            &a.router,
-            &peer,
-            "PATCH",
-            PROFILE,
-            "",
-            update(1, 0, fields.clone())
+            &random(),
+            update(1, 0, invalid),
+            400,
         )
+        .await;
+    }
+    let body = update(
+        1,
+        0,
+        json!({"sex":"Khác","address_detail":"Địa chỉ cũ giả K17"}),
     );
-    assert_eq!(winner(left, right, "STALE_VERSION")["version"], 1);
-    let retype = update(1, 1, json!({"document_type":"passport"}));
-    let err = a.send(&desk, "PATCH", PROFILE, "", retype, 422).await;
-    assert_eq!(err["field"], "document_number");
-    let duplicate = a
-        .send(&desk, "PATCH", PROFILE, "", update(2, 0, fields), 200)
+    a.send(&desk, "PATCH", PROFILE, "", body.clone(), 400).await;
+    a.check("SELECT NOT EXISTS(SELECT FROM v2.patient_administrative_history)")
         .await;
-    assert_eq!(duplicate["warnings"].as_array().unwrap().len(), 1);
-    let search = a
-        .post(
-            &desk,
-            SEARCH,
-            json!({"document_number":"000000000017","limit":1}),
-        )
+    let key = random();
+    a.db.batch_execute(
+        "CREATE TRIGGER fail_history BEFORE INSERT ON v2.patient_administrative_history
+         FOR EACH ROW EXECUTE FUNCTION v2.reject_record_change()",
+    )
+    .await
+    .unwrap();
+    a.send(&desk, "PATCH", PROFILE, &key, body.clone(), 503)
         .await;
-    assert_eq!(search["next"], 1);
-    assert_eq!(search["items"][0]["document_masked"], "••••0017");
-    let page = a
-        .post(
-            &desk,
-            SEARCH,
-            json!({"document_number":"000000000017","after":1}),
-        )
+    a.check("SELECT administrative_version=0 AND address_detail IS NULL
+             AND NOT EXISTS(SELECT FROM v2.request_receipts WHERE operation='patient.administrative')
+             FROM v2.patients WHERE id=1").await;
+    a.db.batch_execute("DROP TRIGGER fail_history ON v2.patient_administrative_history")
+        .await
+        .unwrap();
+    let (one, two) = tokio::join!(
+        call(&a.router, &desk, "PATCH", PROFILE, &key, body.clone()),
+        call(&a.router, &desk, "PATCH", PROFILE, &key, body.clone())
+    );
+    assert_eq!(one, (200, json!({"version":1})));
+    assert_eq!(one, two);
+    let changed = update(
+        1,
+        0,
+        json!({"sex":"Khác","address_detail":"Địa chỉ cũ giả K17","emergency_phone":null}),
+    );
+    assert_eq!(
+        a.send(&desk, "PATCH", PROFILE, &key, changed, 409).await["code"],
+        "IDEMPOTENCY_CONFLICT"
+    );
+    a.check("SELECT count(*)=1 FROM v2.patient_administrative_history")
         .await;
-    assert_eq!(page["items"][0]["id"], 2);
-    a.send(
-        &desk,
-        "PATCH",
-        PROFILE,
-        "",
-        update(1, 1, json!({"workplace":null})),
-        200,
-    )
-    .await;
-    let p = a.get(&desk, FIRST).await;
-    assert_eq!(p["version"], 2);
-    assert!(p["workplace"].is_null());
-    assert_eq!(p["address_detail"], "Số nhà giả");
-    assert_eq!(p["occupation"], "Nghề giả");
-    assert_eq!(p["document_number"], "000000000017");
-    a.check(
-        "SELECT administrative_fields=ARRAY['workplace'] FROM v2.audit_log
-        WHERE action='patient_administrative_updated' AND patient_id=1 ORDER BY id DESC LIMIT 1",
-    )
-    .await;
-    a.check(
-        "SELECT NOT EXISTS(SELECT FROM v2.audit_log a WHERE a::text LIKE '%000000000017%'
-           OR a::text LIKE '%Đơn vị giả%' OR a::text LIKE '%Số nhà giả%')",
-    )
-    .await;
-    a.send(
-        &desk,
-        "PATCH",
-        PROFILE,
-        "",
-        update(1, 2, json!({"document_type":"none","document_number":null})),
-        200,
-    )
-    .await;
-    assert!(a.get(&desk, FIRST).await["document_number"].is_null());
+    let edit = update(1, 1, json!({"sex":null,"emergency_name":"Liên hệ giả"}));
+    let (left_key, right_key) = (random(), random());
+    let (left, right) = tokio::join!(
+        call(&a.router, &desk, "PATCH", PROFILE, &left_key, edit.clone()),
+        call(&a.router, &peer, "PATCH", PROFILE, &right_key, edit)
+    );
+    assert_eq!(winner(left, right, "STALE_VERSION")["version"], 2);
+    assert_eq!(
+        a.send(&desk, "PATCH", PROFILE, &key, body, 200).await,
+        json!({"version":1})
+    );
+    let current = a.get(&desk, FIRST).await;
+    assert_eq!(current["version"], 2);
+    assert!(current["sex"].is_null());
+    assert_eq!(current["address_detail"], "Địa chỉ cũ giả K17");
     assert_eq!(a.get(&desk, "patients?id=1").await["version"], 1);
-}
-
-async fn import(a: &App, admin: &str, kind: &str, version: &str, items: Value) {
-    let mut body = json!({"kind":kind,"document_number":"FAKE-L1","source":"Giả lập K17","version":version,"items":items});
-    let preview = a.post(admin, "catalogs/preview", body.clone()).await;
-    body["proof"] = preview["fingerprint"].clone();
-    a.post(admin, "catalogs/import", body).await;
+    a.check(
+        "SELECT count(*)=2 AND count(DISTINCT after_profile->>'version')=2
+              FROM v2.patient_administrative_history WHERE patient_id=1
+              AND actor_id IS NOT NULL AND recorded_at IS NOT NULL",
+    )
+    .await;
+    a.check("SELECT before_profile->>'sex'='Khác' AND after_profile->>'sex' IS NULL
+             AND after_profile->>'emergency_name'='Liên hệ giả' FROM v2.patient_administrative_history
+             ORDER BY id DESC LIMIT 1").await;
+    for sql in [
+        "UPDATE v2.patient_administrative_history SET after_profile='{}'",
+        "DELETE FROM v2.patient_administrative_history",
+        "TRUNCATE v2.patient_administrative_history",
+    ] {
+        assert!(a.db.batch_execute(sql).await.is_err());
+    }
+    // Editing pre-existing K3 identity fields is also tracked, without
+    // invalidating the independent K17 administrative version.
+    a.send(
+        &desk,
+        "PATCH",
+        "patients",
+        "",
+        update(1, 1, json!({"full_name":"Giả lập K17 B"})),
+        200,
+    )
+    .await;
+    a.check(
+        "SELECT before_profile->>'full_name'='Giả lập K17 A'
+             AND after_profile->>'full_name'='Giả lập K17 B' FROM v2.patient_administrative_history
+             ORDER BY id DESC LIMIT 1",
+    )
+    .await;
+    assert_eq!(a.get(&desk, FIRST).await, current);
 }
 
 #[tokio::test]
-async fn k17_current_references_only_free_occupation_and_frozen_names_after_reload() {
+async fn k17_only_active_choices_correct_parent_and_snapshot_after_reload() {
+    use super::catalogs::seed;
     let a = App::start().await;
-    let admin = a.actor("admin").await;
+    let manager = a.actor("manager").await;
     let desk = a.actor("reception").await;
-    for (kind, items) in [
-        (
-            "province",
-            json!([{"code":"01","name":"Tỉnh giả A"},{"code":"02","name":"Tỉnh giả B"}]),
-        ),
-        (
-            "commune",
-            json!([{"code":"000017","name":"Xã giả A","parent_code":"01","official_code":"00017"}]),
-        ),
-        ("occupation", json!([{"code":"TEST17","name":"Nghề giả A"}])),
-        ("ethnicity", json!([{"code":"01","name":"Dân tộc giả A"}])),
-    ] {
-        import(&a, &admin, kind, "V1", items).await;
-    }
+    let area = include_str!("../../../docs/dvhc.fake.csv");
+    let jobs = include_str!("../../../docs/occupation.fake.csv");
+    seed(&a, &manager, "import-dvhc", area).await;
+    seed(
+        &a,
+        &manager,
+        "import-ethnic",
+        include_str!("../../../docs/ethnic.fake.csv"),
+    )
+    .await;
+    seed(&a, &manager, "import-occupation", jobs).await;
     add(&a, &desk, "địa chỉ").await;
-    let invalid = update(1, 0, json!({"province_code":"02","commune_code":"000017"}));
-    assert_eq!(
-        a.send(&desk, "PATCH", PROFILE, "", invalid, 422).await["field"],
-        "commune_code"
+    for p in [
+        json!({"province_code":"99","commune_code":"98001"}),
+        json!({"commune_code":"98001"}),
+    ] {
+        let err = a
+            .send(&desk, "PATCH", PROFILE, &random(), update(1, 0, p), 422)
+            .await;
+        assert_eq!(err["field"], "commune_code");
+    }
+    let good = update(
+        1,
+        0,
+        json!({"province_code":"98","commune_code":"98001",
+         "ethnicity_code":"01","occupation_code":"FAKE01","address_detail":"Thôn giả"}),
     );
-    a.send(&desk,"PATCH",PROFILE,"",update(1,0,json!({
-        "province_code":"01","commune_code":"000017","occupation_code":"TEST17","ethnicity_code":"01"
-    })),200).await;
-    import(
+    a.send(&desk, "PATCH", PROFILE, &random(), good, 200).await;
+    let smaller = area
+        .lines()
+        .filter(|r| !r.ends_with("98001"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    seed(&a, &manager, "import-dvhc", &smaller).await;
+    seed(
         &a,
-        &admin,
-        "commune",
-        "V2",
-        json!([{"code":"0".repeat(80),"name":"Xã giả B","parent_code":"02"}]),
+        &manager,
+        "import-occupation",
+        &jobs.replace("Nghề giả 01", "Nghề giả đổi tên"),
     )
     .await;
-    import(
-        &a,
-        &admin,
-        "ethnicity",
-        "V2",
-        json!([{"code":"01","name":"Dân tộc giả đổi tên"}]),
-    )
-    .await;
-    let unrelated = update(
+    let edit = update(
         1,
         1,
-        json!({"workplace":"Nơi giả","ethnicity_code":"01","commune_code":"000017"}),
+        json!({"emergency_name":"Người liên hệ giả","commune_code":"98001"}),
     );
-    a.send(&desk, "PATCH", PROFILE, "", unrelated, 200).await;
+    a.send(&desk, "PATCH", PROFILE, &random(), edit, 200).await;
     let p = a.get(&desk, FIRST).await;
-    assert_eq!(p["occupation"], "Nghề giả A");
-    assert_eq!(p["ethnicity"], "Dân tộc giả A");
-    assert_eq!(p["commune"], "Xã giả A");
-    assert_eq!(p["official_commune_code"], "00017");
+    assert_eq!(p["occupation"], "Nghề giả 01");
+    assert_eq!(p["ethnicity"], "Dân tộc giả 01");
+    assert_eq!(p["commune"], "Xã giả A1");
     assert_eq!(p["province"], "Tỉnh giả A");
     add(&a, &desk, "hồ sơ mới").await;
-    let retired = update(2, 0, json!({"province_code":"01","commune_code":"000017"}));
-    a.send(&desk, "PATCH", PROFILE, "", retired, 422).await;
+    let retired = update(2, 0, json!({"province_code":"98","commune_code":"98001"}));
+    a.send(&desk, "PATCH", PROFILE, &random(), retired, 422)
+        .await;
     a.send(
         &desk,
         "PATCH",
         PROFILE,
-        "",
-        update(1, 2, json!({"province_code":"02"})),
+        &random(),
+        update(1, 2, json!({"province_code":"99"})),
         422,
     )
     .await;
-    a.send(
-        &desk,
-        "PATCH",
-        PROFILE,
-        "",
-        update(
-            1,
-            2,
-            json!({
-                "province_code":"02","commune_code":"0".repeat(80),"occupation":"Nghề tự nhập giả"
-            }),
-        ),
-        200,
-    )
-    .await;
-    let now = a.get(&desk, FIRST).await;
-    assert!(now["official_commune_code"].is_null() && now["occupation_code"].is_null());
-    assert_eq!(now["occupation"], "Nghề tự nhập giả");
-    assert_eq!(now["commune"], "Xã giả B");
-    assert_eq!(now["commune_code"], "0".repeat(80));
-    assert_eq!(a.get(&desk, "patients?id=1").await["version"], 1);
+    let replacement = update(
+        1,
+        2,
+        json!({"province_code":"99","commune_code":"99001","occupation_code":null}),
+    );
+    a.send(&desk, "PATCH", PROFILE, &random(), replacement, 200)
+        .await;
+    let p = a.get(&desk, FIRST).await;
+    assert!(p["occupation"].is_null() && p["occupation_code"].is_null());
+    assert_eq!(p["commune"], "Xã giả B1");
 }

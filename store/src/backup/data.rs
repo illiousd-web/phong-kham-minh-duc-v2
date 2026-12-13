@@ -34,8 +34,20 @@ const TABLES: &[Table] = &[
         "token_hash:bytea user_id:int8 expires_at:timestamptz idle_until:timestamptz",
     ),
     Table(
+        "catalog_versions",
+        "!id:int8 kind:text source_doc:text effective_from:date imported_at:timestamptz imported_by:int8 row_count:int4 sha256:text",
+    ),
+    Table(
+        "standard_catalog",
+        "kind:text code:text name:text parent_code:text aliases:text official_code:text active:bool details:jsonb search_key:text import_id:int8 parent_kind:text",
+    ),
+    Table(
+        "catalog_version_items",
+        "import_id:int8 kind:text code:text name:text parent_code:text aliases:text official_code:text details:jsonb",
+    ),
+    Table(
         "patients",
-        "!id:int8 *code:text full_name:text search_name:text birth_date:date phone:text version:int8 *phone_key:text",
+        "!id:int8 *code:text full_name:text search_name:text birth_date:date phone:text version:int8 *phone_key:text administrative_version:int8 sex:text ethnicity_code:text ethnicity:text occupation_code:text occupation:text province_code:text province:text commune_code:text commune:text address_detail:text emergency_name:text emergency_relationship:text emergency_phone:text *ethnicity_kind:text *occupation_kind:text *province_kind:text *commune_kind:text",
     ),
     Table(
         "allergy_history",
@@ -186,24 +198,20 @@ const TABLES: &[Table] = &[
         "!id:int8 day:date original_day:date source:text record_id:int8 amount:int8 reason:text actor_id:int8 created_at:timestamptz",
     ),
     Table(
-        "catalog_imports",
-        "!id:int8 kind:text document_number:text document_date:date source:text version:text fingerprint:text imported_by:int8 created_at:timestamptz row_count:int4 applied:bool",
-    ),
-    Table(
-        "standard_catalog",
-        "kind:text code:text name:text parent_code:text aliases:text official_code:text active:bool details:jsonb search_key:text import_id:int8 parent_kind:text",
-    ),
-    Table(
         "practitioner_profiles",
-        "user_id:int8 version:int8 print_name:text professional_title:text license_number:text scopes:_text actor_id:int8 recorded_at:timestamptz",
+        "user_id:int8 version:int8 print_name:text professional_title:text license_number:text scope:text issued_on:date issued_at:text actor_id:int8 recorded_at:timestamptz",
     ),
     Table(
-        "patient_administrative",
-        "patient_id:int8 version:int8 sex:text document_type:text document_number:text ethnicity_code:text ethnicity:text province_code:text province:text commune_code:text commune:text official_commune_code:text occupation_code:text occupation:text workplace:text address_detail:text *ethnicity_kind:text *province_kind:text *commune_kind:text *occupation_kind:text",
+        "clinic_profile",
+        "version:int8 name:text address:text phone:text license_number:text medical_lead:text logo_path:text reason:text actor_id:int8 recorded_at:timestamptz",
+    ),
+    Table(
+        "patient_administrative_history",
+        "!id:int8 patient_id:int8 actor_id:int8 recorded_at:timestamptz before_profile:jsonb after_profile:jsonb",
     ),
     Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 administrative_fields:_text",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8",
     ),
     // Install closed-day fences last: old receipts, completion events and
     // adjustments load with their original timestamps and guards enabled.
@@ -366,7 +374,8 @@ pub(super) async fn drop_schema(tx: &Transaction<'_>) -> Result<()> {
     check_schema(tx).await?;
     let tables = table_list();
     tx.batch_execute(&format!(
-        "DROP TABLE {tables} RESTRICT;
+        "DROP FUNCTION v2.patient_profile(v2.patients) RESTRICT;
+         DROP TABLE {tables} RESTRICT;
          DROP FUNCTION v2.reject_audit_change(), v2.reject_record_change(),
                        v2.phone_key(text), v2.clinic_now(),
                        v2.require_transfer(), v2.require_stock_postings(),

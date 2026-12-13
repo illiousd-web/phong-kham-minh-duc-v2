@@ -273,7 +273,7 @@ public sealed partial class ExamPage : UserControl, IDisposable
     {
         if (disposed || !editor.Loaded || editor.Busy || editor.NeedsReload || dialogs.IsOpen || navigating ||
             XamlRoot is null || editor.Visit.DoctorId != api.User.Id) return;
-        await ProfileDialog.ReadOnlyAsync(api, dialogs, XamlRoot, editor.Patient, scope);
+        await ProfileDialog.ReadOnlyAsync(editor, dialogs, XamlRoot, scope);
     }
 
     private async void ReloadClicked(object sender, RoutedEventArgs args)

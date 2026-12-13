@@ -2,26 +2,23 @@ using System.Net;
 using System.Text.Json;
 using MinhDuc.Core;
 
-// Synthetic transport fixtures only. No patient or public catalogue data.
 internal static class K17Cases
 {
-    private const string Draft = """
-        {"kind":"province","document_number":"TEST","source":"Giả lập","version":"1",
-         "items":[{"code":"99","name":"Tỉnh giả lập"}]}
-        """;
-
+    // All examples in this transport fixture are synthetic. No catalogue or patient data is bundled.
     internal static IEnumerable<(string Name, Func<Task> Run)> All()
     {
-        yield return ("K17: masked document search uses exact HTTPS body, not URL", Search);
-        yield return ("K17: independent patient version, sparse PATCH, explicit nulls and snapshots", Patch);
-        yield return ("K17: document type change and occupation transitions", Changes);
-        yield return ("K17: no replay after field rejection, stale version or transport loss", Errors);
-        yield return ("K17: parent-scoped catalogue choices and PL02 links", Catalog);
-        yield return ("K17: catalogue proof bound to preview; change, cancel, replay and stale", Import);
-        yield return ("K17: non-admin cannot open or import catalogue; malformed input rejected", Access);
-        yield return ("K17: account practitioner metadata from server, no role mutation", Practitioner);
-        yield return ("K17: doctor sees separate live administrative metadata only on explicit read", Doctor);
-        yield return ("K17: WinUI wiring, safe actions and input cleanup", Structure);
+        yield return ("K17: name-only reception, independently versioned optional profile", Minimal);
+        yield return ("K17: profile failure cannot resubmit a successful K3 intake", Intake);
+        yield return ("K17: emergency contact, old address and sparse nulls retain historical labels", Patch);
+        yield return ("K17: no write replay after field rejection, stale version or lost response", Errors);
+        yield return ("K17: two-level official codes, retired items excluded from new selections", Catalog);
+        yield return ("K17: read-only versions, metadata, previous labels and PL02 links", Versions);
+        yield return ("K17: catalogue visibility by role and kind; no manager access via admin", Access);
+        yield return ("K17: clinic creation requires name and reason, safe versioned update", Clinic);
+        yield return ("K17: practitioner entered by manager from doctor list, not K1 role editor", Practitioner);
+        yield return ("K17: completed exam reads only captured profile, no backfill or live data", Snapshot);
+        yield return ("K17: open exam requests current administrative data only on explicit read", Doctor);
+        yield return ("K17: WinUI routing, field errors, safe actions, no local import or printing", Structure);
     }
 
     private static void Check(bool ok, string reason)
@@ -36,17 +33,33 @@ internal static class K17Cases
         throw new Exception("Expected " + typeof(T).Name);
     }
 
-    private static async Task Search()
+    private static async Task Minimal()
     {
         using var server = new Server();
         var api = await server.Open("reception");
-        var list = await api.SearchDocumentAsync(" FAKE0001 ", 12, default);
-        var row = list.Items.Single();
-        Check(server.Path == "patients/document-search" && server.Method == HttpMethod.Post &&
-            server.Body.GetProperty("document_number").GetString() == "FAKE0001" &&
-            server.Body.GetProperty("after").GetInt64() == 12 && list.Cursor == "32", "document body and cursor");
-        Check(row.Patient.Id == 32 && row.Masked == "••••0001" &&
-            (row with { DocumentMasked = "ABCD" }).Masked == "••••", "mask");
+        Check(ClinicRules.Validate(new PatientInput("Bệnh nhân giả lập", null, null), new DateOnly(2030, 1, 1)) is null,
+            "only name required");
+        var p = await api.AdministrativeAsync(32, default);
+        Check(p.CommuneCode == "00011" && p.Version == 5 && p.OccupationCode == "TEST" &&
+            !p.ToString().Contains("Giả"), "optional fields and snapshot");
+        await Fails<ArgumentException>(() => api.SaveAdministrativeAsync(p, p, default));
+        await Fails<ArgumentException>(() => api.SaveAdministrativeAsync(p, p with { Id = 1 }, default));
+        await Fails<ArgumentException>(() => api.SaveAdministrativeAsync(p, p with { Version = 9 }, default));
+        Check(server.Writes == 0, "no cross-profile mutation");
+    }
+
+    private static async Task Intake()
+    {
+        using var server = new Server();
+        var api = await server.Open("reception");
+        var flow = new ReceptionWorkflow(api);
+        var patient = await flow.CreateAsync(new PatientInput("Bệnh nhân giả lập", null, null), default);
+        var before = await api.AdministrativeAsync(patient.Id, default);
+        server.Fail = 503;
+        await Fails<HttpRequestException>(() => api.SaveAdministrativeAsync(before, before with { Sex = "Khác" }, default));
+        server.Fail = 0;
+        var reopened = await api.AdministrativeAsync(patient.Id, default);
+        Check(!flow.Creating && patient.Id == reopened.Id && server.Creates == 1 && server.Writes == 1, "do not recreate");
     }
 
     private static async Task Patch()
@@ -54,36 +67,20 @@ internal static class K17Cases
         using var server = new Server();
         var api = await server.Open("reception");
         var before = await api.AdministrativeAsync(32, default);
-        Check(before.OfficialCommuneCode == "00011" && before.Version == 5 && before.OccupationCode == "TEST" &&
-            !before.ToString().Contains("FAKE0001"), "snapshot");
-        var receipt = await api.SaveAdministrativeAsync(before, before with { Workplace = null }, default);
+        var next = before with { AddressDetail = "Địa chỉ cũ giả lập", EmergencyName = "Liên hệ giả lập",
+            EmergencyRelationship = "Khác", EmergencyPhone = null, Sex = "Không rõ" };
+        var receipt = await api.SaveAdministrativeAsync(before, next, default);
         var changed = server.Body.GetProperty("patient");
         Check(server.Method == HttpMethod.Patch && server.Path == "patients/administrative" &&
             server.Body.GetProperty("version").GetInt64() == 5 && server.Body.GetProperty("id").GetInt64() == 32 &&
-            changed.EnumerateObject().Single().Name == "workplace" &&
-            changed.GetProperty("workplace").ValueKind == JsonValueKind.Null, "sparse deletion");
-        Check(receipt.Version == 6 && receipt.Warnings.Length == 1, "warning despite success");
-        await Fails<ArgumentException>(() => api.SaveAdministrativeAsync(before, before, default));
-        await Fails<ArgumentException>(() => api.SaveAdministrativeAsync(before, before with { Id = 1 }, default));
-        await Fails<ArgumentException>(() => api.SaveAdministrativeAsync(before, before with { Version = 9 }, default));
-        Check(server.Writes == 1, "no unsafe PATCH");
-    }
-
-    private static async Task Changes()
-    {
-        using var server = new Server();
-        var api = await server.Open("reception");
-        var p = await api.AdministrativeAsync(32, default);
-        var edits = p.Changes(p with { ProvinceCode = "98", CommuneCode = null, OccupationCode = null,
-            Occupation = "Tự khai giả lập", DocumentType = "none", DocumentNumber = null });
+            changed.EnumerateObject().Count() == 5 && changed.GetProperty("emergency_phone").ValueKind == JsonValueKind.Null &&
+            changed.GetProperty("emergency_name").GetString() == next.EmergencyName &&
+            changed.GetProperty("address_detail").GetString() == next.AddressDetail && receipt.Version == 6, "sparse edit");
+        var edits = before.Changes(before with { ProvinceCode = "98", CommuneCode = null,
+            OccupationCode = null, EthnicityCode = "UNKNOWN" });
         Check(edits["commune_code"] is null && edits["occupation_code"] is null &&
-            edits["occupation"] == "Tự khai giả lập" && edits["document_number"] is null &&
-            !edits.ContainsKey("official_commune_code") && !edits.ContainsKey("ethnicity"), "dependent clears");
-        var typed = p with { DocumentType = "identity", DocumentNumber = new string('0', 12) };
-        Check(typed.Changes(typed with { DocumentType = "passport" })["document_number"] == typed.DocumentNumber,
-            "type change requires explicitly retyped number");
-        var selected = p.Changes(p with { OccupationCode = "TEST2", Occupation = null });
-        Check(selected.Count == 1 && selected["occupation_code"] == "TEST2", "code only");
+            edits["ethnicity_code"] == "UNKNOWN" && !edits.ContainsKey("ethnicity") && !edits.ContainsKey("occupation"),
+            "only server resolves labels");
     }
 
     private static async Task Errors()
@@ -91,10 +88,9 @@ internal static class K17Cases
         using var server = new Server();
         var api = await server.Open("reception");
         var p = await api.AdministrativeAsync(32, default);
-        Task Submit() => api.SaveAdministrativeAsync(p, p with { AddressDetail = "Giả" }, default);
+        Task Submit() => api.SaveAdministrativeAsync(p, p with { AddressDetail = "Mới giả lập" }, default);
         server.Fail = 422;
-        var invalid = await Fails<ClinicProblem>(Submit);
-        Check(invalid.Problem?.Field == "commune_code", "server field");
+        Check((await Fails<ClinicProblem>(Submit)).Problem?.Field == "commune_code", "server field");
         server.Fail = 409;
         Check((await Fails<ClinicProblem>(Submit)).Status == 409, "stale");
         server.Fail = 503;
@@ -109,107 +105,141 @@ internal static class K17Cases
         await Fails<ArgumentException>(() => api.CatalogAsync("commune", null, "", 0, false, default));
         var rows = await api.CatalogAsync("commune", "99", "gia & lap", 30, false, default);
         Check(server.Requests == 1 && server.Path.Contains("limit=30&offset=30&parent_code=99&q=gia%20%26%20lap") &&
-            rows.Items.Single().OfficialCode == "00011" && rows.Items.Single().Code == "09", "TMS and official code");
+            rows.Items.Single().Code == "00011", "leading zeroes and escaped filter");
         await Fails<JsonException>(() => api.CatalogAsync("commune", "98", "", 0, false, default));
-        var technical = await api.CatalogAsync("technical_pl02", null, "", 0, false, default);
-        Check(technical.Items.Single().Links!.Single().NeedsReview, "source link not inferred");
+        server.Retired = true;
+        await Fails<JsonException>(() => api.CatalogAsync("commune", "99", "", 0, false, default));
+        Check(server.Writes == 0, "read only");
     }
 
-    private static async Task Import()
+    private static async Task Versions()
     {
-        using var server = new Server();
-        var api = await server.Open("admin");
-        var batch = new CatalogImport(api);
-        await Fails<ArgumentException>(() => batch.ApplyAsync(Draft, default));
-        await batch.PreviewAsync(Draft, default);
-        Check(batch.Ready && !server.Body.TryGetProperty("proof", out _), "no pre-approved proof");
-        await Fails<ArgumentException>(() => batch.ApplyAsync(Draft + " ", default));
-        await batch.PreviewAsync(Draft, default);
-        batch.Discard();
-        await Fails<ArgumentException>(() => batch.ApplyAsync(Draft, default));
-        var page = await batch.PreviewAsync(Draft, default);
-        var result = await batch.ApplyAsync(Draft, default);
-        Check(page.Total == 1 && page.Inactive == 8 && server.Imports == 1 && result.ImportId == 72 &&
-            server.Body.GetProperty("proof").GetString() == "SYNTHETIC" &&
-            server.Body.GetProperty("items")[0].GetProperty("code").GetString() == "99", "exact preview and proof");
-        await Fails<ArgumentException>(() => batch.ApplyAsync(Draft, default));
-        await batch.PreviewAsync(Draft, default);
-        server.Fail = 409;
-        await Fails<ClinicProblem>(() => batch.ApplyAsync(Draft, default));
-        Check(!batch.Ready && server.Imports == 2, "no replay after stale proof");
+        using var server = new Server { Retired = true };
+        var api = await server.Open("stockkeeper");
+        var version = (await api.CatalogVersionsAsync("commune", 0, default)).Items.Single();
+        Check(version.Id == 4 && version.SourceDoc == "Nguồn giả" && version.EffectiveFrom == "2030-01-01" &&
+            version.RowCount == 99 && version.ImportedBy == 2 && version.Sha256.Length == 64, "version");
+        var rows = await api.CatalogAsync("commune", "99", "", 0, true, default, version.Id);
+        Check(server.Path.Contains("version_id=4") && server.Path.Contains("include_inactive=true") &&
+            !rows.Items.Single().Active, "historical filter");
+        await Fails<JsonException>(() => api.CatalogAsync("commune", "99", "", 0, true, default, 5));
+        var technical = await api.CatalogAsync("technical_pl02", null, "", 0, false, default);
+        Check(technical.Items.Single().Links!.Single().NeedsReview && server.Writes == 0, "source link not inferred");
     }
 
     private static async Task Access()
     {
-        foreach (var role in new[] { "manager", "reception", "doctor", "lab", "stockkeeper" })
+        foreach (var role in new[] { "manager", "reception", "doctor", "lab", "stockkeeper", "admin", "nurse", "ksk" })
         {
+            var catalog = role is "admin" or "manager" or "reception" or "doctor" or "lab" or "stockkeeper";
+            Check(NavigationPolicy.Allows(Screen.Catalogs, [role]) == catalog &&
+                NavigationPolicy.AllowsCatalog("technical_pl02", [role]) == catalog &&
+                NavigationPolicy.AllowsCatalog("province", [role]) == (catalog && role != "lab") &&
+                !NavigationPolicy.CanPrint(Screen.Catalogs, [role]), "read navigation");
+            foreach (var view in new[] { Screen.ClinicProfile, Screen.Practitioners })
+                Check(NavigationPolicy.Allows(view, [role]) == (role == "manager") &&
+                    !NavigationPolicy.CanPrint(view, [role]), "no administrator privilege inference");
+            if (role == "manager") continue;
             using var server = new Server();
             var api = await server.Open(role);
-            Check(!NavigationPolicy.Allows(Screen.Catalogs, [role]), "no administration screen");
-            await Fails<ClinicProblem>(() => new CatalogImport(api).PreviewAsync(Draft, default));
-            Check(server.Requests == 0, "no preview");
+            await Fails<ClinicProblem>(() => api.DoctorsAsync(default));
+            await Fails<ClinicProblem>(() => api.ReadClinicAsync(default));
+            Check(server.Requests == 0, "no management request");
         }
-        using var admin = new Server();
-        var batch = new CatalogImport(await admin.Open("admin"));
-        Check(NavigationPolicy.Allows(Screen.Catalogs, ["admin"]) &&
-            !NavigationPolicy.CanPrint(Screen.Catalogs, ["admin"]), "admin UI only");
-        await Fails<ArgumentException>(() => batch.PreviewAsync(Draft.Replace("\"kind\"", "\"proof\":\"fake\",\"kind\""), default));
-        await Fails<JsonException>(() => batch.PreviewAsync(Draft.Replace("\"kind\"", "\"kind\":\"fake\",\"kind\""), default));
-        Check(admin.Requests == 0, "no malformed request");
+    }
+
+    private static async Task Clinic()
+    {
+        using var server = new Server();
+        var api = await server.Open("manager");
+        var empty = await api.ReadClinicAsync(default);
+        Check(empty.Version == 0, "not set");
+        var p = empty with { Name = "Phòng khám giả lập", Address = "Địa chỉ giả", Phone = "0000000000",
+            MedicalLead = "Người giả lập", LicenseNumber = "TEST", LogoPath = "fake/mark.svg" };
+        await Fails<ClinicProblem>(() => api.SaveClinicAsync(empty, "Test", default));
+        await Fails<ClinicProblem>(() => api.SaveClinicAsync(p, " \u200b ", default));
+        Check(server.Writes == 0, "required reason and name");
+        var ack = await api.SaveClinicAsync(p, "Kiểm thử", default);
+        Check(ack.Version == 1 && server.Writes == 1 && server.Path == "clinic-profile" &&
+            server.Body.GetProperty("expected_version").GetInt64() == 0 &&
+            server.Body.GetProperty("reason").GetString() == "Kiểm thử" &&
+            server.Body.GetProperty("logo_path").GetString() == p.LogoPath &&
+            server.Body.GetProperty("medical_lead").GetString() == p.MedicalLead, "clinic request");
+        server.Fail = 409;
+        await Fails<ClinicProblem>(() => api.SaveClinicAsync(p, "Kiểm thử", default));
+        Check(server.Writes == 2, "no implicit stale resubmission");
     }
 
     private static async Task Practitioner()
     {
         using var server = new Server();
-        var api = await server.Open("admin");
-        var p = await api.PractitionerAsync(8, default);
-        Check(p.AllowedScopes.Length == 2 && p.Scopes.Single() == "Nội", "server scopes");
-        await Fails<ArgumentException>(() => api.SavePractitionerAsync(p, "A", null, null, ["Sai"], default));
-        var after = await api.SavePractitionerAsync(p, null, p.ProfessionalTitle, p.LicenseNumber, [], default);
+        var api = await server.Open("manager");
+        var doctor = (await api.DoctorsAsync(default)).Single();
+        Check(!doctor.Active && doctor.UserId == 8, "inactive doctor retained");
+        var p = await api.PractitionerAsync(doctor.UserId, default);
+        Check(p.Scope == "Phạm vi giả" && p.Version == 1, "metadata");
+        await Fails<ClinicProblem>(() => api.SavePractitionerAsync(p with { IssuedOn = "2030-02-31" }, default));
+        var next = p with { IssuedOn = "2030-02-28", IssuedAt = "Nơi cấp giả", PrintName = null };
+        var after = await api.SavePractitionerAsync(next, default);
         Check(server.Writes == 1 && server.Method == HttpMethod.Patch && server.Path == "users/practitioner" &&
-            server.Body.GetProperty("user_id").GetInt64() == 8 && server.Body.GetProperty("version").GetInt64() == 1 &&
+            server.Body.GetProperty("user_id").GetInt64() == 8 && server.Body.GetProperty("expected_version").GetInt64() == 1 &&
             server.Body.GetProperty("print_name").ValueKind == JsonValueKind.Null &&
-            server.Body.GetProperty("scopes").GetArrayLength() == 0 && server.Body.EnumerateObject().Count() == 4 &&
-            after.Version == 2, "metadata only");
+            server.Body.GetProperty("issued_on").GetString() == next.IssuedOn &&
+            server.Body.GetProperty("issued_at").GetString() == next.IssuedAt &&
+            !server.Body.TryGetProperty("roles", out _) && after.Version == 2, "doctor metadata only");
+    }
+
+    private static async Task Snapshot()
+    {
+        using var server = new Server { Closed = true };
+        var exam = new ExamEditor(await server.Open("doctor"), 7);
+        await exam.LoadAsync(default);
+        var frozen = await exam.AdministrativeAsync(default);
+        Check(exam.Completed && frozen?.AddressDetail == "Bản chụp giả" && exam.Patient.Phone is null && server.Requests == 3, "frozen metadata");
+        server.Legacy = true;
+        await exam.LoadAsync(default);
+        Check(await exam.AdministrativeAsync(default) is null && server.Requests == 6, "never backfill");
     }
 
     private static async Task Doctor()
     {
         using var server = new Server();
-        var api = await server.Open("doctor");
-        var profile = await api.AdministrativeAsync(32, default);
-        var exam = File.ReadAllText("client/Shell/Pages/ExamPage.xaml.cs");
-        var form = File.ReadAllText("client/Shell/Pages/ProfileDialog.cs");
-        var view = form[form.IndexOf("Task ReadOnlyAsync", StringComparison.Ordinal)..
-            form.IndexOf("Task<AdministrativeSave?> PatientAsync", StringComparison.Ordinal)];
-        Check(profile.Id == 32 && server.Requests == 1 && server.Method == HttpMethod.Get &&
-            exam.Contains("editor.Visit.DoctorId != api.User.Id") && exam.Contains("ProfileDialog.ReadOnlyAsync") &&
-            !view.Contains("SaveAdministrativeAsync") && !view.Contains("Print") &&
-            view.Contains("view.Opened") && view.Contains("api.AdministrativeAsync"), "explicit and read-only");
+        var exam = new ExamEditor(await server.Open("doctor"), 7);
+        await exam.LoadAsync(default);
+        Check(server.Requests == 3, "explicit request required");
+        var profile = await exam.AdministrativeAsync(default);
+        Check(profile?.Id == 32 && server.Requests == 4 && server.Method == HttpMethod.Get &&
+            server.Path == "patients/administrative?id=32", "current profile only for open visit");
     }
 
     private static Task Structure()
     {
         var pages = "client/Shell/Pages/";
         var profile = File.ReadAllText(pages + "ProfileDialog.cs");
-        var catalog = File.ReadAllText(pages + "CatalogPage.cs");
-        Check(profile.Contains("province.Changed = commune.Reset") && profile.Contains("number.ClearUndoRedoHistory()") &&
-            profile.Contains("row.Masked") && profile.Contains("SetIsDataValidForForm") &&
-            profile.Contains("DefaultButton = ContentDialogButton.Close") && profile.Contains("SuppressEnter(dialog)") &&
-            profile.Contains("SuppressEnter(submit)") && profile.Contains("if (busy || scope.IsCancellationRequested)") &&
-            profile.Contains("submit.IsEnabled = !stale"), "safe profile editor");
-        Check(catalog.Contains("AccountConfirmation.ShowAsync") && catalog.Contains("SuppressEnter(button)") &&
-            catalog.Contains("batch.TextChanging") && catalog.Contains("import.Discard()") &&
-            File.ReadAllText(pages + "AccountPage.cs").Contains("ProfileDialog.PractitionerAsync") &&
-            File.ReadAllText(pages + "ReceptionPage.xaml.cs").Contains("ProfileDialog.PatientAsync"), "K6 and K11 entry points");
+        var catalog = File.ReadAllText(pages + "CatalogPage.cs") + File.ReadAllText("client/Core/CatalogApi.cs");
+        var practice = File.ReadAllText(pages + "PracticePage.cs");
+        Check(profile.Contains("province.Changed = commune.Reset") && profile.Contains("emergency_phone") &&
+            profile.Contains("SetIsDataValidForForm") && profile.Contains("DefaultButton = ContentDialogButton.Close") &&
+            profile.Contains("SuppressEnter(dialog)") && profile.Contains("SuppressEnter(submit)") &&
+            profile.Contains("if (busy || scope.IsCancellationRequested)") && profile.Contains("submit.IsEnabled = !stale"),
+            "safe profile editor");
+        Check(!catalog.Contains("HttpMethod.Post") && !catalog.Contains("HttpMethod.Patch") &&
+            practice.IndexOf("AccountConfirmation.ShowAsync(dialogs, XamlRoot, \"Lưu phiên bản mới?", StringComparison.Ordinal) is var gate &&
+            gate >= 0 && gate < practice.IndexOf("api.SaveClinicAsync", StringComparison.Ordinal) &&
+            gate < practice.IndexOf("api.SavePractitionerAsync", StringComparison.Ordinal) && practice.Contains("SuppressEnter(save)") &&
+            !practice.Contains("PrintAsync") && !practice.Contains("File.") && practice.Contains("LoadDoctorAsync") &&
+            File.ReadAllText(pages + "ReceptionPage.xaml.cs").Contains("ProfileDialog.PatientAsync") &&
+            File.ReadAllText(pages + "ExamPage.xaml.cs").Contains("ProfileDialog.ReadOnlyAsync"), "entry points");
         return Task.CompletedTask;
     }
 
     private sealed class Server : HttpMessageHandler
     {
         private readonly string token = new('a', 64);
+        private readonly HashSet<string> keys = [];
         private string role = "";
-        internal int Writes, Requests, Imports, Fail;
+        internal int Writes, Requests, Creates, Fail;
+        internal bool Closed, Legacy, Retired;
         internal string Path = "";
         internal HttpMethod Method = HttpMethod.Get;
         internal JsonElement Body;
@@ -234,36 +264,48 @@ internal static class K17Cases
             Path = request.RequestUri.PathAndQuery["/api/v2/".Length..];
             Method = request.Method;
             Requests++;
-            if (Method == HttpMethod.Patch) Writes++;
-            if (Path == "catalogs/import") Imports++;
-            if (request.Content is not null)
+            if (Method == HttpMethod.Post && Path == "patients")
             {
-                using var doc = JsonDocument.Parse(await request.Content.ReadAsByteArrayAsync(ct));
-                Body = doc.RootElement.Clone();
+                Creates++;
+                return Reply(new { id = 32, code = "TEST", full_name = "Bệnh nhân giả lập" });
             }
-            if (Fail == 422) return Reply(new { code = "INVALID_ADMINISTRATIVE_FIELD", field = "commune_code" }, 422);
-            if (Fail == 409) return Reply(new { code = Path == "catalogs/import" ? "CATALOG_STALE" : "STALE_VERSION" }, 409);
-            if (Fail == 503) throw new HttpRequestException();
+            if (Method == HttpMethod.Patch)
+            {
+                Writes++;
+                var key = request.Headers.GetValues("Idempotency-Key").Single();
+                Check(key.Length == 32 && key.All(Uri.IsHexDigit) && keys.Add(key), "fresh idempotency key");
+                using var doc = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(ct));
+                Body = doc.RootElement.Clone();
+                if (Fail == 422) return Reply(new { code = "INVALID_ADMINISTRATIVE_FIELD", field = "commune_code" }, 422);
+                if (Fail == 409) return Reply(new { code = "STALE_VERSION" }, 409);
+                if (Fail == 503) throw new HttpRequestException();
+                return Reply(new { version = Path switch
+                    { "patients/administrative" => 6, "users/practitioner" => 2, "clinic-profile" => 1, _ => throw new Exception() } });
+            }
+            Check(Method == HttpMethod.Get, "read only");
             return Path switch
             {
                 "patients/administrative?id=32" => Reply(new { id = 32, version = 5,
-                    document_type = "passport", document_number = "FAKE0001", province_code = "99", commune_code = "09",
-                    official_commune_code = "00011", occupation_code = "TEST", occupation = "Nghề giả", workplace = "Giả" }),
-                "patients/administrative" => Reply(new { id = 32, version = 6, warnings = new[] { "Trùng" } }),
-                "patients/document-search" => Reply(new { items = new[] { new { id = 32, full_name = "Giả lập",
-                    code = "TEST", document_masked = "••••0001" } }, next = 32 }),
-                "users/practitioner?user_id=8" => Reply(new { user_id = 8, version = 1, print_name = "Giả lập",
-                    allowed_scopes = new[] { "Nội", "Ngoại" }, scopes = new[] { "Nội" } }),
-                "users/practitioner" => Reply(new { user_id = 8, version = 2,
-                    allowed_scopes = new[] { "Nội", "Ngoại" }, scopes = Array.Empty<string>() }),
-                "catalogs/preview" => Reply(new { fingerprint = "SYNTHETIC", total = 1, added = 1, updated = 0, inactive = 8,
-                    items = new[] { new { kind = "province", code = "99", name = "Tỉnh giả lập", active = true } } }),
-                "catalogs/import" => Reply(new { imported = 1, import_id = 72, added = 1, updated = 0, inactive = 8 }),
+                    province_code = "99", commune_code = "00011", emergency_phone = "0000000000",
+                    occupation_code = "TEST", occupation = "Nghề giả", address_detail = "Giả" }),
+                "visits?id=7" => Reply(new { id = 7, patient_id = 32, version = 1, doctor_id = 1,
+                    service_date = "2030-01-02", status = Closed ? "completed" : "in_progress" }),
+                "patients?id=32" => Reply(new { id = 32, code = "TEST", full_name = "Giả", phone = "0000000000", allergy = new { state = "unknown" } }),
+                "exams?visit_id=7" => Reply(new { state = Closed ? "completed" : "draft", revision = 1, version = 1,
+                    doctor_id = 1, data = new { patient = new { code = "TEST", full_name = "Giả", service_date = "2030-01-02",
+                        administrative = Legacy ? null : new { id = 32, version = 2, address_detail = "Bản chụp giả" } },
+                        diagnoses = Array.Empty<object>(), content = new { } } }),
+                "practitioners" => Reply(new { items = new[] { new { user_id = 8, display_name = "Bác sĩ giả", active = false } } }),
+                "users/practitioner?user_id=8" => Reply(new { user_id = 8, version = 1, print_name = "Giả lập", scope = "Phạm vi giả" }),
+                "clinic-profile" => Reply(new { version = 0 }),
+                "catalogs/versions?kind=commune&limit=30&offset=0" => Reply(new { total = 1,
+                    items = new[] { new { id = 4, kind = "commune", row_count = 99, source_doc = "Nguồn giả",
+                        effective_from = "2030-01-01", imported_by = 2, imported_at = "2030-01-01T00:00:00Z", sha256 = new string('a', 64) } } }),
                 _ when Path.StartsWith("catalogs?kind=commune") => Reply(new { total = 31,
-                    items = new[] { new { kind = "commune", code = "09", parent_code = "99", active = true,
-                        official_code = "00011", name = "Xã giả lập" } } }),
+                    items = new[] { new { kind = "commune", code = "00011", parent_code = "99", active = !Retired,
+                        version_id = 4, name = "Xã giả lập" } } }),
                 _ when Path.StartsWith("catalogs?kind=technical_pl02") => Reply(new { total = 1,
-                    items = new[] { new { kind = "technical_pl02", code = "1", active = true, name = "Giả",
+                    items = new[] { new { kind = "technical_pl02", code = "1", active = true, name = "Giả", version_id = 2,
                         links = new[] { new { fragment = "FAKE", needs_review = true } } } } }),
                 _ => throw new Exception("Unexpected path")
             };

@@ -3,7 +3,8 @@ using System.Text.Json;
 namespace MinhDuc.Core;
 
 public sealed record IcdItem(string Code, string Name);
-internal sealed record ExamHeader(string Code, string FullName, string? BirthDate, string ServiceDate);
+internal sealed record ExamHeader(string Code, string FullName, string? BirthDate, string ServiceDate,
+                                  AdministrativeProfile? Administrative = null, string? Phone = null);
 internal sealed record ExamData(ExamHeader Patient, Dictionary<string, JsonElement> Content,
                                 IcdItem[] Diagnoses, decimal? Bmi);
 internal sealed record ExamRead(string State, long Version, long Revision, ExamData Data,

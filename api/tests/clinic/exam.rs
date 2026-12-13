@@ -39,6 +39,17 @@ async fn exam_workflow() {
         "Đau giả lập 1"
     );
     a.post(&r, "patients", json!({"full_name":"Giả lập"})).await;
+    a.send(
+        &r,
+        "PATCH",
+        "patients/administrative",
+        &random(),
+        json!({
+            "id":1,"version":0,"patient":{"sex":"Khác","address_detail":"Địa chỉ giả khi khám"}
+        }),
+        200,
+    )
+    .await;
     a.post(&r, "visits", json!({"patient_id":1})).await;
     a.post(&r, "queue", json!({"visit_id":1,"version":1})).await;
     a.send(
@@ -130,6 +141,33 @@ async fn exam_workflow() {
     a.send(&doctor, "PATCH", "exams", "", draft(2, data.clone()), 409)
         .await;
     let original = a.get(&doctor, "exams?visit_id=1").await;
+    assert_eq!(
+        original["data"]["patient"]["administrative"]["address_detail"],
+        "Địa chỉ giả khi khám"
+    );
+    a.send(
+        &r,
+        "PATCH",
+        "patients/administrative",
+        &random(),
+        json!({
+            "id":1,"version":1,"patient":{"address_detail":"Địa chỉ giả sau khám"}
+        }),
+        200,
+    )
+    .await;
+    a.send(
+        &r,
+        "PATCH",
+        "patients",
+        "",
+        json!({
+            "id":1,"version":1,"patient":{"full_name":"Đổi tên giả sau khám"}
+        }),
+        200,
+    )
+    .await;
+    assert_eq!(a.get(&doctor, "exams?visit_id=1").await, original);
     let s = Session::begin(&mut a.db, &admin, Permission::Admin)
         .await
         .unwrap();
@@ -159,6 +197,10 @@ async fn exam_workflow() {
     )
     .await;
     a.post(&doctor, "exams/corrections", correction).await;
+    assert_eq!(
+        a.get(&doctor, "exams?visit_id=1").await["data"]["patient"],
+        original["data"]["patient"]
+    );
     assert_eq!(
         a.get(&doctor, "exams?visit_id=1&revision=1").await,
         original

@@ -23,6 +23,14 @@ public sealed class ExamEditor(ClinicApi api, long visitId, TimeProvider? clock 
     public bool Loaded { get; private set; }
     public Visit Visit { get; private set; } = null!;
     public Patient Patient { get; private set; } = null!;
+    private AdministrativeProfile? historicalProfile;
+
+    public async Task<AdministrativeProfile?> AdministrativeAsync(CancellationToken ct)
+    {
+        if (!Loaded || NeedsReload || Visit.DoctorId != api.User.Id) throw new ClinicProblem(403, null);
+        return Completed ? historicalProfile : await api.AdministrativeAsync(Patient.Id, ct);
+    }
+
     public string DoctorName { get; private set; } = "";
     public DateTimeOffset? RegisteredAt => Visit?.RegisteredAt;
     public DateTimeOffset? RecordedAt { get; private set; }
@@ -94,16 +102,20 @@ public sealed class ExamEditor(ClinicApi api, long visitId, TimeProvider? clock 
         if (patient.Id != visit.PatientId || patient.Allergy is null) throw new JsonException();
         _ = ClinicRules.AllergyLabel(patient.Allergy.State);
         var contents = exam is null ? new Dictionary<string, string>() : ExamFields.Read(exam.Data.Content);
+        AdministrativeProfile? snapshot = null;
         if (exam is { State: "completed" })
         {
             // Only allergy is live. Snapshot demographics and ICD names are immutable.
             var header = exam.Data.Patient;
+            snapshot = header.Administrative;
+            if (snapshot is not null && snapshot.Id != patient.Id) throw new JsonException();
             if (string.IsNullOrWhiteSpace(header.Code) || header.Code != patient.Code) throw new JsonException();
-            patient = patient with { FullName = header.FullName, Code = header.Code, BirthDate = header.BirthDate };
+            patient = patient with { FullName = header.FullName, Code = header.Code, BirthDate = header.BirthDate, Phone = header.Phone };
             visit = visit with { ServiceDate = header.ServiceDate, Status = "completed" };
         }
         ct.ThrowIfCancellationRequested();
         Visit = visit;
+        historicalProfile = snapshot;
         Patient = patient;
         DoctorName = user.DisplayName;
         Version = exam?.Version ?? 0;

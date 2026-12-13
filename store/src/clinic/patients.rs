@@ -5,7 +5,7 @@ use duplicates::Target;
 use time::Date;
 use tokio_postgres::Row;
 
-pub(super) fn summary(row: &Row) -> Value {
+fn summary(row: &Row) -> Value {
     json!({"id":row.get::<_,i64>("id"), "code":row.get::<_,&str>("code"),
         "full_name":row.get::<_,&str>("full_name"),
         "birth_date":row.get::<_,Option<Date>>("birth_date").map(|d|d.to_string()),
@@ -95,7 +95,7 @@ impl Session<'_> {
         let old = self
             .tx
             .query_opt(
-                "SELECT full_name,birth_date,phone,version,search_name FROM v2.patients WHERE id=$1",
+                "SELECT id,code,full_name,birth_date,phone,version,search_name FROM v2.patients WHERE id=$1",
                 &[&id],
             )
             .await?
@@ -130,9 +130,12 @@ impl Session<'_> {
             .await?;
         let row = self.tx.query_opt(
             "UPDATE v2.patients SET full_name=$3,search_name=$4,birth_date=$5,phone=$6,version=version+1
-             WHERE id=$1 AND version=$2 RETURNING version",
+             WHERE id=$1 AND version=$2 RETURNING version,id,code,full_name,birth_date,phone",
             &[&id,&version,&f.name,&f.search,&f.birth,&f.phone]).await?;
-        let version = self.patient_version(id, row).await?;
+        let updated = row.ok_or(Error::Stale)?;
+        let version = updated.get::<_, i64>(0);
+        self.patient_history(id, &summary(&old), &summary(&updated))
+            .await?;
         self.log_patient("patient.edit", id, reviewed).await?;
         Ok(json!({"id":id,"version":version}))
     }

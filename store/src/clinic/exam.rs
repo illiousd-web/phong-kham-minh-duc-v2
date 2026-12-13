@@ -198,7 +198,8 @@ impl Session<'_> {
             ))?;
             diagnoses.push(json!({"code":r.get::<_,&str>(0),"name":name}));
         }
-        let patient:Value=self.tx.query_one("SELECT jsonb_build_object('code',p.code,'full_name',p.full_name,'birth_date',p.birth_date,'service_date',v.service_date)
+        let patient:Value=self.tx.query_one("SELECT jsonb_build_object('code',p.code,'full_name',p.full_name,'birth_date',p.birth_date,'service_date',v.service_date,
+           'phone',p.phone,'administrative',v2.patient_profile(p))
           FROM v2.visits v JOIN v2.patients p ON p.id=v.patient_id WHERE v.id=$1",&[&id]).await?.get(0);
         Ok(
             json!({"patient":patient,"content":content,"diagnoses":diagnoses,"bmi":bmi.map(|n|n as f64/10.0)}),
@@ -271,12 +272,15 @@ impl Session<'_> {
         if !(1..=500).contains(&reason.chars().count()) {
             return Err(Error::Field("reason"));
         }
-        let latest=self.tx.query_opt("SELECT revision FROM v2.exam_snapshots WHERE visit_id=$1 ORDER BY revision DESC LIMIT 1",&[&id]).await?.ok_or(Error::MissingRecord)?;
+        let latest=self.tx.query_opt("SELECT revision,content->'patient' FROM v2.exam_snapshots WHERE visit_id=$1 ORDER BY revision DESC LIMIT 1",&[&id]).await?.ok_or(Error::MissingRecord)?;
         if latest.get::<_, i64>(0) != c.revision {
             return Err(Error::Stale);
         }
         let next = c.revision + 1;
-        let snapshot = self.render_exam(id, &c.content, true).await?;
+        let mut snapshot = self.render_exam(id, &c.content, true).await?;
+        // A later clinical correction does not replace a closed exam's
+        // demographic snapshot, even when it predates K17.
+        snapshot["patient"] = latest.get::<_, Option<Value>>(1).unwrap_or(Value::Null);
         self.tx.execute("INSERT INTO v2.exam_snapshots(visit_id,revision,doctor_id,content,reason) VALUES ($1,$2,$3,$4,$5)",&[&id,&next,&self.user.id,&snapshot,&reason]).await?;
         self.log_clinic("exam.correct", None, Some(id)).await?;
         Ok(json!({"revision":next}))

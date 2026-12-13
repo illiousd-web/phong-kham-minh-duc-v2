@@ -12,8 +12,7 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Endpoint {
     CatalogList,
-    CatalogPreview,
-    CatalogImport,
+    CatalogVersions,
     SettlementDay,
     SettlementReports,
     AssignCashier,
@@ -50,6 +49,9 @@ enum Endpoint {
     Roles,
     PractitionerRead,
     PractitionerEdit,
+    PractitionerList,
+    ClinicProfileRead,
+    ClinicProfileEdit,
     Reset,
     DebtRead,
     DebtWrite,
@@ -57,7 +59,6 @@ enum Endpoint {
     PatientRead,
     AdministrativeGet,
     AdministrativePatch,
-    DocumentSearch,
     PatientSearch,
     PatientCreate,
     PatientEdit,
@@ -107,8 +108,7 @@ impl Endpoint {
     fn access(self) -> Access {
         use Permission::*;
         match self {
-            CatalogList => Access::Required(CatalogRead),
-            CatalogPreview | CatalogImport => Access::Required(Admin),
+            CatalogList | CatalogVersions => Access::Required(CatalogRead),
             SettlementDay | MatchTransfer => Access::Required(BillRead),
             Handover => Access::Required(Reception),
             AssignCashier | SettlementReports | ReturnHandover | CloseDay | CorrectReceipt => {
@@ -135,8 +135,9 @@ impl Endpoint {
             Receive | Preview | Issue | RequestChange => Access::Required(StockWrite),
             ApproveChange => Access::Required(StockApprove),
             Current | Change | Logout => Access::Required(Session),
-            List | Create | Edit | Lock | Unlock | Roles | Reset | PractitionerRead
-            | PractitionerEdit => Access::Required(Admin),
+            List | Create | Edit | Lock | Unlock | Roles | Reset => Access::Required(Admin),
+            PractitionerRead | PractitionerEdit | PractitionerList | ClinicProfileRead
+            | ClinicProfileEdit => Access::Required(ProfileManage),
             DebtRead | DebtWrite => Access::Required(Debt),
             ApproveDiscount => Access::Required(Discount),
             Prices => Access::Required(PriceRead),
@@ -147,7 +148,7 @@ impl Endpoint {
             }
             Billing(Action::Select | Action::Pay | Action::Print) => Access::Required(Reception),
             PatientRead | PatientSearch | VisitRead => Access::Required(ClinicRead),
-            AdministrativeGet | DocumentSearch => Access::Required(AdministrativeRead),
+            AdministrativeGet => Access::Required(AdministrativeRead),
             AdministrativePatch => Access::Required(Reception),
             QueueRead => Access::Required(ReadQueue),
             VisitCancel => Access::Required(CancelVisit),
@@ -195,8 +196,7 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::POST, "stock/request", RequestChange),
     (MethodFilter::POST, "stock/approve", ApproveChange),
     (MethodFilter::GET, "catalogs", CatalogList),
-    (MethodFilter::POST, "catalogs/preview", CatalogPreview),
-    (MethodFilter::POST, "catalogs/import", CatalogImport),
+    (MethodFilter::GET, "catalogs/versions", CatalogVersions),
     (MethodFilter::GET, "icd", Icd),
     (MethodFilter::GET, "drugs", Drugs),
     (MethodFilter::GET, "prescriptions", PrescriptionRead),
@@ -219,6 +219,9 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::POST, "users/reset-password", Reset),
     (MethodFilter::GET, "users/practitioner", PractitionerRead),
     (MethodFilter::PATCH, "users/practitioner", PractitionerEdit),
+    (MethodFilter::GET, "practitioners", PractitionerList),
+    (MethodFilter::GET, "clinic-profile", ClinicProfileRead),
+    (MethodFilter::PATCH, "clinic-profile", ClinicProfileEdit),
     (MethodFilter::GET, "patients", PatientRead),
     (
         MethodFilter::GET,
@@ -229,11 +232,6 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
         MethodFilter::PATCH,
         "patients/administrative",
         AdministrativePatch,
-    ),
-    (
-        MethodFilter::POST,
-        "patients/document-search",
-        DocumentSearch,
     ),
     (MethodFilter::POST, "patients/search", PatientSearch),
     (MethodFilter::POST, "patients", PatientCreate),
@@ -303,9 +301,7 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
     for &(method, path, op) in ROUTES {
         // At most 30 service names of 80 Unicode characters; JSON serializers
         // can escape a non-BMP character as two six-byte surrogate sequences.
-        let max_bytes = if matches!(op, CatalogPreview | CatalogImport) {
-            12 * 1024 * 1024
-        } else if matches!(
+        let max_bytes = if matches!(
             op,
             PublishPrices | SalePublish | SalePreview | SalePay | SaleDiscount | SaleRequest
         ) {
@@ -470,10 +466,11 @@ fn failure(e: Error) -> Response {
             "INVALID_ADMINISTRATIVE_FIELD",
             match field {
                 "patient" => "Cần gửi ít nhất một trường hành chính",
-                "document_type" => "Hãy chọn loại giấy tờ hoặc bỏ số giấy tờ",
-                "document_number" => {
-                    "Kiểm tra số giấy tờ: 12 chữ số định danh hoặc 6–40 chữ cái Latin và chữ số hộ chiếu"
-                }
+                "emergency_phone" => "Số điện thoại liên hệ khẩn cần có 7–15 chữ số",
+                "sex" => "Chọn Nam, Nữ, Khác, Không rõ hoặc để trống",
+                "reason" => "Cần nhập lý do lưu hồ sơ phòng khám",
+                "issued_on" => "Nhập ngày cấp hợp lệ theo dạng YYYY-MM-DD",
+                "logo_path" => "Dùng đường dẫn tương đối trong thư mục logo của máy chủ",
                 "commune_code" => "Xã/phường không thuộc tỉnh đã chọn hoặc đã ngừng dùng",
                 "occupation_code" | "province_code" | "ethnicity_code" => {
                     "Hãy chọn mã đang sử dụng trong danh mục"
@@ -814,9 +811,8 @@ async fn dispatch(
         PrescriptionSave
             | QueueProgress
             | ExamFinish
-            | CatalogPreview
-            | CatalogImport
             | PractitionerEdit
+            | ClinicProfileEdit
             | AdministrativePatch
     ) {
         client
@@ -993,20 +989,20 @@ async fn perform(
             session.roles(p.id, &p.roles).await?;
         }
         PractitionerRead => return session.practitioner(query(uri)?).await,
-        PractitionerEdit => return session.save_practitioner(parse(body)?).await,
+        PractitionerEdit => return session.save_practitioner(key(headers)?, parse(body)?).await,
+        PractitionerList => return session.practitioners().await,
+        ClinicProfileRead => return session.clinic_profile().await,
+        ClinicProfileEdit => {
+            return session
+                .save_clinic_profile(key(headers)?, parse(body)?)
+                .await;
+        }
         Reset => {
             let p: ResetPassword = parse(body)?;
             session.reset(p.id, p.new_password).await?;
         }
         CatalogList => return session.catalogs(query(uri)?).await,
-        CatalogPreview | CatalogImport => {
-            let input = parse(body).map_err(|_| Error::Catalog {
-                code: "CATALOG_INVALID",
-                field: "items",
-                line: None,
-            })?;
-            return session.import_catalog(input, op == CatalogImport).await;
-        }
+        CatalogVersions => return session.catalog_versions(query(uri)?).await,
         Icd => {
             let p: IcdFilter = query(uri)?;
             return session
@@ -1040,8 +1036,11 @@ async fn perform(
         }
         PatientRead => return session.patient(query::<Target>(uri)?.id).await,
         AdministrativeGet => return session.administrative(query::<Target>(uri)?.id).await,
-        AdministrativePatch => return session.patch_administrative(parse(body)?).await,
-        DocumentSearch => return session.document_search(parse(body)?).await,
+        AdministrativePatch => {
+            return session
+                .patch_administrative(key(headers)?, parse(body)?)
+                .await;
+        }
         PatientSearch => {
             let p: Search = parse(body)?;
             return session.search(&p.q, p.after, p.limit).await;
@@ -1249,8 +1248,7 @@ fn every_route_has_an_explicit_policy() {
     for &(method, path, op) in ROUTES {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
-            "catalogs" => Access::Required(Permission::CatalogRead),
-            "catalogs/preview" | "catalogs/import" => Access::Required(Permission::Admin),
+            "catalogs" | "catalogs/versions" => Access::Required(Permission::CatalogRead),
             "icd" | "drugs" | "prescriptions" | "exams" | "exams/finish" | "exams/corrections" => {
                 Access::Required(Permission::Examine)
             }
@@ -1293,9 +1291,7 @@ fn every_route_has_an_explicit_policy() {
             "patients/administrative" if method == MethodFilter::PATCH => {
                 Access::Required(Permission::Reception)
             }
-            "patients/administrative" | "patients/document-search" => {
-                Access::Required(Permission::AdministrativeRead)
-            }
+            "patients/administrative" => Access::Required(Permission::AdministrativeRead),
             "patients/allergies" => Access::Required(Permission::Clinical),
             "visits" if method == MethodFilter::PATCH => Access::Required(Permission::CancelVisit),
             "visits/transfer" => Access::Required(Permission::TransferVisit),
@@ -1312,17 +1308,17 @@ fn every_route_has_an_explicit_policy() {
             }
             "debts" => Access::Required(Permission::Debt),
             "discounts/approve" => Access::Required(Permission::Discount),
-            "users"
-            | "users/lock"
-            | "users/unlock"
-            | "users/roles"
-            | "users/reset-password"
-            | "users/practitioner" => Access::Required(Permission::Admin),
+            "users" | "users/lock" | "users/unlock" | "users/roles" | "users/reset-password" => {
+                Access::Required(Permission::Admin)
+            }
+            "users/practitioner" | "practitioners" | "clinic-profile" => {
+                Access::Required(Permission::ProfileManage)
+            }
             _ => panic!("Missing policy for {path}"),
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 87);
+    assert_eq!(keys.len(), 88);
 }
 
 #[tokio::test]

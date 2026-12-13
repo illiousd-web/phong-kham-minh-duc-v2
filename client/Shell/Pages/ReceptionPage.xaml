@@ -16,7 +16,6 @@
                             <Button x:Name="SearchButton" Content="Tìm bệnh nhân" Click="SearchClicked" />
                             <Button x:Name="MoreButton" Content="Trang tiếp" Click="MoreClicked" IsEnabled="False"/>
                         </StackPanel>
-                        <Button x:Name="DocumentButton" Content="Tìm theo số giấy tờ" Click="DocumentClicked" />
                         <ListView x:Name="Results" Height="270" SelectionMode="Single" SelectionChanged="PatientSelected"
                                   AutomationProperties.Name="Kết quả tìm bệnh nhân" />
                     </StackPanel>
@@ -37,12 +36,13 @@
                             BorderThickness="1" CornerRadius="{StaticResource ClinicCardRadius}" Padding="16">
                         <StackPanel Spacing="10">
                             <TextBlock Text="Tạo hồ sơ mới" FontSize="{StaticResource ClinicSectionSize}" FontWeight="SemiBold"/>
-                            <TextBlock Text="Tìm hồ sơ trước khi tạo. Chỉ họ tên là bắt buộc." TextWrapping="Wrap"
+                            <TextBlock Text="Tìm hồ sơ trước khi tạo. Chỉ họ tên là bắt buộc. Sau khi tạo, chọn Hồ sơ hành chính để bổ sung thông tin." TextWrapping="Wrap"
                                        Foreground="{StaticResource ClinicQuiet}" />
                             <TextBox x:Name="FullName" Header="Họ và tên" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"/>
                             <TextBox x:Name="BirthDate" Header="Ngày sinh (YYYY-MM-DD)" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"/>
                             <TextBox x:Name="Phone" Header="Số điện thoại" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"/>
                             <Button x:Name="CreateButton" Content="Tạo bệnh nhân" Click="CreateClicked" />
+                            <Button x:Name="CreateAndEditButton" Content="Tạo và bổ sung hành chính" Click="CreateClicked" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
