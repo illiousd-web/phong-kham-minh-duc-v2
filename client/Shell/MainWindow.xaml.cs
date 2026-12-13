@@ -244,7 +244,7 @@ public sealed partial class MainWindow : Window
         PageTitle.Text = Label(selected);
         PrintButton.Visibility = NavigationPolicy.CanPrint(selected, session!.User!.Roles)
             ? Visibility.Visible : Visibility.Collapsed;
-        PrintButton.Content = selected == Screen.Prescription ? "Xem mẫu · F4" : "In · F4";
+        PrintButton.Content = "In · F4";
         PageContent.Content = selected switch
         {
             Screen.Queue => queuePage ??= new QueuePage(clinic!, dialogs, workspaceLifetime!.Token, OpenExamAsync),
@@ -405,6 +405,17 @@ public sealed partial class MainWindow : Window
 
     private async void PrintClicked(object sender, RoutedEventArgs args) => await PreviewAsync();
 
+    private (PrintKind Kind, long? Id)? CurrentPrintTarget(Screen active) => active switch
+    {
+        Screen.Exam => (PrintKind.Exam, examPage?.PrintId),
+        Screen.Prescription => (PrintKind.Prescription, prescriptionPage?.PrintId),
+        Screen.Lab => (PrintKind.Lab, labPage?.PrintId),
+        Screen.Imaging => (PrintKind.Imaging, imagingPage?.PrintId),
+        Screen.Billing => (PrintKind.ServiceReceipt, billingPage?.PrintId),
+        Screen.DrugSales => (PrintKind.DrugReceipt, salesPage?.PrintId),
+        _ => null
+    };
+
     private async Task PreviewAsync()
     {
         if (printing || changingPage || dialogs.IsOpen || prescriptionPage?.IsWorking == true || screen is not Screen active || session?.User is not Identity user ||
@@ -419,43 +430,19 @@ public sealed partial class MainWindow : Window
                 if (settlementPage is not null) await settlementPage.PreviewAsync(this);
                 return;
             }
-            if (active == Screen.DrugSales)
+            var target = CurrentPrintTarget(active);
+            if (target is { } printTarget)
             {
                 printer?.Dispose();
                 printer = null;
-                if (salesPage is not null) await salesPage.PreviewAsync(this);
+                if (printTarget.Id is not long id || clinic is null)
+                    throw new DocumentPrintError("Chọn chứng từ đã chốt hoặc tải lại trước khi in.");
+                await DocumentPdfPreview.ShowAsync(this, Root.XamlRoot, dialogs, clinic, printTarget.Kind, id,
+                    () => screen == active && CurrentPrintTarget(active) == printTarget,
+                    workspaceLifetime?.Token ?? lifetime.Token);
                 return;
             }
-            if (active == Screen.Billing)
-            {
-                if (billingPage is not null)
-                {
-                    // Never let the K5 sample handler service a live print request.
-                    printer?.Dispose();
-                    printer = null;
-                    await billingPage.PreviewAsync(this);
-                }
-                return;
-            }
-            if (active == Screen.Prescription)
-            {
-                // F4 on K9 is a close-only preview; neither the order nor a
-                // sample from this screen is passed to ShellPrint.
-                var sample = new StackPanel { Spacing = 8 };
-                sample.Children.Add(new TextBlock { Text = "PHÒNG KHÁM MINH ĐỨC · MẪU ĐƠN",
-                    TextWrapping = TextWrapping.Wrap });
-                sample.Children.Add(new TextBlock { Text = "Họ tên: …\nLượt khám: …\nThuốc · Hoạt chất · Liều · Số lượng",
-                    TextWrapping = TextWrapping.Wrap });
-                sample.Children.Add(new TextBlock { Text = "Bản xem trước trống, không in trong K9.",
-                    TextWrapping = TextWrapping.Wrap });
-                await dialogs.ShowAsync(new ContentDialog
-                {
-                    XamlRoot = Root.XamlRoot, Title = "Xem trước mẫu đơn", Content = sample,
-                    CloseButtonText = "Đóng", DefaultButton = ContentDialogButton.Close
-                });
-                return;
-            }
-            var document = active == Screen.Exam ? "Phiếu khám mẫu" : "Phiếu tiếp đón mẫu";
+            const string document = "Phiếu tiếp đón mẫu";
             var title = "Phòng khám Minh Đức · " + document;
             const string disclaimer = "BẢN GIẢ LẬP · KHÔNG CÓ GIÁ TRỊ SỬ DỤNG";
             var content = new StackPanel { Spacing = 10 };
@@ -480,6 +467,19 @@ public sealed partial class MainWindow : Window
             {
                 XamlRoot = Root.XamlRoot, Title = "Không mở được hộp thoại in của Windows", CloseButtonText = "Đóng"
             });
+        }
+        catch (Exception e) when (e is DocumentPrintError or ClinicProblem or HttpRequestException
+            or OperationCanceledException or JsonException or InvalidOperationException or NotSupportedException
+            or System.Runtime.InteropServices.COMException or TimeoutException)
+        {
+            if (!closed && workspaceLifetime?.IsCancellationRequested == false)
+                await dialogs.ShowAsync(new ContentDialog
+                {
+                    XamlRoot = Root.XamlRoot, Title = "Chưa hoàn tất in",
+                    Content = e switch { DocumentPrintError input => input.Message, ClinicProblem server => server.UserMessage,
+                        _ => "Chưa xác nhận được PDF hoặc thao tác in. Hãy xem trước lại, không tự gửi lại." },
+                    CloseButtonText = "Đóng", DefaultButton = ContentDialogButton.Close
+                });
         }
         finally { printing = false; }
     }

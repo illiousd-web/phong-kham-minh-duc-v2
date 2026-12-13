@@ -10,6 +10,8 @@ namespace MinhDuc.Shell.Pages;
 
 public sealed partial class ExamPage : UserControl, IDisposable
 {
+    internal long? PrintId => !editor.Busy && editor.Visit is { Status: "completed" } v ? v.Id : null;
+
     private static readonly (string Key, string Label)[] Vitals =
     [
         ("systolic", "Tâm thu · mmHg"), ("diastolic", "Tâm trương · mmHg"), ("pulse", "Mạch · lần/phút"),

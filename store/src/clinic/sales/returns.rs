@@ -107,7 +107,7 @@ impl Session<'_> {
 
     // A single serialization point covers requests, decisions, cancellation
     // and print numbering. Reread the projection *after* waiting on the lock.
-    async fn lock_sale(&self, id: i64) -> Result<Value> {
+    pub(in crate::clinic) async fn lock_sale(&self, id: i64) -> Result<Value> {
         self.tx
             .query_opt(
                 "SELECT id FROM v2.drug_sales WHERE id=$1 FOR NO KEY UPDATE",
@@ -228,6 +228,20 @@ impl Session<'_> {
              VALUES($1,'sale.cancel',$2,$3,0,$4)",
             &[&self.user.id,&c.sale_id,&number(&sale["total"])?,&reason]).await?;
         Ok(json!({"sale_id":c.sale_id}))
+    }
+
+    pub(in crate::clinic) async fn advance_drug_print(&self, sale: &Value) -> Result<()> {
+        let p = Print {
+            sale_id: sale["sale_id"].as_i64().ok_or(Error::Unavailable)?,
+            print_count: sale["print_count"].as_i64().ok_or(Error::Unavailable)?,
+            status: sale["status"]
+                .as_str()
+                .ok_or(Error::Unavailable)?
+                .to_owned(),
+            refunded: sale["refunded"].as_i64().ok_or(Error::Unavailable)?,
+        };
+        self.print_sale(p).await?;
+        Ok(())
     }
 
     pub(super) async fn print_sale(&self, p: Print) -> Result<Value> {

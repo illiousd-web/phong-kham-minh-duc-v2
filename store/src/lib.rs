@@ -28,6 +28,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/018.sql"),
     include_str!("../migrations/019.sql"),
     include_str!("../migrations/020.sql"),
+    include_str!("../migrations/021.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -370,7 +371,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn k19_k20_upgrade_keeps_performed_k18_orders() {
+    async fn k19_through_k21_upgrade_keeps_performed_k18_orders() {
         let url = std::env::var("V2_STORE_TEST_URL").unwrap();
         assert_eq!(
             url.parse::<Config>().unwrap().get_dbname(),
@@ -413,7 +414,7 @@ mod tests {
         assert!(db.query_one("SELECT EXISTS(SELECT FROM v2.roles WHERE code='lab_tech')
             AND NOT EXISTS(SELECT FROM v2.lab_imports) AND NOT EXISTS(SELECT FROM v2.lab_result_versions)",&[])
             .await.unwrap().get::<_,bool>(0));
-        migrate(&mut db).await.unwrap();
+        apply(&mut db, &STEPS[..20]).await.unwrap();
         assert_eq!(version(&db).await.unwrap(), 20);
         assert_eq!(
             db.query_one(query, &[])
@@ -425,6 +426,21 @@ mod tests {
         assert!(db.query_one("SELECT EXISTS(SELECT FROM v2.roles WHERE code='imaging_tech')
             AND NOT EXISTS(SELECT FROM v2.imaging_imports) AND NOT EXISTS(SELECT FROM v2.imaging_images)",&[])
             .await.unwrap().get::<_,bool>(0));
+        migrate(&mut db).await.unwrap();
+        assert_eq!(version(&db).await.unwrap(), 21);
+        assert_eq!(
+            db.query_one(query, &[])
+                .await
+                .unwrap()
+                .get::<_, serde_json::Value>(0),
+            before
+        );
+        assert!(
+            db.query_one("SELECT NOT EXISTS(SELECT FROM v2.document_prints)", &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        );
     }
 
     // Continue the occupied synthetic database fixture from the exact K16 boundary.

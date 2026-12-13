@@ -11,6 +11,8 @@ namespace MinhDuc.Shell.Pages;
 // The warehouse projection has no patient or payment information.
 internal sealed partial class DrugSalesPage : UserControl, IDisposable
 {
+    internal long? PrintId => !IsWorking && selected is { } d ? d.SaleId : null;
+
     private readonly ClinicApi api;
     private readonly DialogGate dialogs;
     private readonly CancellationTokenSource lifetime;
@@ -239,24 +241,6 @@ internal sealed partial class DrugSalesPage : UserControl, IDisposable
         detail.Children.Add(button);
     }
 
-    internal Task PreviewAsync(Window window) => RunAsync(async () =>
-    {
-        if (selected is not DrugSale target) throw new SaleError("Chọn một phiếu bán thuốc trước khi nhấn F4.");
-        var paper = await desk.PreviewAndIssueAsync(target, scope);
-        if (paper is null) return;
-        bool submitted = false;
-        try
-        {
-            using var printer = new ReceiptPrint(window, paper);
-            submitted = await printer.ShowAsync(scope);
-        }
-        catch (Exception) { /* No patient details or device errors in logs. */ }
-        var result = submitted ? "Đã gửi hàng đợi in. Kiểm tra bản giấy." :
-            "Đã cấp bản in nhưng chưa xác nhận gửi in. Kiểm tra máy in, giấy A4 dọc. Lần sau là IN LẠI.";
-        try { await ReloadAsync("receipts", target.SaleId); }
-        catch (Exception) { Notify(result + " Chọn Tải lại để đối chiếu.", InfoBarSeverity.Warning); return; }
-        Notify(result, submitted ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
-    });
 
     private static Brush Paint(string key) => (Brush)Application.Current.Resources[key];
     private static TextBlock Text(string text, string color = "ClinicInk") =>

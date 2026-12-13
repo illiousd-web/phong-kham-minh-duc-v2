@@ -14,6 +14,8 @@ namespace MinhDuc.Shell.Pages;
 
 internal sealed class ImagingPage : UserControl, IDisposable
 {
+    internal long? PrintId => !IsWorking && desk.Selected is { Official: not null } d ? d.Id : null;
+
     private readonly Window window;
     private readonly DialogGate dialogs;
     private readonly CancellationTokenSource lifetime;

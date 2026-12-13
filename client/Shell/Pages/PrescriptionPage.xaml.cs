@@ -9,6 +9,8 @@ namespace MinhDuc.Shell.Pages;
 
 public sealed partial class PrescriptionPage : UserControl, IDisposable
 {
+    internal long? PrintId => !IsWorking && editor.Completed && editor.Version > 0 ? editor.Visit.Id : null;
+
     private sealed record RowFields(TextBox Dosage, TextBox Quantity, TextBlock DrugError,
         TextBlock DosageError, TextBlock QuantityError, Button Replace, Button Remove, Button Up, Button Down);
 

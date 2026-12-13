@@ -112,7 +112,7 @@ internal sealed partial class DrugSalesPage
             detail.Children.Add(Text($"Đề nghị trả thuốc #{pending} đang chờ duyệt. Không hủy phiếu hoặc gửi thêm đề nghị."));
         if (desk.Reception)
         {
-            detail.Children.Add(Text($"Đã cấp {sale.PrintCount} bản · F4 xem trước biên lai thuốc A4.", "ClinicQuiet"));
+            detail.Children.Add(Text($"Đã cấp {sale.PrintCount} bản · F4 xem trước PDF biên lai thuốc F4.", "ClinicQuiet"));
             if (!sale.PendingId.HasValue && sale.Status is ("paid" or "partial_return"))
             {
                 Title("Trả thuốc · Chờ quản lý duyệt");

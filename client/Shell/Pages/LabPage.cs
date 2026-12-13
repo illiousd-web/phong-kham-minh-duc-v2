@@ -9,6 +9,8 @@ namespace MinhDuc.Shell.Pages;
 
 internal sealed class LabPage : UserControl, IDisposable
 {
+    internal long? PrintId => !IsWorking && desk.Selected is { } d && d.Indicators.Any(i => i.Official is not null) ? d.Id : null;
+
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationToken scope;
     private readonly DialogGate dialogs;

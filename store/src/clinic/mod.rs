@@ -9,6 +9,7 @@ pub mod imaging;
 pub mod lab;
 mod patients;
 pub mod prescriptions;
+pub mod printing;
 pub mod sales;
 pub mod settlement;
 pub mod stock;

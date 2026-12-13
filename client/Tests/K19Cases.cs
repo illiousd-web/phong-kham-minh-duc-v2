@@ -8,7 +8,7 @@ internal static class K19Cases
     public static IEnumerable<(string, Func<Task>)> All()
     {
         yield return ("K19: lab_tech and doctor enter; old lab, admin, manager and reception cannot", Roles);
-        yield return ("K19: exact numeric input, no flag, no financial gate or printing", Entry);
+        yield return ("K19: exact numeric input, no flag, no financial gate or local print rendering", Entry);
         yield return ("K19: text untouched; unknown reference warning never normal", TextResult);
         yield return ("K19: critical, low, high and missing references visible before approval", Flags);
         yield return ("K19: no self-approval even through another editor; no technician approval", Own);
@@ -42,7 +42,7 @@ internal static class K19Cases
                 if (role == "lab_tech") await Reject<LabError>(() => desk.LoadAsync(true, null, default));
             }
             else await Reject<LabError>(() => desk.LoadAsync(false, null, default));
-            Check(server.Writes == 0 && !NavigationPolicy.CanPrint(Screen.Lab, [role]), role);
+            Check(server.Writes == 0 && NavigationPolicy.CanPrint(Screen.Lab, [role]) == (role is "doctor" or "lab_tech"), role);
         }
     }
 

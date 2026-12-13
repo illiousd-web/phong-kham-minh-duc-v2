@@ -32,6 +32,9 @@ try {
         if ($component -eq 'Server') {
             $scripts += 'Server.Common.ps1','Protect-ServerConfig.ps1','service.env.example'
             [IO.File]::Copy($ServerExe, (Join-Path $app 'api.exe'))
+            $fontLicense = Join-Path $PSScriptRoot '../../api/assets/FONT-LICENSE.txt'
+            Assert-PlainPath $fontLicense
+            [IO.File]::Copy($fontLicense, (Join-Path $app 'FONT-LICENSE.txt'))
         } else {
             foreach ($item in Read-Tree $ClientDir) {
                 $relative = [IO.Path]::GetRelativePath($ClientDir, $item.FullName).Replace('\','/')

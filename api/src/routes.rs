@@ -12,6 +12,8 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Endpoint {
+    PrintPreview,
+    PrintIssue,
     CatalogList,
     CatalogVersions,
     ImagingOrders,
@@ -127,6 +129,7 @@ impl Endpoint {
     fn access(self) -> Access {
         use Permission::*;
         match self {
+            PrintPreview | PrintIssue => Access::Required(Session),
             CatalogList | CatalogVersions => Access::Required(CatalogRead),
             ImagingOrders | ImagingOrder | ImagingView | ImagingUpload | ImagingSave => {
                 Access::Required(ImagingEntry)
@@ -191,6 +194,8 @@ impl Endpoint {
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (MethodFilter::GET, "printing/preview", PrintPreview),
+    (MethodFilter::POST, "printing/issue", PrintIssue),
     (MethodFilter::GET, "settlement", SettlementDay),
     (MethodFilter::GET, "settlement/reports", SettlementReports),
     (MethodFilter::POST, "settlement/assign", AssignCashier),
@@ -585,6 +590,17 @@ fn failure(e: Error) -> Response {
             StatusCode::CONFLICT,
             "BILL_PRINT_REPLAY",
             "Lần in này đã được cấp. Hãy tải lại và chọn in lại nếu cần",
+        ),
+        Print(code) => (
+            StatusCode::CONFLICT,
+            code,
+            match code {
+                "PRINT_CHANGED" => "Chứng từ hoặc lượt in đã thay đổi. Hãy xem trước lại.",
+                "PRINT_TOO_LONG" => {
+                    "Chứng từ vượt số trang cho phép. Không có bản in nào được cấp."
+                }
+                _ => "Chứng từ chưa được chốt hoặc không đủ điều kiện in.",
+            },
         ),
         Imaging(code) => match code {
             "IMAGING_IMAGE_LIMIT" => (
@@ -987,6 +1003,8 @@ async fn dispatch(
     if matches!(
         op,
         PrescriptionSave
+            | PrintPreview
+            | PrintIssue
             | QueueProgress
             | ExamFinish
             | PractitionerEdit
@@ -1183,6 +1201,46 @@ async fn perform(
         Reset => {
             let p: ResetPassword = parse(body)?;
             session.reset(p.id, p.new_password).await?;
+        }
+        PrintPreview | PrintIssue => {
+            use crate::print_pdf::{Mark, render};
+            use store::clinic::printing::{Issue, Target};
+            let request: Option<Issue> = if op == PrintIssue {
+                Some(parse(body)?)
+            } else {
+                None
+            };
+            let target = if let Some(r) = &request {
+                Target {
+                    kind: r.kind,
+                    id: r.id,
+                }
+            } else {
+                query(uri)?
+            };
+            let packet = session.document_print(target, request).await?;
+            let (mark, heading) = if let Some(at) = &packet.printed_at {
+                (
+                    if packet.count > 1 {
+                        Mark::Reprint
+                    } else {
+                        Mark::Original
+                    },
+                    format!("Lượt in {} · {} · Giờ Việt Nam", packet.count, at),
+                )
+            } else {
+                (
+                    Mark::Preview,
+                    format!("Xem trước · Đã cấp {} lượt in", packet.count),
+                )
+            };
+            // Rendering happens before commit: a failed PDF never consumes a number.
+            let bytes = render(&packet.document, mark, &heading)?;
+            return Ok(
+                json!({"media_type":"application/pdf","data_base64":STANDARD.encode(bytes),
+                "print_count":packet.count,"preview_version":packet.preview_version,
+                "issued":packet.printed_at.is_some(),"reprint":packet.printed_at.is_some() && packet.count>1}),
+            );
         }
         CatalogList => return session.catalogs(query(uri)?).await,
         CatalogVersions => return session.catalog_versions(query(uri)?).await,

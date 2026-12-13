@@ -475,6 +475,25 @@ impl Session<'_> {
         Ok(())
     }
 
+    pub(super) async fn service_receipt_for_print(&self, visit: i64) -> Result<Value> {
+        self.checked_visit(visit, None, VisitAction::BillReception)
+            .await?;
+        let bill = self.bill_detail(visit).await?;
+        if bill.amounts.is_none()
+            || bill.data["paid_at"].is_null()
+            || !matches!(bill.status(), "paid" | "cancelled" | "refunded")
+        {
+            return Err(Error::Print("PRINT_NOT_READY"));
+        }
+        Ok(bill.data)
+    }
+
+    pub(super) async fn advance_service_print(&self, visit: i64) -> Result<()> {
+        let bill = self.bill_detail(visit).await?;
+        self.issue_print(visit, &bill).await?;
+        Ok(())
+    }
+
     async fn issue_print(&self, visit: i64, bill: &Bill) -> Result<Value> {
         let id = bill.receipt()?;
         let n = bill.data["print_count"]

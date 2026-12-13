@@ -257,13 +257,12 @@ internal static class K13Cases
             print.Contains("document.AddPage(page)") && print.Contains("while (lines.Count != 0)") &&
             print.Contains("manager.PrintTaskRequested -= Request") && print.Contains("if (paper.IsPreview)"),
             "single A4 print task, cleanup, pagination");
-        Need(shell.Contains("await billingPage.PreviewAsync(this)") &&
+        Need(shell.Contains("PrintKind.ServiceReceipt, billingPage?.PrintId") &&
             NavigationPolicy.Resolve(true, ["reception"], Screen.Billing, 4) == Shortcut.PrintPreview &&
             NavigationPolicy.Resolve(true, ["manager"], Screen.Billing, 4) == Shortcut.None &&
             NavigationPolicy.Resolve(true, ["reception"], Screen.Prices, 4) == Shortcut.None, "F4 scoped");
         Need(ui.Contains("AccountConfirmation.ShowAsync") && ui.Contains("SuppressEnter(button)") &&
-            ui.IndexOf("if (!await Confirm(") < ui.IndexOf("desk.IssueAsync(preview") &&
-            ui.IndexOf("desk.IssueAsync(preview") < ui.IndexOf("new ReceiptPrint("), "confirmation, then issuance, then print");
+            !ui.Contains("new ReceiptPrint("), "receipts now use the server PDF route");
         var logic = File.ReadAllText("client/Core/BillingRules.cs") + File.ReadAllText("client/Core/BillingApi.cs") +
             File.ReadAllText("client/Core/ReceiptText.cs") + File.ReadAllText("client/Shell/Pages/BillingForms.cs");
         Need(!new[] { "decimal", "float", "double", "NumberBox {" }.Any(logic.Contains), "no real-valued money");

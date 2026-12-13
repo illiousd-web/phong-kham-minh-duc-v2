@@ -11,6 +11,8 @@ namespace MinhDuc.Shell.Pages;
 // with payment references. No writes run on selection, navigation or timers.
 internal sealed partial class BillingPage : UserControl, IDisposable
 {
+    internal long? PrintId => !IsWorking && !desk.NeedsReload && selected is { } b && desk.Allows(b, BillAction.Print) ? b.VisitId : null;
+
     private readonly ClinicApi api;
     private BillingDesk desk;
     private readonly DialogGate dialogs;
@@ -173,7 +175,7 @@ internal sealed partial class BillingPage : UserControl, IDisposable
             }
             detail.Children.Add(Note(bill.PrintCount == 0 ? "Chưa cấp bản in." :
                 $"Đã cấp {bill.PrintCount} bản · Lần cuối: {BillingRules.Time(bill.PrintedAt)}"));
-            if (desk.Reception) detail.Children.Add(Note("Nhấn In · F4 để xem trước biên lai A4."));
+            if (desk.Reception) detail.Children.Add(Note("Nhấn In · F4 để xem trước PDF biên lai F4."));
         }
         if (desk.Allows(bill, BillAction.Select))
         {
@@ -199,33 +201,6 @@ internal sealed partial class BillingPage : UserControl, IDisposable
         Notice($"Đã ghi nhận · {current.Label} · {BillingRules.Status(current.Status)}");
     }
 
-    internal Task PreviewAsync(Window window) => RunAsync(async () =>
-    {
-        if (selected is not Bill target || !desk.Allows(target, BillAction.Print))
-            throw new BillingError("Chọn phiếu đã thu, đã hủy hoặc đã hoàn tiền để xem biên lai.");
-        if (desk.NeedsReload) throw new BillingError("Tải lại và chọn phiếu trước khi in.");
-        var preview = await desk.ReadAsync(target.VisitId, scope);
-        Display(preview);
-        if (preview.ReceiptId != target.ReceiptId || preview.Version != target.Version)
-            throw new BillingError("Phiếu đã thay đổi. Kiểm tra lại rồi nhấn F4.");
-        var copy = ReceiptText.Preview(preview);
-        var content = copy.Stamp + "\n" + copy.Heading + "\n\n" + string.Join("\n", copy.Lines) +
-            "\n\nMỗi lần mở cửa sổ in sẽ cấp một bản. Nếu hủy, bản tiếp theo vẫn là IN LẠI.";
-        if (!await Confirm("Xem trước biên lai A4", content, "Cấp một bản và mở cửa sổ in")) return;
-        var issued = await desk.IssueAsync(preview, scope);
-        Display(issued);
-        try
-        {
-            using var printer = new ReceiptPrint(window, ReceiptText.Issued(issued));
-            if (await printer.ShowAsync(scope))
-            {
-                Notice("Đã gửi tới hàng đợi in. Kiểm tra bản giấy trên máy in.");
-                return;
-            }
-        }
-        catch (Exception) { /* No device text or patient details in errors. */ }
-        Notice($"Đã cấp lần {issued.PrintCount}. Chưa xác nhận gửi in. Kiểm tra khổ A4 dọc, một bản; lần sau sẽ có dấu IN LẠI.", true);
-    });
 
     private async Task RunAsync(Func<Task> operation)
     {

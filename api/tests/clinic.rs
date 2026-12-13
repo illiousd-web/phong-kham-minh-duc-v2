@@ -736,3 +736,6 @@ mod drug_sales;
 
 #[path = "clinic/practitioner.rs"]
 mod practitioner;
+
+#[path = "clinic/printing.rs"]
+mod printing;

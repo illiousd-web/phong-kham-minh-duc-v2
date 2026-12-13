@@ -271,9 +271,9 @@ internal static class K15Cases
         var page = File.ReadAllText("client/Shell/Pages/DrugSalesPage.cs");
         var sources = File.ReadAllText("client/Shell/Pages/DrugSalesForms.cs") +
             File.ReadAllText("client/Core/DrugSaleApi.cs") + File.ReadAllText("client/Core/DrugSaleRules.cs");
-        Check(shell.Contains("salesPage.PreviewAsync(this)") && page.Contains("AccountConfirmation.ShowAsync") &&
+        Check(shell.Contains("PrintKind.DrugReceipt, salesPage?.PrintId") && page.Contains("AccountConfirmation.ShowAsync") &&
             page.Contains("SuppressEnter(button)") && page.Contains("SetIsDataValidForForm") &&
-            page.IndexOf("desk.PreviewAndIssueAsync") < page.IndexOf("new ReceiptPrint("), "WinUI guarded");
+            !page.Contains("new ReceiptPrint("), "WinUI guarded, PDF from server");
         foreach (var role in new[] { "doctor", "manager", "reception", "stockkeeper" })
             Check(NavigationPolicy.CanPrint(Screen.DrugSales, [role]) == (role == "reception"), "only seller F4");
         Check(!new[] { "NumberBox", "float ", "decimal ", "double ", "Task.Delay", "Task.Run(" }.Any(sources.Contains),

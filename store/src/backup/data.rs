@@ -286,8 +286,12 @@ const TABLES: &[Table] = &[
         "!id:int8 patient_id:int8 actor_id:int8 recorded_at:timestamptz before_profile:jsonb after_profile:jsonb",
     ),
     Table(
+        "document_prints",
+        "!id:int8 kind:text document_id:int8 visit_id:int8 revision:text print_number:int8 actor_id:int8 printed_at:timestamptz snapshot:jsonb",
+    ),
+    Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8 imaging_import_id:int8 imaging_image_id:text",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8 imaging_import_id:int8 imaging_image_id:text document_print_id:int8",
     ),
     // Install closed-day fences last: old receipts, completion events and
     // adjustments load with their original timestamps and guards enabled.

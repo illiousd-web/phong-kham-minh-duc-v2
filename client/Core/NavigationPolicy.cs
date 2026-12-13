@@ -33,7 +33,7 @@ public static class NavigationPolicy
         screen switch
         {
             Screen.Billing or Screen.DrugSales => roles.Contains("reception"),
-            Screen.Settlement or Screen.Cls or Screen.Lab or Screen.Imaging or Screen.Prices or Screen.Stock or Screen.Accounts or Screen.Catalogs
+            Screen.Settlement or Screen.Cls or Screen.Prices or Screen.Stock or Screen.Accounts or Screen.Catalogs
                 or Screen.ClinicProfile or Screen.Practitioners or Screen.MyPassword => false,
             _ => Allows(screen, roles)
         };
