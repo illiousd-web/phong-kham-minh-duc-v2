@@ -99,8 +99,10 @@ fn text_from_pdf(reply: &Value) -> String {
             }
             data
         };
-        for x in data.chunks_exact(2) {
-            text.push(cmap[&u16::from_be_bytes([x[0], x[1]])]);
+        let (glyphs, trailing) = data.as_chunks::<2>();
+        assert!(trailing.is_empty());
+        for &glyph in glyphs {
+            text.push(cmap[&u16::from_be_bytes(glyph)]);
         }
         text.push('\n');
     }
