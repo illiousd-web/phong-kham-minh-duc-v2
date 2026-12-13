@@ -1,0 +1,135 @@
+#Requires -Version 7.4
+[CmdletBinding()]
+param([Parameter(Mandatory)][string] $PackageDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot
+$passes = 0
+
+function Assert-Check([bool] $Success, [string] $Name) {
+    if (-not $Success) { throw "FAIL K12: $Name" }
+    $script:passes++
+    Write-Output "PASS K12: $Name"
+}
+function ScriptAst([string] $Name) {
+    $tokens = $null; $errors = $null
+    $tree = [System.Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $root $Name), [ref] $tokens, [ref] $errors)
+    if ($errors.Count -ne 0) { throw "Syntax failure: $Name" }
+    return $tree
+}
+function Commands($Tree) {
+    @($Tree.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true))
+}
+function SourceCode($Tree) {
+    # Inspect code (not help/comments) and tolerate different whitespace.
+    $tokens = $null; $errors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseInput($Tree.Extent.Text, [ref] $tokens, [ref] $errors)
+    ($tokens | Where-Object Kind -NotIn Comment, NewLine, EndOfInput | ForEach-Object Text) -join ' '
+}
+function BytesDigest([System.IO.Stream] $Stream) {
+    try { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Stream)) }
+    finally { $Stream.Dispose() }
+}
+function TextEntry($Entry) {
+    $reader = [IO.StreamReader]::new($Entry.Open())
+    try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+
+$ast = @{}
+$files = @(Get-ChildItem -LiteralPath $root -Filter '*.ps1' -File -Recurse)
+foreach ($f in $files) {
+    $relative = [IO.Path]::GetRelativePath($root, $f.FullName)
+    $ast[$relative] = ScriptAst $relative
+}
+Assert-Check ($files.Count -ge 10) "syntactically valid PowerShell scripts ($($files.Count))"
+
+$install = $ast['Install-Server.ps1']
+$serverCommon = $ast['Server.Common.ps1']
+$serverSource = (SourceCode $install) + ' ' + (SourceCode $serverCommon)
+$serverCommands = @(Commands $install) + @(Commands $serverCommon)
+$fw = @($serverCommands | Where-Object { $_.GetCommandName() -eq 'New-NetFirewallRule' })
+Assert-Check ($fw.Count -eq 1) 'single install firewall rule constructor'
+$rule = $fw[0].Extent.Text
+Assert-Check ($rule -match '(?is)-Profile\s+(?:\(?\s*(?:@\(\s*)?)["'']?(Private|Domain)["'']?\s*,\s*["'']?(Private|Domain)["'']?' -and
+    $rule -match '(?i)Private' -and $rule -match '(?i)Domain' -and $rule -notmatch '(?i)Public|\bAny\b' -and
+    $rule -match '(?i)-Direction\s+Inbound' -and $rule -match '(?i)-Protocol\s+TCP' -and
+    $rule -match '(?i)-Program\s+' -and $rule -match '(?i)-LocalPort\s+') 'firewall scoped to program + TCP port, Private/Domain only'
+$create = @(Commands $install | Where-Object {
+    $_.GetCommandName() -eq 'Invoke-ServiceControl' -and $_.Extent.Text -match 'Invoke-ServiceControl create '
+})
+Assert-Check ($create.Count -eq 1 -and $create[0].Extent.Text -match '(?i)''obj=''\s+\$serviceAccount' -and
+    $create[0].Extent.Text -match '(?i)''start=''\s+disabled' -and
+    $serverSource -match '(?i)NT SERVICE\\MinhDucApi' -and
+    $serverSource -notmatch '(?i)(?:obj=|ServiceStartName\s*[:=]|-Credential)\s*["'']?LocalSystem') 'named virtual service account, no LocalSystem creation'
+Assert-Check ($serverSource -match 'windows-service' -and $serverSource -notmatch '(?i)\bmigrate\b|\bStart-Service\b') 'installer neither migrates nor starts service'
+$repo = [IO.Path]::GetFullPath((Join-Path $root '../..'))
+$serviceFiles = @(Get-ChildItem -LiteralPath (Join-Path $repo 'api/src/service') -Filter '*.rs' -File)
+$serviceCode = ($serviceFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
+Assert-Check ($serviceCode -match 'store::version' -and $serviceCode -match 'store::LATEST' -and
+    $serviceCode -notmatch 'store::migrate|Command::Migrate|--[Mm]igrate|"migrate"') 'service checks schema without automatic migration'
+$uninstall = $ast['Uninstall-Server.ps1']
+$uninstallSource = SourceCode $uninstall
+$deletes = @($uninstall.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+        $node.Member.Value -eq 'Delete'
+}, $true))
+Assert-Check ($deletes.Count -eq 1 -and $deletes[0].Extent.Text -match '^\[IO.Directory\]::Delete\(\$program,\s*\$true\)$' -and
+    $serverSource -match '\$program\s*=\s*Join-Path\s+\$programRoot\s+''Server''' -and
+    $serverSource -match 'GetFolderPath\s*\(\s*''ProgramFiles''' -and
+    $uninstallSource -notmatch '(?i)DROP\s+DATABASE|\brestore\b|\bmigrate\b|Remove-Item|\$stateDir|\$settings|\$tls') 'server uninstall deletes only the verified Program Files directory'
+$embeddedAcl = Join-Path $repo 'api/src/service/verify-acl.ps1'
+$tok = $null; $err = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile($embeddedAcl, [ref]$tok, [ref]$err)
+Assert-Check ($err.Count -eq 0) 'embedded Windows ACL gate syntax'
+$clientSource = (SourceCode $ast['Install-Workstation.ps1']) + (SourceCode $ast['Uninstall-Workstation.ps1'])
+Assert-Check ($clientSource -notmatch '(?i)(NetFirewallRule|New-Service|Start-Service|Invoke-RestMethod|DROP\s+DATABASE)') 'workstation installer and remover are local only'
+
+$zips = @(Get-ChildItem -LiteralPath $PackageDir -Filter '*.zip' -File)
+Assert-Check ($zips.Count -eq 2) 'two versioned archives'
+$seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($zip in $zips) {
+    $m = [regex]::Match($zip.Name, '^MinhDuc-(Server|Workstation)-([0-9]+\.[0-9]+\.[0-9]+)-win-x64\.zip$')
+    if (-not $m.Success) { throw 'Unexpected archive name' }
+    $component = $m.Groups[1].Value
+    $version = $m.Groups[2].Value
+    $expected = "$((Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash)  $($zip.Name)"
+    Assert-Check ($seen.Add($component) -and
+        (Get-Content -LiteralPath "$($zip.FullName).sha256" -Raw).Trim() -ceq $expected) "$component ZIP has matching SHA-256"
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
+    try {
+        $manifestEntry = $archive.GetEntry('manifest.json')
+        $actual = TextEntry $manifestEntry
+        $manifest = $actual | ConvertFrom-Json
+        # Support either conventional naming of the external copy, but it must match bytes/text.
+        $listing = "$($zip.FullName).contents.json"
+        if (-not (Test-Path -LiteralPath $listing)) { $listing = [IO.Path]::ChangeExtension($zip.FullName, '.contents.json') }
+        Assert-Check ($manifest.product -ceq 'MinhDuc' -and $manifest.version -ceq $version -and
+            $manifest.component -ceq $component -and $manifest.architecture -ceq 'x64' -and
+            $manifest.schema -is [ValueType] -and $manifest.schema -gt 0 -and $manifest.signed -eq $false -and
+            (Get-Content -LiteralPath $listing -Raw).Trim() -ceq $actual.Trim()) "$component unsigned, versioned manifest matches external listing"
+        $real = [Collections.Generic.Dictionary[string,IO.Compression.ZipArchiveEntry]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in $archive.Entries) {
+            if (-not $entry.Name) { continue }
+            if ($entry.FullName -notmatch '^[a-zA-Z0-9._ /+@()-]+$' -or
+                $entry.FullName -match '(^|/)\.\.?(/|$)|^/|\.(key|pfx|p12|pem|cer|crt|env|dump|backup|db)$') {
+                throw 'Unsafe or secret-bearing package entry'
+            }
+            $real.Add($entry.FullName, $entry)
+        }
+        if ($real.Count -ne @($manifest.files).Count + 1) { throw 'Archive contents do not match manifest cardinality' }
+        $covered = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($item in $manifest.files) {
+            if ($item.path -eq 'manifest.json' -or -not $covered.Add($item.path) -or
+                -not $real.ContainsKey($item.path) -or (BytesDigest ($real[$item.path].Open())) -ne $item.sha256) {
+                throw 'Manifest content or hash mismatch'
+            }
+        }
+        $exe = if ($component -eq 'Server') { 'app/api.exe' } else { 'app/Shell.exe' }
+        $allRequired = @($exe, 'manifest.json', "Install-$component.ps1", "Uninstall-$component.ps1", 'Test-Deployment.ps1')
+        Assert-Check (@($allRequired | Where-Object { -not $real.ContainsKey($_) }).Count -eq 0) "$component complete; every payload file hash verified"
+    }
+    finally { $archive.Dispose() }
+}
+Write-Output "K12 package tests: $passes/$passes passed"

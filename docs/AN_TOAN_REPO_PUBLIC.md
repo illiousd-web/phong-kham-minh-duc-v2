@@ -6,6 +6,6 @@ Giữ khóa, chứng thư riêng, mật khẩu và chuỗi kết nối ngoài re
 
 Trước khi đẩy, xem `git status --short`, `git diff --cached` và quét cả thư mục lẫn lịch sử theo [hướng dẫn](MOI_TRUONG_CODEX.md). Quy tắc ignore không bảo vệ tệp đã theo dõi. Gitleaks không nhận diện được mọi dữ liệu y tế.
 
-CI chỉ đọc nội dung, không dùng pull_request_target và không tải artifact lên. Nếu cần artifact về sau, chỉ lưu dữ liệu giả tối đa 7 ngày. Không cấp bí mật vận hành cho mã từ PR.
+CI chỉ đọc nội dung, không dùng pull_request_target. Artifact K12 chỉ gồm bộ cài dựng từ mã nguồn, manifest, băm và cấu hình giữ chỗ; giữ tối đa 7 ngày. Không lưu dữ liệu vận hành, CSDL, log, chứng chỉ/khóa nội bộ hoặc bí mật trong artifact. Không cấp bí mật vận hành cho mã từ PR.
 
 Nếu lộ dữ liệu, dừng chia sẻ, báo riêng cho người quản trị, thu hồi và thay khóa ngay. Phối hợp xử lý lịch sử Git, bản sao, log và artifact đã công khai. Không dán lại nội dung bị lộ vào issue. Xóa tệp trong commit mới vẫn để lại bản cũ trong lịch sử.

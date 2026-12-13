@@ -63,6 +63,43 @@ jobs:
       - name: Run K5 and K6 tests
         run: dotnet run --project client/Tests/Tests.csproj --configuration Release
 
+  windows-packages:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.405'
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release --locked -p api
+      - name: Publish self-contained WinUI x64
+        shell: pwsh
+        run: |
+          dotnet publish client/Shell/Shell.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -p:WindowsAppSDKSelfContained=true -o "$env:RUNNER_TEMP/winui-publish"
+          if ($LASTEXITCODE) { throw 'WinUI publish failed' }
+      - name: Assemble versioned deployment packages
+        shell: pwsh
+        run: |
+          $meta = (& ./target/release/api.exe deployment-info | ConvertFrom-Json)
+          if ($LASTEXITCODE -or -not $meta.version -or $meta.schema -lt 1) { throw 'Invalid release metadata' }
+          ./deploy/windows/Build-Packages.ps1 -ServerExe ./target/release/api.exe -ClientDir "$env:RUNNER_TEMP/winui-publish" -Version $meta.version -Schema $meta.schema -OutputDir "$env:RUNNER_TEMP/md-packages"
+      - name: Validate install boundaries, release ZIPs and read-only checks
+        shell: pwsh
+        run: |
+          ./deploy/windows/tests/Test-Packages.ps1 -PackageDir "$env:RUNNER_TEMP/md-packages"
+          ./deploy/windows/tests/Test-ReadOnly.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: minhduc-k12-windows-x64-unsigned
+          path: ${{ runner.temp }}/md-packages/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -1,0 +1,97 @@
+# K12 — Triển khai Phòng khám Minh Đức trên Windows
+
+**Bản thử, dùng dữ liệu giả để nghiệm thu.** K12 tạo hai ZIP x64 kèm bộ cài PowerShell: máy chủ cài vào Windows Service; máy trạm WinUI cài cho từng người dùng. Gói K12 **chưa ký mã** vì chưa có chứng chỉ ký được cấp cho dự án. Không tự tạo chứng chỉ ký, không hạ Execution Policy hoặc SmartScreen toàn máy. Chỉ chạy gói từ CI/release được duyệt; đối chiếu SHA-256 từ nguồn tin cậy trước khi giải nén. SHA-256 không thay cho chữ ký nếu kẻ khác có thể thay cả gói và mã băm.
+
+## 1. Chuẩn bị
+
+- Windows 11 x64, NTFS cục bộ, PowerShell 7.4 trở lên. Cài máy chủ bằng tài khoản quản trị; cài máy trạm bằng tài khoản người dùng sẽ vận hành WinUI. Gói máy trạm kèm .NET và Windows App SDK x64 đã publish, không kèm CA, khóa TLS, khóa sao lưu, cấu hình DB hay tài khoản thật.
+- PostgreSQL 14 trở lên trên **cùng máy chủ** (CI dùng bản PostgreSQL của runner). Dùng DB riêng `minhduc_v2` và đăng nhập qua loopback. Dùng tài khoản PostgreSQL chuyên dụng không quyền superuser, không quyền quản trị cụm; không dùng vai trò PostgreSQL `postgres` làm tài khoản dịch vụ. Không mở cổng PostgreSQL ra LAN. Đồng bộ giờ, chuẩn bị IP LAN cố định và DNS `.internal` theo [K2](HTTPS_NOI_BO.md).
+- Tách vai trò Windows khỏi PostgreSQL: `NT SERVICE\MinhDucApi` chỉ là tài khoản hệ điều hành, không có quyền quản trị Windows. K10 hiện yêu cầu chủ sở hữu schema/đối tượng, không hỗ trợ bố cục có ACL PostgreSQL riêng trong schema v2. Dùng DB riêng và owner không phải superuser nếu giữ đường sao lưu/khôi phục K10; giao tác vụ sao lưu/migrate cho người vận hành, không cho phép service thực hiện các lệnh đó. Kiểm tra phương án tách thêm vai trò DB trước khi thêm GRANT tùy chỉnh; không làm thay đổi điều kiện K10.
+- Artifact CI gồm `MinhDuc-Server-<phiên-bản>-win-x64.zip`, `MinhDuc-Workstation-<phiên-bản>-win-x64.zip`, tệp `.sha256` và danh sách nội dung `.contents.json` tương ứng. Manifest trong ZIP ghi phiên bản, schema, trạng thái chưa ký, danh sách và băm từng tệp. Đối chiếu **cả hai** ZIP trước khi dùng, chẳng hạn:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\MinhDuc-Server-<phien-ban>-win-x64.zip
+Get-Content .\MinhDuc-Server-<phien-ban>-win-x64.zip.sha256
+```
+
+Giải nén từng ZIP vào một thư mục mới. Với gói máy chủ, thư mục staging và các thư mục cha phải do quản trị viên kiểm soát, không dùng tài khoản thường hoặc nơi dùng chung có thể ghi đè script rồi chạy nâng quyền. Làm theo quy trình phê duyệt phần mềm của đơn vị nếu chính sách chặn gói chưa ký.
+
+## 2. Cài máy chủ chưa khởi động
+
+Từ thư mục đã giải nén gói máy chủ, chạy PowerShell nâng quyền; thay cổng ví dụ bằng cổng HTTPS thực tế:
+
+```powershell
+.\Install-Server.ps1 -HttpsPort 8443
+```
+
+- Dịch vụ `MinhDucApi` chạy `api.exe windows-service`, danh tính ảo `NT SERVICE\MinhDucApi`, không mật khẩu Windows và không dùng để đăng nhập tương tác. Không dùng LocalSystem, Local Service, Network Service hay nhóm Admin. Cài đặt/nâng cấp không chạy dịch vụ và không gọi migration. SCM thử lại tối đa hai lần, sau 1 và 5 phút, rồi ngừng thử (đặt lại bộ đếm sau một ngày không lỗi).
+- `%ProgramFiles%\MinhDuc\Server`: chương trình, manifest; tài khoản dịch vụ chỉ đọc/chạy. `%ProgramData%\MinhDuc\Server\config`: chỉ đọc cấu hình và tệp TLS đã cấp. `logs` và `data` là thư mục ghi riêng. Admin và SYSTEM quản lý tài sản; không cấp quyền ghi chương trình/cấu hình cho tài khoản dịch vụ.
+- Quy tắc `MinhDucApi-Https` chỉ cho phép inbound TCP trên đúng cổng đã chọn và đúng đường dẫn `api.exe`, chỉ hai hồ sơ **Private, Domain**, nguồn LocalSubnet. Không mở trên Public; không đổi hồ sơ mạng hoặc tạo ngoại lệ rộng để chữa lỗi. Máy trạm không tạo quy tắc inbound. Rà các quy tắc cũ/xung đột riêng nếu lần đầu chuyển từ bản chạy tay.
+- `logs` có ACL hạn chế; `service.log` và một tệp luân chuyển, tối đa 1 MiB mỗi tệp. Log dịch vụ chỉ nhận mã sự kiện cho phép (cấu hình, TLS, kết nối, schema, khởi động/dừng), không chép lỗi gốc, chuỗi kết nối, khóa, thân HTTP hay hồ sơ. Client không tạo tệp log nghiệp vụ và không bền hóa mật khẩu/token. Không cấu hình chuyển stdout/stderr của lệnh quản trị vào kho log chia sẻ.
+
+### Cấu hình bí mật và chứng chỉ
+
+1. Sao chép `service.env.example` ngoài repo thành `%ProgramData%\MinhDuc\Server\config\service.env`. Soạn trực tiếp trong thư mục được bảo vệ, UTF-8, mỗi dòng `TÊN=giá_trị`. Đặt `V2_DATABASE_URL` từ kho bí mật và `V2_BIND` là địa chỉ IP cụ thể kèm cổng tường lửa. Đặt `V2_TLS_NAME` theo SAN và `V2_TLS_DIR` là đường dẫn tuyệt đối đến `%ProgramData%\MinhDuc\Server\config\tls`. Không đưa giá trị thật lên lệnh, log, ảnh chụp hay lịch sử shell.
+2. Theo [K2](HTTPS_NOI_BO.md), tạo CSR/khóa trong thư mục quản trị riêng và ký ngoại tuyến. Đối chiếu vân tay ngoài băng. Đưa **chỉ** `server.key`, `server.cer`, `ca.cer` vào đúng thư mục TLS. Không đưa `ca.key` lên máy chủ; không chép khóa TLS/backup vào máy trạm.
+3. Chạy `.\Protect-ServerConfig.ps1` từ gói đã xác minh để đặt và kiểm ACL, đối chiếu cổng. Hồ sơ ACL K12 dành riêng cho tài khoản dịch vụ ảo có admin/SYSTEM sở hữu; quy tắc K2 cho tiến trình chạy tay vẫn giữ nguyên. Khi đổi chứng chỉ hoặc cấu hình, dừng dịch vụ, bảo vệ lại ACL trước khi bật.
+4. Khóa `V2_BACKUP_KEY` chỉ nạp cho CLI sao lưu. Kho chính và kho cứu hộ K10 nằm **ngoài thư mục chương trình**, trên ổ NTFS cục bộ, do tài khoản vận hành sao lưu sở hữu với DACL riêng theo [SAO_LUU.md](SAO_LUU.md). Không nạp khóa vào service.env hoặc cấp quyền mở kho của người vận hành cho Windows Service. Nếu cần cho script nghiệm thu đọc manifest/băm bản mã, chạy bằng tài khoản có quyền kho; không mở rộng DACL để cho script thành công.
+
+## 3. Migration thủ công và bật dịch vụ
+
+1. Dừng dịch vụ và kiểm xác nhận trạng thái `Stopped`. Trên DB đang có dữ liệu, dùng **api.exe phiên bản đang vận hành**, nạp bí mật bảo trì vào riêng tiến trình rồi chạy `backup` và `backup-verify` theo [SAO_LUU.md](SAO_LUU.md). Ghi phiên bản của binary/bản sao; không nâng cấp khi chưa xác nhận bản sao cũ đọc được. DB mới trống chưa có gì để sao lưu; kiểm đúng DB trước khi tạo schema lần đầu.
+2. Giữ gói cũ. Cài gói mới, kiểm manifest. Trong một phiên bảo trì quản trị riêng, nạp `V2_DATABASE_URL` từ kho bí mật, chạy binary đã cài:
+
+```powershell
+& "$env:ProgramFiles\MinhDuc\Server\api.exe" deployment-info
+& "$env:ProgramFiles\MinhDuc\Server\api.exe" migrate
+if ($LASTEXITCODE) { throw 'Migration thất bại; chưa khởi động dịch vụ.' }
+```
+
+Không gõ bí mật trực tiếp vào lịch sử. Nếu là DB trống mới khởi tạo, dùng `bootstrap-admin <tên-đăng-nhập>` với prompt ẩn theo [K1](XAC_THUC.md). Không chạy lại bootstrap trên DB đã có tài khoản. Xóa biến bí mật khỏi phiên bảo trì khi dùng xong.
+3. Dịch vụ kiểm schema trước khi mở cổng; sai schema thì dừng, ghi mã sự kiện và trạng thái lỗi, không tự chỉnh DB và không fallback HTTP. Sau khi các kiểm tra ngoại tuyến đạt, chạy:
+
+```powershell
+Start-Service MinhDucApi
+Get-Service MinhDucApi
+```
+
+Có thể đặt Automatic bằng chính sách vận hành sau khi nghiệm thu. Kiểm tra ngay chứng chỉ/cổng/DB. Không khởi động lại liên tục nếu gặp lỗi cấu hình hoặc schema.
+
+## 4. Cài và thử máy trạm
+
+1. Cài **CA công khai** đã đối chiếu vân tay vào kho tin cậy của đúng người dùng theo [K2](HTTPS_NOI_BO.md). Không tin cậy chứng chỉ máy chủ như CA; không dùng tùy chọn bỏ kiểm SSL.
+2. Từ gói Workstation đã xác minh, dùng tài khoản người dùng thường:
+
+```powershell
+.\Install-Workstation.ps1 -ServerUrl 'https://clinic.internal:8443'
+& "$env:LOCALAPPDATA\MinhDuc\Workstation\app\Shell.exe"
+```
+
+Địa chỉ HTTPS gốc được ghi vào `Workstation\server-url.txt` (không có mật khẩu, đường dẫn, truy vấn hoặc fragment). WinUI đọc để điền sẵn, vẫn kiểm tên máy/chuỗi CA mặc định. Nâng cấp giữ nguyên địa chỉ; muốn chuyển máy chủ, người dùng chỉnh tệp này và kiểm lại SAN/CA. API xác thực và phân quyền; Windows Service không cấp quyền trong ứng dụng.
+
+## 5. Kiểm tra chỉ đọc
+
+```powershell
+.\Test-Deployment.ps1 -Mode Server -ServerUrl 'https://clinic.internal:8443' -BackupRoot 'D:\MinhDucBackup'
+.\Test-Deployment.ps1 -Mode Workstation
+```
+
+Server kiểm danh tính/trạng thái SCM, quy tắc và cổng đang nghe, phiên bản schema yêu cầu/hiện tại (HTTPS health đọc DB, không migrate), HTTPS/chứng chỉ còn hạn, manifest/băm/tuổi bản sao mới nhất và dung lượng ổ đĩa. Workstation kiểm bản đã cài, địa chỉ cấu hình và kết nối HTTPS với xác minh chứng chỉ. Mặc định bản sao không quá 36 giờ và còn 5 GiB trống; tùy chỉnh bằng `-MaxAgeHours` và `-MinFreeGB`. Mã 0: các mục đạt; mã 1: có mục không đạt/không xác minh được. Checker không bật/tắt service, sửa tường lửa hoặc cấu hình, ghi CSDL hay đọc khóa. Nếu dịch vụ đã dừng (ví dụ sai schema), trên chính máy chủ có thể thêm `-SchemaViaCli` sau khi nạp riêng `V2_DATABASE_URL` từ kho bí mật. Checker dùng `api.exe schema-version` đã kiểm băm để đọc PostgreSQL cục bộ; mục HTTPS vẫn báo không đạt nếu không kết nối được. Băm khớp không chứng minh giải mã được; dùng riêng `backup-verify` và diễn tập phục hồi đúng K10.
+
+## 6. Nâng cấp, quay lại, gỡ
+
+- **Nâng cấp:** giữ lại gói và cấu hình cũ; dừng dịch vụ; sao lưu + kiểm bản sao bằng binary cũ; cài gói mới, kiểm cấu hình/ACL; quản trị viên chạy migration riêng nếu cần; bật và chạy hậu kiểm. Máy trạm nâng cấp bằng bộ cài mới, giữ địa chỉ. Không dọn kho hay đổi chứng chỉ ngầm.
+- **Quay lại:** nếu schema vẫn tương thích, dừng dịch vụ và cài lại gói cũ đã kiểm chứng. Nếu đã migrate và binary cũ không tương thích, không tự hạ schema, không ép chạy binary cũ. Khôi phục bản trước nâng cấp bằng binary cùng chuỗi migration với bản đó, ưu tiên diễn tập trên DB trống, giữ DB mới để đối soát. Nếu cần ghi đè thì tuân thủ [điều kiện và cờ K10](SAO_LUU.md#ghi-đè-có-kiểm-soát), gồm sao lưu cứu hộ và kiểm không còn kết nối.
+- **Gỡ:** chạy `.\Uninstall-Server.ps1` (quản trị) hoặc `.\Uninstall-Workstation.ps1` (người dùng cài). Gỡ server dừng/xóa service, gỡ quy tắc chính nó tạo và gỡ chương trình. Giữ DB, dữ liệu, cấu hình, chứng chỉ, log, kho sao lưu. Gỡ máy trạm chỉ gỡ chương trình cục bộ, không đụng server và giữ endpoint. Muốn xóa dữ liệu thật phải là thao tác thủ công riêng có duyệt, xác minh sở hữu, hạn lưu và khả năng phục hồi; gỡ mặc định không làm việc đó.
+
+## 7. Xử lý lỗi
+
+| Triệu chứng | Kiểm tra an toàn |
+|---|---|
+| Service không chạy hoặc không mở cổng (1201–1209) | Xem mã lỗi trong log và SCM; kiểm đúng tài khoản ảo, ACL config, IP/cổng và tên biến bắt buộc. Không in nội dung service.env. |
+| Sai phiên bản schema (1207) | Kiểm đúng DB, dùng runbook sao lưu và migration thủ công; không bật phục vụ hoặc nới kiểm tra. |
+| Chỉ truy cập được trên server | Kiểm DNS/SAN và hồ sơ mạng ở Private/Domain; chạy checker từ máy trạm, không mở Public. |
+| Chứng chỉ sai/hết hạn | Đối chiếu giờ, SAN và vân tay CA; gia hạn theo K2. Không chấp nhận chứng chỉ không tin cậy. |
+| Bản sao quá cũ, manifest/băm sai hoặc hết đĩa | Không nhận bản dở, không sửa checksum để ép dùng. Tìm bản đã kiểm chứng, xử lý dung lượng theo quy trình K10. |
+
+CI build và kiểm gói, cú pháp, ranh giới cấu hình, test log và checker trên dữ liệu giả. CI không cài/gỡ dịch vụ với quyền quản trị hoặc nghiệm thu ACL, TLS, firewall và WinUI trên máy sử dụng thực tế.

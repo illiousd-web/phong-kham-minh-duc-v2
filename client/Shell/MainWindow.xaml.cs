@@ -37,6 +37,7 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Address.Text = DeploymentEndpoint.Read(AppContext.BaseDirectory) ?? string.Empty;
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBar);
         Root.Loaded += LoadBrand;
