@@ -410,6 +410,24 @@ impl Fixture {
         .await;
         assert_eq!(payment["remaining"], 0);
         send(reception, "POST", "cls/perform", json!({"order_id":id})).await;
+        // K19 synthetic catalogue and approved/pending versions, independent of K18 money.
+        self.db.batch_execute(r#"
+            INSERT INTO v2.lab_imports(source_doc,effective_from,imported_by,row_count,sha256)
+              VALUES ('Tệp GIẢ K19','2030-01-01',1,1,repeat('4',64));
+            INSERT INTO v2.lab_indicators(import_id,service_code,code,name,unit,value_type,decimals,display_order,active)
+              VALUES (1,'9900018','FAKE_K19','Chỉ số GIẢ','đơn vị GIẢ','number',2,1,true);
+            INSERT INTO v2.lab_ranges(import_id,service_code,code,low,high,critical_low,critical_high)
+              VALUES (1,'9900018','FAKE_K19',800000.25,850000.75,700000,950000);
+            INSERT INTO v2.lab_result_versions(order_id,import_id,service_code,code,name,unit,value,flag,reference,entered_by)
+              VALUES (1,1,'9900018','FAKE_K19','Chỉ số GIẢ','đơn vị GIẢ','950000','critical',
+                     '{"low":"800000.25","high":"850000.75","critical_high":"950000"}',1);
+            INSERT INTO v2.lab_result_approvals(version_id,entered_by,approved_by) VALUES (1,1,2);
+            INSERT INTO v2.lab_result_versions(order_id,import_id,service_code,code,name,unit,value,flag,reference,reason,entered_by)
+              VALUES(1,1,'9900018','FAKE_K19','Chỉ số GIẢ','đơn vị GIẢ','810000','normal',
+                     '{"low":"800000.25","high":"850000.75","critical_high":"950000"}','Điều chỉnh GIẢ',2);
+            INSERT INTO v2.audit_log(actor_id,action,lab_import_id) VALUES(1,'lab.import',1);
+        "#).await.unwrap();
+
         let refund = send(
             reception,
             "POST",
@@ -557,6 +575,11 @@ impl Fixture {
             "cls_orders",
             "cls_payments",
             "cls_performed",
+            "lab_imports",
+            "lab_indicators",
+            "lab_ranges",
+            "lab_result_versions",
+            "lab_result_approvals",
             "cls_adjustment_requests",
             "cls_adjustment_decisions",
             "transfer_references",
@@ -608,6 +631,9 @@ impl Fixture {
             "allergy_history",
             "cls_orders",
             "cls_payments",
+            "lab_imports",
+            "lab_ranges",
+            "lab_result_versions",
             "cls_adjustment_requests",
             "bills",
             "stock_lots",
@@ -937,6 +963,11 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         "cls_orders",
         "cls_payments",
         "cls_performed",
+        "lab_imports",
+        "lab_indicators",
+        "lab_ranges",
+        "lab_result_versions",
+        "lab_result_approvals",
         "cls_adjustment_requests",
         "cls_adjustment_decisions",
         "settlement_assignments",

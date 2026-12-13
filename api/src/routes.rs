@@ -13,6 +13,10 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 enum Endpoint {
     CatalogList,
     CatalogVersions,
+    LabOrders,
+    LabOrder,
+    LabEnter,
+    ApproveLab,
     ClsAvailable,
     ClsOrders,
     ClsOrder,
@@ -117,6 +121,8 @@ impl Endpoint {
         use Permission::*;
         match self {
             CatalogList | CatalogVersions => Access::Required(CatalogRead),
+            LabOrders | LabOrder | LabEnter => Access::Required(LabEntry),
+            ApproveLab => Access::Required(LabApprove),
             ClsAvailable | ClsOrder | ClsPerform => Access::Required(Examine),
             ClsOrders | ClsAdjustments | ClsRequest => Access::Required(ClsRead),
             ClsDecide => Access::Required(BillManage),
@@ -209,6 +215,10 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::POST, "stock/approve", ApproveChange),
     (MethodFilter::GET, "catalogs", CatalogList),
     (MethodFilter::GET, "catalogs/versions", CatalogVersions),
+    (MethodFilter::GET, "lab/orders", LabOrders),
+    (MethodFilter::GET, "lab/order", LabOrder),
+    (MethodFilter::POST, "lab/results", LabEnter),
+    (MethodFilter::POST, "lab/approve", ApproveLab),
     (MethodFilter::GET, "cls/available", ClsAvailable),
     (MethodFilter::GET, "cls/orders", ClsOrders),
     (MethodFilter::POST, "cls/orders", ClsOrder),
@@ -323,7 +333,13 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
         // can escape a non-BMP character as two six-byte surrogate sequences.
         let max_bytes = if matches!(
             op,
-            PublishPrices | SalePublish | SalePreview | SalePay | SaleDiscount | SaleRequest
+            PublishPrices
+                | SalePublish
+                | SalePreview
+                | SalePay
+                | SaleDiscount
+                | SaleRequest
+                | LabEnter
         ) {
             32 * 1024
         } else {
@@ -547,6 +563,16 @@ fn failure(e: Error) -> Response {
             StatusCode::CONFLICT,
             "BILL_PRINT_REPLAY",
             "Lần in này đã được cấp. Hãy tải lại và chọn in lại nếu cần",
+        ),
+        LabSelfApprove => (
+            StatusCode::FORBIDDEN,
+            "LAB_SELF_APPROVAL",
+            "Bác sĩ không thể duyệt kết quả mình đã nhập hoặc điều chỉnh",
+        ),
+        LabNotPerformed => (
+            StatusCode::CONFLICT,
+            "LAB_NOT_PERFORMED",
+            "Chỉ nhập và duyệt kết quả khi chỉ định đã thực hiện",
         ),
         ExamLocked => (
             StatusCode::CONFLICT,
@@ -1028,6 +1054,19 @@ async fn perform(
         }
         CatalogList => return session.catalogs(query(uri)?).await,
         CatalogVersions => return session.catalog_versions(query(uri)?).await,
+        LabOrders => return session.lab_orders(query(uri)?).await,
+        LabOrder => return session.lab_order(query(uri)?).await,
+        LabEnter | ApproveLab => {
+            use store::clinic::lab::Command;
+            let cmd = if op == LabEnter {
+                Command::Enter(parse(body)?)
+            } else {
+                Command::Approve(parse(body)?)
+            };
+            return session
+                .create_record(key(headers)?, Creation::Lab(cmd))
+                .await;
+        }
         ClsAvailable => return session.cls_available(query(uri)?).await,
         ClsOrders => return session.cls_orders(query(uri)?).await,
         ClsAdjustments => return session.cls_adjustments(query(uri)?).await,
@@ -1291,6 +1330,8 @@ fn every_route_has_an_explicit_policy() {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
             "catalogs" | "catalogs/versions" => Access::Required(Permission::CatalogRead),
+            "lab/order" | "lab/orders" | "lab/results" => Access::Required(Permission::LabEntry),
+            "lab/approve" => Access::Required(Permission::LabApprove),
             "cls/orders" if method == MethodFilter::GET => Access::Required(Permission::ClsRead),
             "cls/available" | "cls/orders" | "cls/perform" => Access::Required(Permission::Examine),
             "cls/payments" => Access::Required(Permission::Reception),

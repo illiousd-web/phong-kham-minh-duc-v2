@@ -275,3 +275,145 @@ async fn concurrent_same_csv_is_idempotent_and_search_preserves_leading_zeroes()
     );
     assert_eq!(a.get(&x, "catalogs?kind=province&q=%25").await["total"], 0);
 }
+
+// K19. Fictional labels, units, ages and magnitudes; not clinical reference data.
+const LAB: &str = include_str!("../../../docs/lab.fake.csv");
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lab_import_is_manager_only_versioned_and_idempotent_even_concurrently() {
+    let a = App::start().await;
+    let x = a.actor("manager").await;
+    let y = a.actor("manager").await;
+    let command = "import-lab";
+    for role in ["admin", "doctor", "lab_tech", "reception", "stockkeeper"] {
+        let token = a.actor(role).await;
+        assert_eq!(
+            load(&token, command, LAB.as_bytes(), false).await,
+            Err(Error::Forbidden)
+        );
+    }
+    let missing = load(&x, command, LAB.as_bytes(), false).await.unwrap();
+    assert_eq!(
+        missing["issues"][0],
+        json!({"line":2,"field":"service_code"})
+    );
+    seed(&a, &x, "import-qd1227", CLS).await;
+    let dry = load(&x, command, LAB.as_bytes(), true).await.unwrap();
+    assert_eq!(dry["errors"], 0);
+    assert_eq!(dry["added"], 4);
+    assert_eq!(dry["ranges"], 3);
+    a.check("SELECT NOT EXISTS (SELECT FROM v2.lab_imports) AND NOT (SELECT is_called FROM v2.lab_imports_id_seq)").await;
+    let (first, second) = tokio::join!(
+        load(&x, command, LAB.as_bytes(), false),
+        load(&y, command, LAB.as_bytes(), false)
+    );
+    let imported = |r: Result<Value, Error>| r.unwrap()["versions"].as_array().unwrap().len();
+    assert_eq!(imported(first) + imported(second), 1);
+    a.check(
+        "SELECT count(*)=1 FROM v2.lab_imports b JOIN v2.audit_log a
+      ON a.lab_import_id=b.id AND a.actor_id=b.imported_by AND a.action='lab.import'
+      WHERE b.source_doc='Mẫu GIẢ' AND b.effective_from='2026-07-01'
+        AND b.imported_at IS NOT NULL AND b.row_count=6",
+    )
+    .await;
+    a.check("SELECT count(*)=4 AND count(*) FILTER (WHERE active)=3 FROM v2.lab_indicators")
+        .await;
+    a.check("SELECT count(*)=3 FROM v2.lab_ranges").await;
+    let changed = LAB.replace("810000,", "810000.123456789,");
+    seed(&a, &x, command, &changed).await;
+    assert_eq!(imported(load(&x, command, LAB.as_bytes(), false).await), 0);
+    a.check(
+        "SELECT count(*)=2 AND min(low)=810000 AND max(low)=810000.123456789
+             FROM v2.lab_ranges WHERE sex IS NULL",
+    )
+    .await;
+    for sql in [
+        "DELETE FROM v2.lab_imports",
+        "UPDATE v2.lab_ranges SET high=low",
+        "UPDATE v2.lab_indicators SET active=false",
+    ] {
+        assert_eq!(
+            a.db.execute(sql, &[])
+                .await
+                .unwrap_err()
+                .code()
+                .unwrap()
+                .code(),
+            "42501"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lab_import_reports_each_bad_line_without_values_and_rolls_back_all_writes() {
+    let a = App::start().await;
+    let manager = a.actor("manager").await;
+    seed(&a, &manager, "import-qd1227", CLS).await;
+    let command = "import-lab";
+    let broken = LAB
+        .replace("810000,", "FAKE_PRIVATE,")
+        .replace("1000,,", "999,,")
+        .replace("GIẢ-B,text,,", "GIẢ-B,text,1,");
+    let report = load(&manager, command, broken.as_bytes(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        report["issues"],
+        json!([
+            {"line":2,"field":"low"},
+            {"line":4,"field":"overlapping_age"},
+            {"line":5,"field":"decimals"}
+        ])
+    );
+    assert!(!report.to_string().contains("FAKE_PRIVATE"));
+    assert!(!report.to_string().contains("833333"));
+    for invalid in [
+        LAB.replace("GIẢ-A,number,2", "GIẢ-A,number,12"),
+        LAB.replace("810000,", "830001,"),
+        LAB.replace("830000", "820000"),
+        LAB.replace("800000,", "810000,"),
+        LAB.replace("810000,", "NaN,"),
+        LAB.replace("810000,", "810000.1234567890,"),
+        LAB.replace("Nam,0", "Nam,-1"),
+        LAB.replace("Nam,0", "Nam,1001"),
+        LAB.replace("Nam,0", "M,0"),
+        LAB.replacen("GIẢ-A,", "GIẢ-X,", 1),
+        LAB.replace("number,2,1,true", "number,2,1,yes"),
+        LAB.replace(
+            "GIẢ-B,text,,2,true,,,,,,,",
+            "GIẢ-B,text,,2,true,,,,810000,820000,,",
+        ),
+        format!("{LAB}{}\n", LAB.lines().last().unwrap()),
+    ] {
+        let report = load(&manager, command, invalid.as_bytes(), false)
+            .await
+            .unwrap();
+        assert!(report["errors"].as_u64().unwrap() > 0);
+        assert_eq!(report["versions"], json!([]));
+    }
+    let mut malformed = LAB.as_bytes().to_vec();
+    malformed.extend_from_slice(b"\xff\n\"unclosed\n");
+    let report = load(&manager, command, &malformed, false).await.unwrap();
+    assert_eq!(
+        report["issues"],
+        json!([{"line":8,"field":"utf8"},{"line":9,"field":"csv"}])
+    );
+    a.check("SELECT NOT EXISTS (SELECT FROM v2.lab_imports)")
+        .await;
+    // Inject a DB failure after the import metadata and indicators were inserted.
+    a.db.batch_execute("ALTER TABLE v2.lab_ranges ADD CONSTRAINT fail_test_import CHECK (false)")
+        .await
+        .unwrap();
+    assert!(
+        load(&manager, command, LAB.as_bytes(), false)
+            .await
+            .is_err()
+    );
+    a.check(
+        "SELECT NOT EXISTS (SELECT FROM v2.lab_imports)
+           AND NOT EXISTS (SELECT FROM v2.lab_indicators)
+           AND NOT EXISTS (SELECT FROM v2.lab_ranges)
+           AND NOT EXISTS (SELECT FROM v2.audit_log WHERE action='lab.import')",
+    )
+    .await;
+}

@@ -12,11 +12,12 @@ public sealed class AccountError(string message, string field = "", bool expired
 
 public static class AccountRules
 {
-    // K1 has a fixed vocabulary (migrations 002 and 011), not a role discovery endpoint.
+    // K1 has a fixed vocabulary (migrations 002, 011 and 019), not a role discovery endpoint.
     public static IReadOnlyDictionary<string, string> Roles { get; } = new Dictionary<string, string>
     {
         ["reception"] = "Lễ tân", ["doctor"] = "Bác sĩ", ["nurse"] = "Điều dưỡng",
-        ["lab"] = "Kỹ thuật viên xét nghiệm", ["pharmacy"] = "Dược/nhà thuốc",
+        ["lab"] = "Xét nghiệm (chỉ tra danh mục)", ["lab_tech"] = "Kỹ thuật viên xét nghiệm",
+        ["pharmacy"] = "Dược/nhà thuốc",
         ["cashier"] = "Thu ngân", ["manager"] = "Quản lý", ["admin"] = "Quản trị",
         ["ksk"] = "Nhân viên khám đoàn", ["stockkeeper"] = "Thủ kho"
     }.AsReadOnly();

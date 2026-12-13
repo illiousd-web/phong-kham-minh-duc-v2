@@ -29,13 +29,13 @@ impl Parsed {
     }
 }
 
-fn valid_text(s: &str, max: usize) -> bool {
+pub(super) fn valid_text(s: &str, max: usize) -> bool {
     !clean(s).is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control)
 }
 
 // The CSV crate accepts some malformed quotes by default. As with K8,
 // enforce one physical record per line and doubled embedded quote marks.
-fn well_quoted(line: &str) -> bool {
+pub(super) fn well_quoted(line: &str) -> bool {
     let mut quoted = false;
     let mut boundary = true;
     let mut closed = false;

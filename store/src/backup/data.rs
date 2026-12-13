@@ -42,6 +42,18 @@ const TABLES: &[Table] = &[
         "kind:text code:text name:text parent_code:text aliases:text official_code:text active:bool details:jsonb search_key:text import_id:int8 parent_kind:text",
     ),
     Table(
+        "lab_imports",
+        "!id:int8 source_doc:text effective_from:date imported_at:timestamptz imported_by:int8 row_count:int4 sha256:text",
+    ),
+    Table(
+        "lab_indicators",
+        "import_id:int8 service_kind:text service_code:text code:text name:text unit:text value_type:text decimals:int4 display_order:int4 active:bool",
+    ),
+    Table(
+        "lab_ranges",
+        "!id:int8 import_id:int8 service_code:text code:text sex:text min_age_days:int4 max_age_days:int4 low:numeric high:numeric critical_low:numeric critical_high:numeric",
+    ),
+    Table(
         "catalog_version_items",
         "import_id:int8 kind:text code:text name:text parent_code:text aliases:text official_code:text details:jsonb",
     ),
@@ -111,6 +123,14 @@ const TABLES: &[Table] = &[
     Table(
         "cls_performed",
         "order_id:int8 actor_id:int8 created_at:timestamptz",
+    ),
+    Table(
+        "lab_result_versions",
+        "!id:int8 order_id:int8 import_id:int8 service_code:text code:text name:text unit:text value:text flag:text reference:jsonb reason:text entered_by:int8 entered_at:timestamptz",
+    ),
+    Table(
+        "lab_result_approvals",
+        "version_id:int8 entered_by:int8 approved_by:int8 approved_at:timestamptz",
     ),
     Table(
         "cls_adjustment_requests",
@@ -234,7 +254,7 @@ const TABLES: &[Table] = &[
     ),
     Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8",
     ),
     // Install closed-day fences last: old receipts, completion events and
     // adjustments load with their original timestamps and guards enabled.

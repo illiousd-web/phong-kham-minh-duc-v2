@@ -77,7 +77,7 @@ async fn prices(a: &App, m: &str, version: i64, price: i64) {
     assert_eq!(book["version"], version + 1);
 }
 
-async fn fixture() -> (App, String, String, String) {
+pub(super) async fn fixture() -> (App, String, String, String) {
     let a = App::start().await;
     // Keep payments, visits and the K16 daily projection on the same VN day.
     a.db.batch_execute(
