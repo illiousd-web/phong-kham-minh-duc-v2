@@ -1,3 +1,4 @@
+mod tls;
 use std::{
     env,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -12,32 +13,49 @@ fn bind(value: Result<String, env::VarError>) -> Result<SocketAddr, &'static str
             .map_err(|_| "Địa chỉ V2_BIND không hợp lệ")?,
         _ => return Err("Không đọc được V2_BIND"),
     };
-    if !addr.ip().is_loopback() {
-        return Err(
-            "Chưa có HTTPS nên V2_BIND chỉ được phép dùng địa chỉ loopback (127.0.0.0/8 hoặc ::1)",
-        );
-    }
     Ok(addr)
 }
 
 enum Command {
-    Serve(SocketAddr),
+    Serve(SocketAddr, Option<tls::Tls>),
     Bootstrap,
     Migrate,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let command = match env::args().nth(1).as_deref() {
-        None => Command::Serve(bind(env::var("V2_BIND"))?),
+    let args: Vec<_> = env::args().skip(1).collect();
+    const USAGE: &str = "Dùng tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
+    let command = match args.first().map(String::as_str) {
+        Some("tls-ca") if args.len() == 2 => return Ok(tls::issue::ca(args[1].as_ref())?),
+        Some("tls-csr") if args.len() >= 3 => {
+            return Ok(tls::issue::csr(args[1].as_ref(), &args[2..])?);
+        }
+        Some("tls-sign") if args.len() >= 5 => {
+            return Ok(tls::issue::sign(
+                args[1].as_ref(),
+                args[2].as_ref(),
+                args[3].as_ref(),
+                &args[4..],
+            )?);
+        }
+        Some("tls-issue") if args.len() >= 4 => {
+            return Ok(tls::issue::server(
+                args[1].as_ref(),
+                args[2].as_ref(),
+                &args[3..],
+            )?);
+        }
+        None => {
+            let addr = bind(env::var("V2_BIND"))?;
+            Command::Serve(addr, tls::load(addr.ip())?)
+        }
         Some("bootstrap-admin") => Command::Bootstrap,
         Some("migrate") => Command::Migrate,
-        _ => return Err("Chỉ hỗ trợ bootstrap-admin, migrate hoặc chạy máy chủ".into()),
+        _ => return Err(USAGE.into()),
     };
     let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
-    let mut client = store::connect(&url)
-        .await
-        .map_err(|_| "Không kết nối được CSDL V2")?;
+    let mut client = store::connect(&url).await?;
     match command {
         Command::Bootstrap => {
             use std::io::{self, IsTerminal};
@@ -67,7 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 return Err("Phiên bản CSDL không phù hợp".into());
             }
         }
-        Command::Serve(addr) => {
+        Command::Serve(addr, tls) => {
             let current = store::version(&client).await.map_err(|e| e.message())?;
             if current != store::LATEST {
                 return Err(format!(
@@ -76,8 +94,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 ).into());
             }
             drop(client);
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, api::router(url)).await?;
+            if let Some(tls) = tls {
+                axum_server::bind_rustls(addr, tls.config)
+                    .serve(api::https_router(url, tls.expires).into_make_service())
+                    .await
+                    .map_err(|_| "Không mở được máy chủ HTTPS. Kiểm tra IP và cổng V2_BIND")?;
+            } else {
+                let listener = tokio::net::TcpListener::bind(addr).await?;
+                axum::serve(listener, api::router(url)).await?;
+            }
         }
     }
     Ok(())
@@ -92,7 +117,7 @@ fn local_default() {
 }
 
 #[test]
-fn accepts_only_loopback_interfaces() {
+fn parses_loopback_interfaces() {
     for (input, expected) in [
         ("127.0.0.1", "127.0.0.1:8082"),
         ("127.42.0.9:3100", "127.42.0.9:3100"),
