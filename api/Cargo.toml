@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 store = { path = "../store" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 rpassword = "7"
@@ -30,3 +30,6 @@ tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"

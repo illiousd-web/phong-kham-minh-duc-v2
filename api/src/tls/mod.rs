@@ -52,7 +52,7 @@ fn validate_ca(der: &[u8]) -> Result<X509Certificate<'_>> {
     Ok(ca)
 }
 
-pub fn load(bind: IpAddr) -> Result<Option<Tls>> {
+fn reject_ca_keys() -> Result<()> {
     if [
         "V2_CA_KEY",
         "V2_CA_DIR",
@@ -65,8 +65,37 @@ pub fn load(bind: IpAddr) -> Result<Option<Tls>> {
     {
         return Err(files::CA_ERROR);
     }
-    let dir = env::var_os("V2_TLS_DIR");
-    let name = env::var_os("V2_TLS_NAME");
+    Ok(())
+}
+
+pub fn load(bind: IpAddr) -> Result<Option<Tls>> {
+    reject_ca_keys()?;
+    load_profile(
+        bind,
+        env::var_os("V2_TLS_DIR"),
+        env::var_os("V2_TLS_NAME"),
+        files::Profile::Operator,
+    )
+}
+
+#[cfg(windows)]
+pub fn service(bind: IpAddr, deployed: &crate::service::VerifiedConfig) -> Result<Tls> {
+    reject_ca_keys()?;
+    load_profile(
+        bind,
+        Some(deployed.dir().into()),
+        Some(deployed.name().into()),
+        files::Profile::Service,
+    )?
+    .ok_or("HTTPS bắt buộc cho dịch vụ")
+}
+
+fn load_profile(
+    bind: IpAddr,
+    dir: Option<std::ffi::OsString>,
+    name: Option<std::ffi::OsString>,
+    profile: files::Profile,
+) -> Result<Option<Tls>> {
     if dir.is_none() && name.is_none() {
         if bind.is_loopback() && policy::allowed(bind) {
             return Ok(None);
@@ -101,10 +130,10 @@ pub fn load(bind: IpAddr) -> Result<Option<Tls>> {
     {
         return Err("IP trong V2_TLS_NAME không khớp V2_BIND. Chọn đúng IP phục vụ");
     }
-    files::server_dir(&dir)?;
-    let root = files::read(&dir, "ca.cer")?;
+    files::server_dir(&dir, profile)?;
+    let root = files::read_profile(&dir, "ca.cer", profile)?;
     let ca = validate_ca(&root)?;
-    let leaf = files::read(&dir, "server.cer")?;
+    let leaf = files::read_profile(&dir, "server.cer", profile)?;
     let cert = parse(
         &leaf,
         "Không đọc được định dạng server.cer. Cần chứng chỉ máy chủ DER",
@@ -124,7 +153,7 @@ pub fn load(bind: IpAddr) -> Result<Option<Tls>> {
         return Err("Chứng chỉ máy chủ phải là chứng chỉ đầu cuối tối đa 90 ngày");
     }
     policy::check_sans(&cert, bind, &name)?;
-    let key_bytes = files::read(&dir, "server.key")?;
+    let key_bytes = files::read_profile(&dir, "server.key", profile)?;
     if let Ok(pair) = rcgen::KeyPair::try_from(key_bytes.as_slice())
         && pair.public_key_raw() == ca.public_key().subject_public_key.data.as_ref()
     {

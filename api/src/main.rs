@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod service;
 mod tls;
 use std::{
     env,
@@ -33,6 +35,31 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.as_slice() == ["deployment-info"] {
+        println!(
+            "{}",
+            serde_json::json!({"version":env!("CARGO_PKG_VERSION"), "schema":store::LATEST})
+        );
+        return Ok(());
+    }
+    if args.as_slice() == ["schema-version"] {
+        let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
+        let schema = tokio::time::timeout(Duration::from_secs(10), async {
+            let client = store::connect(&url)
+                .await
+                .map_err(|_| "Kiểm tra V2_DATABASE_URL")?;
+            store::version(&client).await.map_err(|e| e.message())
+        })
+        .await
+        .map_err(|_| "Hết thời gian kiểm tra phiên bản CSDL")??;
+        println!("{}", serde_json::json!({"schema":schema}));
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if args.as_slice() == ["windows-service"] {
+        service::dispatch()?;
+        return Ok(());
+    }
     // Backup commands are handled before listener/TLS configuration.
     if matches!(
         args.first().map(String::as_str),

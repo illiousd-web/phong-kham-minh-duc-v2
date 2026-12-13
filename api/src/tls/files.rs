@@ -93,6 +93,8 @@ fn acl(path: &Path, create: bool) -> Result<()> {
         .env("V2_CHECK_PATH", path)
         .env("V2_CHECK_MODE", if create { "create" } else { "check" })
         .env_remove("V2_DATABASE_URL")
+        .env_remove("V2_BACKUP_KEY")
+        .env_remove("PGPASSWORD")
         .output()
         .is_ok_and(|out| out.status.success());
     if !ok {
@@ -121,12 +123,23 @@ pub(super) fn create(dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn server_dir(path: &Path) -> Result<()> {
+#[derive(Clone, Copy)]
+pub(super) enum Profile {
+    Operator,
+    // Only tls::service can supply this profile, after checking the full
+    // service-specific ACL policy and the virtual service account.
+    #[cfg(windows)]
+    Service,
+}
+
+pub(super) fn server_dir(path: &Path, _profile: Profile) -> Result<()> {
     let dir = outside(path)?;
     #[cfg(unix)]
     directory(&dir)?;
     #[cfg(windows)]
-    acl(&dir, false)?;
+    if matches!(_profile, Profile::Operator) {
+        acl(&dir, false)?;
+    }
     for parent in dir.ancestors() {
         match parent.join("ca.key").symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -176,6 +189,10 @@ pub(super) fn write(dir: &Path, file: &str, bytes: &[u8]) -> Result<()> {
 }
 
 pub(super) fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    read_profile(dir, name, Profile::Operator)
+}
+
+pub(super) fn read_profile(dir: &Path, name: &str, _profile: Profile) -> Result<Vec<u8>> {
     let dir = outside(dir)?;
     let path = dir.join(name);
     let error = match name {
@@ -225,7 +242,7 @@ pub(super) fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
         if !regular(&f.metadata().map_err(|_| error)?) {
             return Err(error);
         }
-        if name.ends_with(".key") {
+        if name.ends_with(".key") && matches!(_profile, Profile::Operator) {
             if name == "ca.key" {
                 acl(&dir, false)?;
             }

@@ -88,15 +88,39 @@ var k5Cases = new (string Name, Func<Task> Run)[]
     ("Source guard: no session persistence/logging or TLS bypass hooks", Sync(VerifyNoPersistence)),
 };
 
-var cases = k5Cases.Concat(K6Cases.All()).Concat(K7Cases.All()).Concat(K9Cases.All()).Concat(K11Cases.All()).ToArray();
+var cases = k5Cases
+    .Concat(K6Cases.All()).Concat(K7Cases.All()).Concat(K9Cases.All()).Concat(K11Cases.All())
+    .Append(("K12: deployed HTTPS origin, no credentials or paths", Sync(TestDeploymentEndpoint))).ToArray();
 var failures = 0;
 foreach (var (name, run) in cases)
 {
     try { await run(); Console.WriteLine("PASS " + name); }
     catch (Exception e) { failures++; Console.Error.WriteLine($"FAIL {name}: {e.GetType().Name}: {e.Message}"); }
 }
-Console.WriteLine($"Client K5/K6/K7/K9/K11: {cases.Length - failures}/{cases.Length} passed");
+Console.WriteLine($"Client K5/K6/K7/K9/K11/K12: {cases.Length - failures}/{cases.Length} passed");
 return failures == 0 ? 0 : 1;
+
+static void TestDeploymentEndpoint()
+{
+    var root = Directory.CreateTempSubdirectory("minhduc-k12-client-");
+    try
+    {
+        var app = root.CreateSubdirectory("app").FullName;
+        var cfg = Path.Combine(root.FullName, "server-url.txt");
+        Check(DeploymentEndpoint.Read(app) is null, "missing config");
+        File.WriteAllText(cfg, "https://clinic.internal:8443\r\n");
+        Check(DeploymentEndpoint.Read(app) == "https://clinic.internal:8443/", "preload HTTPS");
+        Check(DeploymentEndpoint.Read(root.FullName) is null, "only deployed layout");
+        foreach (var bad in new[] { "http://clinic.internal", "https://x@clinic.internal/",
+            "https://clinic.internal/api", "https://clinic.internal/?x=1",
+            "https://clinic.internal/\nhttps://other.internal/", new string('x', 2049) })
+        {
+            File.WriteAllText(cfg, bad);
+            Check(DeploymentEndpoint.Read(app) is null, "reject invalid file");
+        }
+    }
+    finally { root.Delete(true); }
+}
 
 static Func<Task> Sync(Action action) => () => { action(); return Task.CompletedTask; };
 static void Check(bool condition, string reason) { if (!condition) throw new Exception(reason); }
@@ -183,6 +207,11 @@ static void VerifyNoPersistence()
         var parts = path.Split(Path.DirectorySeparatorChar);
         if (parts.Contains("obj") || parts.Contains("bin")) continue;
         var source = File.ReadAllText(path);
+        // The installer writes deployment settings; the app reads only
+        // a bounded non-secret HTTPS origin. No other File API is exempt.
+        if (folder == "client/Core" && Path.GetFileName(path) == "DeploymentEndpoint.cs")
+            source = source.Replace("File.GetAttributes(path)", "", StringComparison.Ordinal)
+                .Replace("File.OpenRead(path)", "", StringComparison.Ordinal);
         Check(!forbidden.Any(source.Contains), "unsafe API in " + path);
     }
 }
