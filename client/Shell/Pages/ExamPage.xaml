@@ -24,8 +24,10 @@
                     <TextBlock x:Name="ExamTime" TextWrapping="Wrap" Foreground="{StaticResource ClinicQuiet}"
                                FontSize="{StaticResource ClinicSmallSize}" />
                 </StackPanel>
-                <Button x:Name="ProfileButton" Grid.Column="1" Content="Hồ sơ hành chính"
-                        VerticalAlignment="Center" Click="ProfileClicked" />
+                <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                    <Button x:Name="ProfileButton" Content="Hồ sơ hành chính" Click="ProfileClicked" />
+                    <Button x:Name="ClsButton" Content="Cận lâm sàng" Click="ClsClicked" />
+                </StackPanel>
             </Grid>
         </Border>
         <!-- This sibling of ExamScroll never scrolls out with the form. -->

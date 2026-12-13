@@ -91,7 +91,7 @@ impl Day {
             _ => return Err(Error::SettlementCheck),
         };
         match row["source"].as_str() {
-            Some("service") => add(&mut self.service_revenue, delta)?,
+            Some("service" | "cls") => add(&mut self.service_revenue, delta)?,
             Some("drug") => add(&mut self.drug_revenue, delta)?,
             _ => return Err(Error::SettlementCheck),
         }
@@ -219,6 +219,25 @@ pub(crate) async fn projection_test(client: &mut tokio_postgres::Client) {
     assert_eq!(fourth["drug_revenue"], 0);
     assert_eq!(fourth["lots"].as_array().unwrap().len(), 2);
     assert_eq!(fourth["lots"][0]["kind"], "disposal");
+    assert_eq!(fourth["service_revenue"], 20);
+    assert_eq!(fourth["cash"], 20);
+    assert_eq!(fourth["transfer"], 0);
+    assert_eq!(fourth["pending_count"], 2);
+    assert_eq!(fourth["pending"], 140);
+    let fifth = report(&tx, date(5)).await.unwrap();
+    assert_eq!(fifth["service_revenue"], 30);
+    assert_eq!(fifth["cash"], 0);
+    assert_eq!(fifth["transfer"], 30);
+    assert_eq!(fifth["transfers"][0]["source"], "cls_payment");
+    assert_eq!(fifth["transfers"][0]["record_id"], 18102);
+    assert_eq!(fifth["transfers"][0]["receipt_id"], 18001);
+    assert_eq!(fifth["transfers"][0]["matched"], true);
+    assert_eq!(fifth["pending"], 110);
+    let sixth = report(&tx, date(6)).await.unwrap();
+    assert_eq!(sixth["service_revenue"], 50);
+    assert_eq!(sixth["cash"], 50);
+    assert_eq!(sixth["pending_count"], 1);
+    assert_eq!(sixth["pending"], 60);
     // A corrupt K13 detail sum cannot silently become a zero or allow close.
     tx.batch_execute("INSERT INTO v2.bill_items VALUES (16003,2,'EXTRA','Giả',1)")
         .await

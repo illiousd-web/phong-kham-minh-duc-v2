@@ -185,6 +185,12 @@ impl Fixture {
                 VALUES(1,'Phòng khám giả','Chạy thử giả',1);
             INSERT INTO v2.audit_log(actor_id,action,catalog_import_id)
                 VALUES(1,'catalog.import',2);
+            -- K18: a synthetic index with a reserved price key.
+            INSERT INTO v2.catalog_versions(kind,source_doc,effective_from,sha256,imported_by,row_count)
+                VALUES ('clinical_index','CLS giả','2030-01-01',repeat('3',64),1,1);
+            INSERT INTO v2.standard_catalog(kind,code,name,search_key,import_id)
+                VALUES ('clinical_index','9900018','CLS giả','cls gia',3);
+            INSERT INTO v2.service_prices VALUES (2,'CLS_9900018','CLS giả',90);
             SELECT setval('v2.catalog_versions_id_seq',75,false);
 
         "#).await.unwrap();
@@ -370,13 +376,55 @@ impl Fixture {
             args["version"] = day["version"].clone();
             send(actor, "POST", &format!("settlement/{op}"), args)
         };
+        // Perform before payment, then collect in parts by two methods.
+        let order = send(
+            reception,
+            "POST",
+            "cls/orders",
+            json!({"visit_id":2,"code":"9900018"}),
+        )
+        .await;
+        let id = &order["id"];
+        send(reception, "POST", "cls/perform", json!({"order_id":id})).await;
+        send(
+            reception,
+            "POST",
+            "cls/payments",
+            json!({"order_id":id,"expected_remaining":90,
+            "amount":15,"method":"cash"}),
+        )
+        .await;
+        let payment = send(reception,"POST","cls/payments",json!({"order_id":id,
+            "expected_remaining":75,"amount":25,"method":"transfer","transaction_code":"K18-BACKUP-GIA"})).await;
+        assert_eq!(payment["remaining"], 50);
         let first = read().await;
+        assert_eq!(first["service_revenue"], 506);
+        assert_eq!(first["pending"], 50);
+        assert_eq!(first["cash"], 371);
+        assert_eq!(first["transfer"], 135);
+        assert!(
+            first["transfers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["source"] == "cls_payment"
+                    && t["record_id"] == payment["id"]
+                    && t["receipt_id"] == *id)
+        );
         assert_eq!(first["day"], "2030-01-01");
         post(
             reception,
             "match",
             &first,
             json!({"code_key":"k13backupgia","matched":true}),
+        )
+        .await;
+        let day = read().await;
+        post(
+            reception,
+            "match",
+            &day,
+            json!({"code_key":"k18backupgia","matched":true}),
         )
         .await;
         let day = read().await;
@@ -390,7 +438,7 @@ impl Fixture {
         )
         .await;
         let day = read().await;
-        post(reception, "handover", &day, json!({"counted_cash":355})).await;
+        post(reception, "handover", &day, json!({"counted_cash":370})).await;
         self.db
             .batch_execute(
                 "SELECT setval('v2.settlement_assignments_id_seq',73,false);
@@ -433,6 +481,19 @@ impl Fixture {
         )
         .await;
         assert_eq!(read().await["correction"], -1);
+        // Collect the balance on the next day. The closed snapshot stays frozen.
+        send(
+            reception,
+            "POST",
+            "cls/payments",
+            json!({"order_id":id,"expected_remaining":50,
+            "amount":50,"method":"cash"}),
+        )
+        .await;
+        let today = read().await;
+        assert_eq!(today["pending"], 0);
+        assert_eq!(today["cash"], 50);
+        assert_eq!(previous().await["pending"], 50);
     }
 
     // Independent digest of every persistent table (including generated columns)
@@ -459,6 +520,9 @@ impl Fixture {
             "service_prices",
             "bills",
             "bill_items",
+            "cls_orders",
+            "cls_payments",
+            "cls_performed",
             "transfer_references",
             "payments",
             "bill_adjustments",
@@ -506,6 +570,8 @@ impl Fixture {
             "patients",
             "visits",
             "allergy_history",
+            "cls_orders",
+            "cls_payments",
             "bills",
             "stock_lots",
             "stock_documents",
@@ -831,6 +897,9 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
     assert_eq!(blocked.code().unwrap().code(), "MD016");
     for table in [
         "audit_log",
+        "cls_orders",
+        "cls_payments",
+        "cls_performed",
         "settlement_assignments",
         "settlement_handovers",
         "settlement_returns",

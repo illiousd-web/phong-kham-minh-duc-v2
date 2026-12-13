@@ -29,6 +29,7 @@ public sealed partial class MainWindow : Window
     private CatalogPage? catalogPage;
     private PracticePage? practicePage;
     private BillingPage? billingPage;
+    private ClsPage? clsPage;
     private StockPage? stockPage;
     private DrugSalesPage? salesPage;
     private SettlementPage? settlementPage;
@@ -195,7 +196,7 @@ public sealed partial class MainWindow : Window
     {
         if (closed || changingPage || printing || dialogs.IsOpen ||
             session?.User is not Identity user || !NavigationPolicy.Allows(target, user.Roles)) return;
-        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
+        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
         changingPage = true;
         try
         {
@@ -217,6 +218,8 @@ public sealed partial class MainWindow : Window
         examPage = null;
         prescriptionPage?.Dispose();
         prescriptionPage = null;
+        clsPage?.Dispose();
+        clsPage = null;
         billingPage?.Dispose();
         billingPage = null;
         stockPage?.Dispose();
@@ -241,12 +244,14 @@ public sealed partial class MainWindow : Window
             Screen.Queue => queuePage ??= new QueuePage(clinic!, dialogs, workspaceLifetime!.Token, OpenExamAsync),
             Screen.Reception => receptionPage ??= new ReceptionPage(clinic!, dialogs, workspaceLifetime!.Token),
             Screen.Exam when visitId is long id => examPage = new ExamPage(clinic!, id, dialogs,
-                () => NavigateAsync(Screen.Exam, closeExam: true), workspaceLifetime!.Token, OpenPrescriptionAsync),
+                () => NavigateAsync(Screen.Exam, closeExam: true), workspaceLifetime!.Token, OpenPrescriptionAsync,
+                visit => NavigateAsync(Screen.Cls, visit)),
             Screen.Exam => new ExamEntryPage(OpenExamAsync, () => NavigateAsync(Screen.Queue)),
             Screen.Prescription when visitId is long id => prescriptionPage = new PrescriptionPage(clinic!, id, dialogs,
                 () => NavigateAsync(Screen.Exam, id), workspaceLifetime!.Token),
             Screen.Prescription => new ExamEntryPage(OpenPrescriptionAsync, () => NavigateAsync(Screen.Queue),
                 prescription: true),
+            Screen.Cls => clsPage = new ClsPage(clinic!, dialogs, workspaceLifetime!.Token, visitId),
             Screen.Billing or Screen.Prices => billingPage = new BillingPage(clinic!, dialogs,
                 selected == Screen.Prices, workspaceLifetime!.Token),
             Screen.DrugSales => salesPage = new DrugSalesPage(clinic!, dialogs, workspaceLifetime!.Token),
@@ -278,7 +283,7 @@ public sealed partial class MainWindow : Window
     private async void WindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         if (allowClose) return;
-        if (billingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || printing) { args.Cancel = true; return; }
+        if (billingPage?.IsWorking == true || clsPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || printing) { args.Cancel = true; return; }
         if (examPage is null && prescriptionPage is null) return;
         if (examPage?.RequiresCloseGuard != true && prescriptionPage?.RequiresCloseGuard != true &&
             !dialogs.IsOpen && !printing) return;
@@ -298,7 +303,7 @@ public sealed partial class MainWindow : Window
 
     private async void LogoutClicked(object sender, RoutedEventArgs args)
     {
-        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true) return;
+        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true) return;
         if (examPage is not null || prescriptionPage is not null)
         {
             changingPage = true;
@@ -362,6 +367,8 @@ public sealed partial class MainWindow : Window
         examPage = null;
         prescriptionPage?.Dispose();
         prescriptionPage = null;
+        clsPage?.Dispose();
+        clsPage = null;
         billingPage?.Dispose();
         billingPage = null;
         stockPage?.Dispose();
@@ -469,7 +476,7 @@ public sealed partial class MainWindow : Window
     {
         Screen.Reception => "Tiếp đón", Screen.Queue => "Hàng chờ",
         Screen.Exam => "Phiếu khám", Screen.Prescription => "Kê đơn",
-        Screen.Billing => "Thu tiền dịch vụ", Screen.Prices => "Bảng giá",
+        Screen.Cls => "Cận lâm sàng", Screen.Billing => "Thu tiền dịch vụ", Screen.Prices => "Bảng giá",
         Screen.DrugSales => session!.User!.Roles.Any(r => r is "manager" or "reception")
             ? "Bán thuốc theo đơn" : session.User.Roles.Contains("stockkeeper") ? "Thuốc trả và giá" : "Giá thuốc",
         Screen.Settlement => "Quyết toán ngày", Screen.Reports => "Báo cáo quyết toán",

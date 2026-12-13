@@ -21,7 +21,7 @@ public sealed partial class ExamPage : UserControl, IDisposable
     private readonly ExamEditor editor;
     private readonly DialogGate dialogs;
     private readonly Func<Task> close;
-    private readonly Func<long, Task>? openPrescription;
+    private readonly Func<long, Task>? openPrescription, openCls;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationToken scope;
     private readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
@@ -35,12 +35,14 @@ public sealed partial class ExamPage : UserControl, IDisposable
     private bool navigating;
     private bool disposed;
 
-    public ExamPage(ClinicApi api, long visitId, DialogGate dialogs, Func<Task> close, CancellationToken workspace, Func<long, Task>? openPrescription = null)
+    public ExamPage(ClinicApi api, long visitId, DialogGate dialogs, Func<Task> close, CancellationToken workspace,
+        Func<long, Task>? openPrescription = null, Func<long, Task>? openCls = null)
     {
         this.api = api;
         this.dialogs = dialogs;
         this.close = close;
         this.openPrescription = openPrescription;
+        this.openCls = openCls;
         lifetime = CancellationTokenSource.CreateLinkedTokenSource(workspace);
         scope = lifetime.Token;
         editor = new ExamEditor(api, visitId);
@@ -201,6 +203,8 @@ public sealed partial class ExamPage : UserControl, IDisposable
         var patient = editor.Patient;
         var visit = editor.Visit;
         ProfileButton.IsEnabled = !editor.Busy && !editor.NeedsReload && visit.DoctorId == api.User.Id;
+        ClsButton.Visibility = Visible(!editor.Completed && openCls is not null);
+        ClsButton.IsEnabled = !editor.Completed && ProfileButton.IsEnabled && openCls is not null && !editor.Correcting && !editor.PendingPost;
         PatientName.Text = patient.FullName ?? patient.Code;
         var day = DateOnly.TryParseExact(visit.ServiceDate, "yyyy-MM-dd", CultureInfo.InvariantCulture,
             DateTimeStyles.None, out var service) ? service.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture) : "—";
@@ -326,6 +330,11 @@ public sealed partial class ExamPage : UserControl, IDisposable
     {
         await editor.CorrectAsync(scope);
         if (!editor.Correcting && !editor.NeedsReload) FillInputs();
+    }
+
+    private async void ClsClicked(object sender, RoutedEventArgs args)
+    {
+        if (editor.Loaded && ClsButton.IsEnabled && openCls is not null) await openCls(editor.Visit.Id);
     }
 
     private async void PrescriptionClicked(object sender, RoutedEventArgs args)

@@ -24,6 +24,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/014.sql"),
     include_str!("../migrations/015.sql"),
     include_str!("../migrations/016.sql"),
+    include_str!("../migrations/017.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -249,6 +250,31 @@ mod tests {
         .await
         .unwrap();
         upgrade_k17(&mut a, &mut b).await;
+        let existing = "SELECT jsonb_build_array(
+            (SELECT jsonb_agg(to_jsonb(v) ORDER BY id) FROM v2.visits v),
+            (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM v2.patients p),
+            (SELECT jsonb_agg(to_jsonb(c) ORDER BY action,id) FROM v2.audit_log c))";
+        let before: serde_json::Value = a.query_one(existing, &[]).await.unwrap().get(0);
+        tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
+        assert_eq!(version(&a).await.unwrap(), 17);
+        assert_eq!(
+            a.query_one(existing, &[])
+                .await
+                .unwrap()
+                .get::<_, serde_json::Value>(0),
+            before
+        );
+        assert!(
+            a.query_one(
+                "SELECT NOT EXISTS (SELECT FROM v2.cls_orders)
+           AND NOT EXISTS (SELECT FROM v2.cls_payments)
+           AND NOT EXISTS (SELECT FROM v2.cls_performed)",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        );
         assert!(
             !a.query_one(
                 "SELECT completed_before_k13 FROM v2.visits WHERE queue_number=4",

@@ -90,4 +90,21 @@ INSERT INTO v2.transfer_references(code_key,original,source,record_id) VALUES
 INSERT INTO v2.stock_return_disposals VALUES
     (16001,16002,16103,16101,5,'2001-01-03 08:00+07'), (16001,16002,16103,16102,1,'2001-01-03 08:00+07');
 INSERT INTO v2.stock_disposal_acknowledgments VALUES (16001,16000,'Mẫu','2001-01-04 08:00+07');
+-- CLS: per-order debt, not per visit. A payment at midnight belongs to
+-- the following day. Claim the transfer by payment ID, NOT by order ID.
+INSERT INTO v2.service_prices VALUES
+    (16000,'CLS_9900001','CLS giả 1',100),(16000,'CLS_9900002','CLS giả 2',60);
+INSERT INTO v2.cls_orders(id,visit_id,code,name,price_version,price_key,total,actor_id,created_at)
+OVERRIDING SYSTEM VALUE VALUES
+    (18001,16003,'9900001','CLS giả 1',16000,'CLS_9900001',100,16000,'2001-01-04 23:50+07'),
+    (18002,16003,'9900002','CLS giả 2',16000,'CLS_9900002',60,16000,'2001-01-04 23:55+07');
+INSERT INTO v2.cls_performed VALUES (18001,16000,'2001-01-04 23:51+07');
+INSERT INTO v2.cls_payments(id,order_id,amount,method,transaction_code,actor_id,paid_at)
+OVERRIDING SYSTEM VALUE VALUES
+    (18101,18001,20,'cash',NULL,16000,'2001-01-04 16:59:59.999999+00'),
+    (18102,18001,30,'transfer','K18-GIA-01',16000,'2001-01-04 17:00+00'),
+    (18103,18001,50,'cash',NULL,16000,'2001-01-06 08:30+07');
+INSERT INTO v2.transfer_references VALUES ('k18gia01','K18-GIA-01','cls_payment',18102);
+INSERT INTO v2.settlement_matches(day,code_key,matched,actor_id)
+VALUES ('2001-01-05','k18gia01',true,16000);
 SET CONSTRAINTS ALL IMMEDIATE;

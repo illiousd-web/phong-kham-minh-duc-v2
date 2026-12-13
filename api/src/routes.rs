@@ -13,6 +13,11 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 enum Endpoint {
     CatalogList,
     CatalogVersions,
+    ClsAvailable,
+    ClsOrders,
+    ClsOrder,
+    ClsPay,
+    ClsPerform,
     SettlementDay,
     SettlementReports,
     AssignCashier,
@@ -109,6 +114,9 @@ impl Endpoint {
         use Permission::*;
         match self {
             CatalogList | CatalogVersions => Access::Required(CatalogRead),
+            ClsAvailable | ClsOrder | ClsPerform => Access::Required(Examine),
+            ClsOrders => Access::Required(ClsRead),
+            ClsPay => Access::Required(Reception),
             SettlementDay | MatchTransfer => Access::Required(BillRead),
             Handover => Access::Required(Reception),
             AssignCashier | SettlementReports | ReturnHandover | CloseDay | CorrectReceipt => {
@@ -197,6 +205,11 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::POST, "stock/approve", ApproveChange),
     (MethodFilter::GET, "catalogs", CatalogList),
     (MethodFilter::GET, "catalogs/versions", CatalogVersions),
+    (MethodFilter::GET, "cls/available", ClsAvailable),
+    (MethodFilter::GET, "cls/orders", ClsOrders),
+    (MethodFilter::POST, "cls/orders", ClsOrder),
+    (MethodFilter::POST, "cls/payments", ClsPay),
+    (MethodFilter::POST, "cls/perform", ClsPerform),
     (MethodFilter::GET, "icd", Icd),
     (MethodFilter::GET, "drugs", Drugs),
     (MethodFilter::GET, "prescriptions", PrescriptionRead),
@@ -814,6 +827,9 @@ async fn dispatch(
             | PractitionerEdit
             | ClinicProfileEdit
             | AdministrativePatch
+            | ClsOrder
+            | ClsPay
+            | ClsPerform
     ) {
         client
             .batch_execute("SET default_transaction_isolation TO 'read committed'")
@@ -1003,6 +1019,20 @@ async fn perform(
         }
         CatalogList => return session.catalogs(query(uri)?).await,
         CatalogVersions => return session.catalog_versions(query(uri)?).await,
+        ClsAvailable => return session.cls_available(query(uri)?).await,
+        ClsOrders => return session.cls_orders(query(uri)?).await,
+        ClsOrder | ClsPay | ClsPerform => {
+            use store::clinic::cls::Command;
+            let command = match op {
+                ClsOrder => Command::Order(parse(body)?),
+                ClsPay => Command::Pay(parse(body)?),
+                ClsPerform => Command::Perform(parse(body)?),
+                _ => unreachable!(),
+            };
+            return session
+                .create_record(key(headers)?, Creation::Cls(command))
+                .await;
+        }
         Icd => {
             let p: IcdFilter = query(uri)?;
             return session
@@ -1249,6 +1279,9 @@ fn every_route_has_an_explicit_policy() {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
             "catalogs" | "catalogs/versions" => Access::Required(Permission::CatalogRead),
+            "cls/orders" if method == MethodFilter::GET => Access::Required(Permission::ClsRead),
+            "cls/available" | "cls/orders" | "cls/perform" => Access::Required(Permission::Examine),
+            "cls/payments" => Access::Required(Permission::Reception),
             "icd" | "drugs" | "prescriptions" | "exams" | "exams/finish" | "exams/corrections" => {
                 Access::Required(Permission::Examine)
             }
@@ -1318,7 +1351,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 88);
+    assert_eq!(keys.len(), 93);
 }
 
 #[tokio::test]

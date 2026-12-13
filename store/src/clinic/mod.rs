@@ -2,6 +2,7 @@
 pub mod administrative;
 pub mod billing;
 pub mod catalogs;
+pub mod cls;
 mod drugs;
 pub mod exam;
 mod patients;
@@ -59,6 +60,7 @@ pub struct Assessment {
 #[derive(Serialize)]
 pub enum Creation {
     Settlement(settlement::Command),
+    Cls(cls::Command),
     Sale(sales::Command),
     Stock(stock::Command),
     Prices(billing::PriceBook),
@@ -123,6 +125,7 @@ impl Session<'_> {
     pub async fn create_record(&self, key: &str, command: Creation) -> Result<Value> {
         let (op, permission) = match &command {
             Creation::Settlement(c) => c.policy(),
+            Creation::Cls(c) => c.policy(),
             Creation::Sale(c) => c.policy(),
             Creation::Stock(c) => c.policy(),
             Creation::Prices(_) => ("billing.prices", Permission::BillManage),
@@ -165,12 +168,17 @@ impl Session<'_> {
         }
         if matches!(
             command,
-            Creation::Sale(_) | Creation::Stock(_) | Creation::Bill(_) | Creation::Finish(_)
+            Creation::Sale(_)
+                | Creation::Stock(_)
+                | Creation::Bill(_)
+                | Creation::Finish(_)
+                | Creation::Cls(_)
         ) {
             self.enter_ledger().await?;
         }
         let receipt = match command {
             Creation::Settlement(c) => self.change_settlement(c).await?,
+            Creation::Cls(c) => self.change_cls(c).await?,
             Creation::Sale(c) => self.change_sale(c).await?,
             Creation::Stock(c) => self.change_stock(c).await?,
             Creation::Prices(p) => self.publish_prices(p).await?,

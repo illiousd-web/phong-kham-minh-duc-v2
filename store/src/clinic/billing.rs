@@ -359,6 +359,7 @@ impl Session<'_> {
         let codes = r.codes.as_ref().ok_or(Error::BillService)?;
         if !(1..=20).contains(&codes.len())
             || codes.iter().collect::<HashSet<_>>().len() != codes.len()
+            || codes.iter().any(|code| code.starts_with("CLS_"))
         {
             return Err(Error::BillService);
         }
