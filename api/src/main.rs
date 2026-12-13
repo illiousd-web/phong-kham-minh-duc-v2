@@ -25,9 +25,20 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    const USAGE: &str = "Dùng tls-ca <thư-mục-mới>, tls-issue <thư-mục-CA> <thư-mục-mới> <SAN...>, bootstrap-admin, migrate hoặc chạy máy chủ";
+    const USAGE: &str = "Dùng tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
     let command = match args.first().map(String::as_str) {
         Some("tls-ca") if args.len() == 2 => return Ok(tls::issue::ca(args[1].as_ref())?),
+        Some("tls-csr") if args.len() >= 3 => {
+            return Ok(tls::issue::csr(args[1].as_ref(), &args[2..])?);
+        }
+        Some("tls-sign") if args.len() >= 5 => {
+            return Ok(tls::issue::sign(
+                args[1].as_ref(),
+                args[2].as_ref(),
+                args[3].as_ref(),
+                &args[4..],
+            )?);
+        }
         Some("tls-issue") if args.len() >= 4 => {
             return Ok(tls::issue::server(
                 args[1].as_ref(),
@@ -44,9 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         _ => return Err(USAGE.into()),
     };
     let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
-    let mut client = store::connect(&url)
-        .await
-        .map_err(|_| "Không kết nối được CSDL V2")?;
+    let mut client = store::connect(&url).await?;
     match command {
         Command::Bootstrap => {
             use std::io::{self, IsTerminal};

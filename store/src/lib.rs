@@ -1,21 +1,18 @@
-use tokio_postgres::{Client, Config, Error, GenericClient, NoTls};
+use tokio_postgres::{Client, Error, GenericClient, NoTls};
 
 pub mod auth;
+mod local;
 
 const STEPS: &[&str] = &[
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
 ];
 
-pub async fn connect(url: &str) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
-    let config = url.parse::<Config>()?;
-    if !matches!(
-        config.get_dbname(),
-        Some("minhduc_v2" | "v2_store_test" | "v2_api_test")
-    ) {
-        return Err("Cần CSDL riêng cho V2".into());
-    }
-    let (client, connection) = config.connect(NoTls).await?;
+pub async fn connect(url: &str) -> Result<Client, &'static str> {
+    let config = local::config(url)?;
+    let (client, connection) = config.connect(NoTls).await.map_err(
+        |_| "Không kết nối được PostgreSQL cục bộ. Kiểm tra dịch vụ, cổng và quyền truy cập",
+    )?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -109,6 +106,7 @@ async fn apply(c: &mut Client, steps: &[&str]) -> Result<(), MigrationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_postgres::Config;
 
     #[test]
     fn rejects_duplicates() {
