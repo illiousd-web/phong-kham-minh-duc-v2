@@ -1,6 +1,6 @@
 namespace MinhDuc.Core;
 
-public enum Screen { Reception, Queue, Exam, Prescription, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, MyPassword }
+public enum Screen { Reception, Queue, Exam, Prescription, Cls, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, MyPassword }
 public enum Shortcut { None, Reception, PrintPreview }
 
 /// <summary>Navigation only. The API makes all actual authorization decisions.</summary>
@@ -14,7 +14,7 @@ public static class NavigationPolicy
         Screen.Exam or Screen.Prescription => roles.Contains("doctor"),
         Screen.Reports => roles.Contains("manager"),
         Screen.Billing or Screen.Settlement => roles.Contains("reception") || roles.Contains("manager"),
-        Screen.Prices => roles.Contains("reception") || roles.Contains("manager") || roles.Contains("doctor"),
+        Screen.Cls or Screen.Prices => roles.Contains("reception") || roles.Contains("manager") || roles.Contains("doctor"),
         Screen.Stock or Screen.DrugSales => roles.Any(r => r is "stockkeeper" or "manager" or "doctor" or "reception"),
         Screen.Accounts => roles.Contains("admin"),
         Screen.Catalogs => roles.Any(r => r is "admin" or "manager" or "reception" or "doctor" or "lab" or "stockkeeper"),
@@ -31,7 +31,7 @@ public static class NavigationPolicy
         screen switch
         {
             Screen.Billing or Screen.DrugSales => roles.Contains("reception"),
-            Screen.Settlement or Screen.Prices or Screen.Stock or Screen.Accounts or Screen.Catalogs
+            Screen.Settlement or Screen.Cls or Screen.Prices or Screen.Stock or Screen.Accounts or Screen.Catalogs
                 or Screen.ClinicProfile or Screen.Practitioners or Screen.MyPassword => false,
             _ => Allows(screen, roles)
         };

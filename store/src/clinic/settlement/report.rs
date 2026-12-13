@@ -78,6 +78,10 @@ impl Day {
             }
             "cancel" => {
                 add(&mut self.cancel, amount)?;
+                // A CLS cancellation voids an unpaid order, never a receipt.
+                if row["source"] == "cls" {
+                    return Ok(());
+                }
                 -amount
             }
             "refund" => {
@@ -91,7 +95,7 @@ impl Day {
             _ => return Err(Error::SettlementCheck),
         };
         match row["source"].as_str() {
-            Some("service") => add(&mut self.service_revenue, delta)?,
+            Some("service" | "cls") => add(&mut self.service_revenue, delta)?,
             Some("drug") => add(&mut self.drug_revenue, delta)?,
             _ => return Err(Error::SettlementCheck),
         }
@@ -219,6 +223,46 @@ pub(crate) async fn projection_test(client: &mut tokio_postgres::Client) {
     assert_eq!(fourth["drug_revenue"], 0);
     assert_eq!(fourth["lots"].as_array().unwrap().len(), 2);
     assert_eq!(fourth["lots"][0]["kind"], "disposal");
+    // A rejection and an undecided cancellation do not waive anything.
+    assert_eq!(fourth["service_revenue"], 0);
+    assert_eq!(fourth["cash"], 0);
+    assert_eq!(fourth["discount_decision_count"], 1);
+    assert_eq!(fourth["discount"], 0);
+    assert_eq!(fourth["pending_count"], 3);
+    assert_eq!(fourth["pending"], 210);
+    assert_eq!(fourth["no_charge_count"], 0);
+    let fifth = report(&tx, date(5)).await.unwrap();
+    assert_eq!(fifth["cancel"], 60);
+    assert_eq!(fifth["service_revenue"], 70);
+    assert_eq!(fifth["discount"], 30);
+    assert_eq!(fifth["discount_decision_count"], 0);
+    assert_eq!(fifth["cash"], 0);
+    assert_eq!(fifth["transfer"], 70);
+    assert_eq!(fifth["transfers"][0]["source"], "cls_payment");
+    assert_eq!(fifth["transfers"][0]["record_id"], 18102);
+    assert_eq!(fifth["transfers"][0]["receipt_id"], 18001);
+    assert_eq!(fifth["transfers"][0]["matched"], true);
+    assert_eq!(fifth["pending"], 80);
+    assert_eq!(fifth["refund"], 0);
+    let sixth = report(&tx, date(6)).await.unwrap();
+    assert_eq!(sixth["service_revenue"], -30);
+    assert_eq!(sixth["transfer"], -30);
+    assert_eq!(sixth["refund"], 30);
+    assert_eq!(sixth["transfers"][0]["source"], "cls_refund");
+    assert_eq!(sixth["transfers"][0]["record_id"], 18205);
+    assert_eq!(sixth["transfers"][0]["receipt_id"], 18001);
+    assert_eq!(sixth["transfers"][0]["matched"], true);
+    assert_eq!(sixth["transfers"][0]["amount"], -30);
+    assert_eq!(sixth["no_charge"], 80);
+    assert_eq!(sixth["no_charge_count"], 1);
+    assert_eq!(sixth["pending_count"], 0);
+    assert_eq!(sixth["pending"], 0);
+    assert_eq!(report(&tx, date(7)).await.unwrap()["cash"], 45);
+    let eighth = report(&tx, date(8)).await.unwrap();
+    assert_eq!(eighth["cash"], -45);
+    assert_eq!(eighth["transfer"], 0);
+    assert_eq!(eighth["service_revenue"], -45);
+    assert_eq!(eighth["pending_count"], 0);
     // A corrupt K13 detail sum cannot silently become a zero or allow close.
     tx.batch_execute("INSERT INTO v2.bill_items VALUES (16003,2,'EXTRA','Giả',1)")
         .await

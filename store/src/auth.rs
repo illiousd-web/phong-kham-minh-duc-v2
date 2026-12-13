@@ -284,6 +284,7 @@ pub struct User {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Permission {
     CatalogRead,
+    ClsRead,
     ProfileManage,
     Session,
     Admin,
@@ -310,6 +311,7 @@ impl Permission {
     pub fn allows(self, roles: &[String]) -> bool {
         let has = |r: &str| roles.iter().any(|s| s == r);
         match self {
+            Self::ClsRead => Self::BillRead.allows(roles) || has("doctor"),
             Self::CatalogRead => {
                 has("admin")
                     || has("manager")
@@ -433,6 +435,7 @@ impl<'a> Session<'a> {
                     | Permission::StockWrite
                     | Permission::StockApprove => "stock.denied",
                     Permission::Admin => "admin.denied",
+                    Permission::ClsRead => "cls.denied",
                     Permission::CatalogRead => "catalog.denied",
                     Permission::ProfileManage => "profile.denied",
                     Permission::Debt => "debt.denied",

@@ -50,4 +50,11 @@ Nếu mất điện/tiến trình bị ngắt lúc đang chặn kết nối, có
 
 Giới hạn kỹ thuật mỗi dòng dữ liệu khi mã hóa: 8 MiB. Đây là sao lưu logic của schema **v2 do migration quản lý**, gồm dữ liệu, audit và trạng thái bộ đếm/sequence. Không sao lưu toàn cụm, quyền riêng tùy chỉnh, DB khác, vai trò PostgreSQL toàn cụm, chứng thư/khóa TLS hay cấu hình máy chủ. Không nhận DB chứa schema, extension hoặc bố cục ngoài phạm vi hỗ trợ; không bỏ các đối tượng lạ bằng CASCADE. Phục hồi bằng phiên bản ứng dụng có đúng chuỗi migration của bản sao; chưa hỗ trợ chuyển phiên bản tự động.
 
+**Diễn tập với K18 (schema 18):** kiểm cả chỉ định, lần thực hiện, khoản thu,
+yêu cầu điều chỉnh, quyết định duyệt/từ chối và các bộ đếm ID. Đối chiếu
+mã chuyển khoản thu và hoàn riêng biệt, cùng ảnh chụp kỳ đã chốt. Khi nạp
+lại, máy chủ kiểm số tiền thu với mức giảm được duyệt sau khi đọc đủ các
+bảng, trước khi commit. Không tắt kiểm tra để ép nạp dữ liệu cũ. Bản sao
+của schema trước phải khôi phục bằng đúng phiên bản tương thích.
+
 Dữ liệu bản rõ đi qua bộ nhớ vào/ra bộ mã hóa, không tạo dump rõ trên đĩa. Nếu SHA-256 lệch: cách ly tệp nghi lỗi, không sửa checksum để ép dùng; thử bản khác đã kiểm. Nếu SHA đúng nhưng giải mã/xác thực sai: kiểm đúng khóa trong kho tách biệt và đúng bản, không ghi khóa ra log; hủy thao tác nếu không xác nhận được. Tiến trình bị ngắt có thể để lại thư mục tạm **chỉ chứa dữ liệu mã hóa**, không được nhận là bản chính thức.

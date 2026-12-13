@@ -185,6 +185,12 @@ impl Fixture {
                 VALUES(1,'Phòng khám giả','Chạy thử giả',1);
             INSERT INTO v2.audit_log(actor_id,action,catalog_import_id)
                 VALUES(1,'catalog.import',2);
+            -- K18: a synthetic index with a reserved price key.
+            INSERT INTO v2.catalog_versions(kind,source_doc,effective_from,sha256,imported_by,row_count)
+                VALUES ('clinical_index','CLS giả','2030-01-01',repeat('3',64),1,1);
+            INSERT INTO v2.standard_catalog(kind,code,name,search_key,import_id)
+                VALUES ('clinical_index','9900018','CLS giả','cls gia',3);
+            INSERT INTO v2.service_prices VALUES (2,'CLS_9900018','CLS giả',90);
             SELECT setval('v2.catalog_versions_id_seq',75,false);
 
         "#).await.unwrap();
@@ -370,13 +376,76 @@ impl Fixture {
             args["version"] = day["version"].clone();
             send(actor, "POST", &format!("settlement/{op}"), args)
         };
+        // CLS: discount approved before a single full payment. A pending
+        // refund must not change the receipt or the day's settlement.
+        let order = send(
+            reception,
+            "POST",
+            "cls/orders",
+            json!({"visit_id":2,"code":"9900018"}),
+        )
+        .await;
+        let id = &order["id"];
+        let discount = send(
+            reception,
+            "POST",
+            "cls/adjustments",
+            json!({"order_id":id,"kind":"discount","amount":20,"reason":"Giảm giả"}),
+        )
+        .await;
+        send(
+            manager,
+            "POST",
+            "cls/adjustments/decide",
+            json!({"request_id":discount["id"],"decision":"approve"}),
+        )
+        .await;
+        let payment = send(
+            reception,
+            "POST",
+            "cls/payments",
+            json!({"order_id":id,"expected_remaining":70,"amount":70,
+                "method":"transfer","transaction_code":"K18-BACKUP-GIA"}),
+        )
+        .await;
+        assert_eq!(payment["remaining"], 0);
+        send(reception, "POST", "cls/perform", json!({"order_id":id})).await;
+        let refund = send(
+            reception,
+            "POST",
+            "cls/adjustments",
+            json!({"order_id":id,"kind":"refund","reason":"Hoàn giả","amount":30,
+                "method":"transfer","transaction_code":"K18-HOAN-GIA"}),
+        )
+        .await;
         let first = read().await;
+        assert_eq!(first["service_revenue"], 536);
+        assert_eq!(first["pending"], 0);
+        assert_eq!(first["cash"], 356);
+        assert_eq!(first["transfer"], 180);
+        assert!(
+            first["transfers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["source"] == "cls_payment"
+                    && t["record_id"] == payment["id"]
+                    && t["receipt_id"] == *id)
+        );
         assert_eq!(first["day"], "2030-01-01");
         post(
             reception,
             "match",
             &first,
             json!({"code_key":"k13backupgia","matched":true}),
+        )
+        .await;
+        let day = read().await;
+        post(
+            reception,
+            "match",
+            &day,
+            json!({"code_key":"k18backupgia","matched":true}),
         )
         .await;
         let day = read().await;
@@ -433,6 +502,32 @@ impl Fixture {
         )
         .await;
         assert_eq!(read().await["correction"], -1);
+        // Refund on the approval date. Match its own transfer reference
+        // and leave both the original payment and the closed day untouched.
+        send(
+            manager,
+            "POST",
+            "cls/adjustments/decide",
+            json!({"request_id":refund["id"],"decision":"approve"}),
+        )
+        .await;
+        let today = read().await;
+        assert_eq!(today["pending"], 0);
+        assert_eq!(today["refund"], 30);
+        assert_eq!(today["transfer"], -30);
+        assert_eq!(today["service_revenue"], -31);
+        assert_eq!(today["transfers"][0]["source"], "cls_refund");
+        assert_eq!(today["transfers"][0]["record_id"], refund["id"]);
+        assert_eq!(today["transfers"][0]["receipt_id"], *id);
+        post(
+            reception,
+            "match",
+            &today,
+            json!({"code_key":"k18hoangia","matched":true}),
+        )
+        .await;
+        assert_eq!(read().await["unmatched"], 0);
+        assert_eq!(previous().await, closed);
     }
 
     // Independent digest of every persistent table (including generated columns)
@@ -459,6 +554,11 @@ impl Fixture {
             "service_prices",
             "bills",
             "bill_items",
+            "cls_orders",
+            "cls_payments",
+            "cls_performed",
+            "cls_adjustment_requests",
+            "cls_adjustment_decisions",
             "transfer_references",
             "payments",
             "bill_adjustments",
@@ -506,6 +606,9 @@ impl Fixture {
             "patients",
             "visits",
             "allergy_history",
+            "cls_orders",
+            "cls_payments",
+            "cls_adjustment_requests",
             "bills",
             "stock_lots",
             "stock_documents",
@@ -831,6 +934,11 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
     assert_eq!(blocked.code().unwrap().code(), "MD016");
     for table in [
         "audit_log",
+        "cls_orders",
+        "cls_payments",
+        "cls_performed",
+        "cls_adjustment_requests",
+        "cls_adjustment_decisions",
         "settlement_assignments",
         "settlement_handovers",
         "settlement_returns",

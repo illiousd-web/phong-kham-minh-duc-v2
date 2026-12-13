@@ -97,6 +97,29 @@ const TABLES: &[Table] = &[
         "transfer_references",
         "code_key:text original:text source:text record_id:int8",
     ),
+    // Claims precede payments. Keep all K18 evidence before reconciliation
+    // and closures. Deferred guards check the full payment/approval history
+    // together at SET CONSTRAINTS ALL IMMEDIATE, never on a partial replay.
+    Table(
+        "cls_orders",
+        "!id:int8 visit_id:int8 code:text name:text price_version:int8 price_key:text total:int8 actor_id:int8 created_at:timestamptz",
+    ),
+    Table(
+        "cls_payments",
+        "!id:int8 order_id:int8 amount:int8 method:text transaction_code:text actor_id:int8 paid_at:timestamptz",
+    ),
+    Table(
+        "cls_performed",
+        "order_id:int8 actor_id:int8 created_at:timestamptz",
+    ),
+    Table(
+        "cls_adjustment_requests",
+        "!id:int8 order_id:int8 kind:text reason:text before_amount:int8 after_amount:int8 method:text transaction_code:text requester_id:int8 requested_at:timestamptz",
+    ),
+    Table(
+        "cls_adjustment_decisions",
+        "request_id:int8 decision:text reason:text decider_id:int8 decided_at:timestamptz",
+    ),
     Table(
         "payments",
         "visit_id:int8 bill_id:int8 amount:int8 method:text transaction_code:text collector_id:int8 collector_name:text paid_at:timestamptz",
@@ -378,7 +401,8 @@ pub(super) async fn drop_schema(tx: &Transaction<'_>) -> Result<()> {
          DROP TABLE {tables} RESTRICT;
          DROP FUNCTION v2.reject_audit_change(), v2.reject_record_change(),
                        v2.phone_key(text), v2.clinic_now(),
-                       v2.require_transfer(), v2.require_stock_postings(),
+                       v2.require_transfer(), v2.require_stock_postings(), v2.guard_cls_payment(),
+                       v2.guard_cls_adjustment_decision(),
                        v2.settlement_gate(date), v2.guard_settlement_write() RESTRICT;
          DROP SCHEMA v2 RESTRICT;"
     ))
@@ -496,7 +520,12 @@ impl<'a> Rows<'a> {
                 || crate::transfer::key(original) != code
                 || !matches!(
                     source,
-                    "service_payment" | "service_refund" | "drug_sale" | "drug_refund"
+                    "service_payment"
+                        | "service_refund"
+                        | "drug_sale"
+                        | "drug_refund"
+                        | "cls_payment"
+                        | "cls_refund"
                 )
                 || id <= 0
             {

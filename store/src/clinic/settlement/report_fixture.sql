@@ -90,4 +90,44 @@ INSERT INTO v2.transfer_references(code_key,original,source,record_id) VALUES
 INSERT INTO v2.stock_return_disposals VALUES
     (16001,16002,16103,16101,5,'2001-01-03 08:00+07'), (16001,16002,16103,16102,1,'2001-01-03 08:00+07');
 INSERT INTO v2.stock_disposal_acknowledgments VALUES (16001,16000,'Mẫu','2001-01-04 08:00+07');
+-- CLS: cross-day approvals, one full payment, then a partial refund.
+-- Deliberately use different IDs for the order, payment, and refund request.
+INSERT INTO v2.users(id,username,display_name,password_hash) OVERRIDING SYSTEM VALUE
+VALUES (18000,'k18_manager_fake','Quản lý giả','$argon2id$fixture');
+INSERT INTO v2.service_prices VALUES
+    (16000,'CLS_9900001','CLS giả 1',100),(16000,'CLS_9900002','CLS giả 2',60),
+    (16000,'CLS_9900003','CLS giả 3',80),(16000,'CLS_9900004','CLS giả 4',45);
+INSERT INTO v2.cls_orders(id,visit_id,code,name,price_version,price_key,total,actor_id,created_at)
+OVERRIDING SYSTEM VALUE VALUES
+    (18001,16003,'9900001','CLS giả 1',16000,'CLS_9900001',100,16000,'2001-01-04 23:50+07'),
+    (18002,16003,'9900002','CLS giả 2',16000,'CLS_9900002',60,16000,'2001-01-04 23:51+07'),
+    (18003,16003,'9900003','CLS giả 3',16000,'CLS_9900003',80,16000,'2001-01-04 23:52+07'),
+    (18004,16003,'9900004','CLS giả 4',16000,'CLS_9900004',45,16000,'2001-01-07 08:00+07');
+INSERT INTO v2.cls_adjustment_requests(id,order_id,kind,reason,before_amount,after_amount,requester_id,requested_at)
+OVERRIDING SYSTEM VALUE VALUES
+    (18201,18001,'discount','Giảm giả',100,70,16000,'2001-01-04 23:53+07'),
+    (18202,18002,'cancel','Hủy giả',60,0,16000,'2001-01-04 23:54+07'),
+    (18203,18003,'no_charge','Miễn giả',80,0,16000,'2001-01-04 23:55+07');
+INSERT INTO v2.cls_adjustment_decisions(request_id,decision,reason,decider_id,decided_at) VALUES
+    (18201,'approve',NULL,18000,'2001-01-04 16:59:59.999999+00'),
+    (18202,'approve',NULL,18000,'2001-01-05 10:00+07'),
+    (18203,'reject','Chưa đủ căn cứ giả',18000,'2001-01-04 23:57+07');
+INSERT INTO v2.cls_payments(id,order_id,amount,method,transaction_code,actor_id,paid_at)
+OVERRIDING SYSTEM VALUE VALUES
+    (18102,18001,70,'transfer','K18-GIA-01',16000,'2001-01-04 17:00+00'),
+    (18103,18004,45,'cash',NULL,16000,'2001-01-07 08:30+07');
+INSERT INTO v2.cls_performed VALUES (18001,16000,'2001-01-05 07:00+07');
+INSERT INTO v2.cls_adjustment_requests(id,order_id,kind,reason,before_amount,after_amount,
+    method,transaction_code,requester_id,requested_at) OVERRIDING SYSTEM VALUE VALUES
+    (18204,18003,'no_charge','Miễn giả lần 2',80,0,NULL,NULL,16000,'2001-01-05 08:00+07'),
+    (18205,18001,'refund','Hoàn giả',70,40,'transfer','K18-GIA-02',16000,'2001-01-05 20:00+07'),
+    (18206,18004,'refund','Hoàn tiền mặt giả',45,0,'cash',NULL,16000,'2001-01-07 09:00+07');
+INSERT INTO v2.transfer_references VALUES
+    ('k18gia01','K18-GIA-01','cls_payment',18102),('k18gia02','K18-GIA-02','cls_refund',18205);
+INSERT INTO v2.cls_adjustment_decisions(request_id,decision,reason,decider_id,decided_at) VALUES
+    (18204,'approve',NULL,18000,'2001-01-06 08:00+07'),
+    (18205,'approve',NULL,18000,'2001-01-06 09:00+07'),
+    (18206,'approve',NULL,18000,'2001-01-08 07:00+07');
+INSERT INTO v2.settlement_matches(day,code_key,matched,actor_id)
+VALUES ('2001-01-05','k18gia01',true,16000),('2001-01-06','k18gia02',true,16000);
 SET CONSTRAINTS ALL IMMEDIATE;

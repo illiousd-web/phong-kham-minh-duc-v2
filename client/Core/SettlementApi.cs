@@ -159,7 +159,7 @@ public sealed class SettlementDesk(ClinicApi api, Func<string, string, string, T
         RunAsync(original, async () =>
         {
             if (!Manager || original.Status != "closed") throw Denied();
-            if (row is not { Kind: "payment", RecordId: > 0, Amount: > 0 } || !original.Rows.Contains(row))
+            if (row is not { CanCorrect: true } || !original.Rows.Contains(row))
                 throw new SettlementError("Chọn phiếu thu gốc của ngày đã chốt.", "record_id");
             var text = value.Trim();
             var negative = text.StartsWith('-');

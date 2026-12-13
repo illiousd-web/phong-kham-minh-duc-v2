@@ -8,3 +8,5 @@
 - [Kiến trúc đích và bảng đối chiếu bất biến](docs/KIEN_TRUC.md)
 - [Khung V2-0A](docs/KHUNG.md) — tài liệu gốc dùng đường dẫn v2/ và có tham chiếu ngoài phần đã chép. Trong repo này, v2/ tương ứng thư mục gốc.
 - [Nguồn gốc mã và tài liệu](PROVENANCE.md)
+
+[K18](docs/CHI_DINH_CLS_K18.md) nối chỉ định cận lâm sàng với thu trọn và duyệt điều chỉnh; máy chủ chốt giá và kiểm quyền.

@@ -275,9 +275,9 @@ internal static class K16Cases
         var lines = string.Join("\n", paper!.Lines);
         foreach (var text in new[] { "THUẦN 1.330 đ", "Giảm khi thu 50 đ", "LÔ-GIẢ", "Kỳ gốc 01/01/2030",
             "Đảo hủy kho", "Hủy phiếu bán (không nhập lại)", "Hủy thuốc trả", "FAKE-0001", "Đếm thiếu giả lập",
-            "Chờ thu cuối ngày: 1 lượt", "Lệch -10 đ", "Lý do mẫu", "Thuốc 330 đ" })
+            "Chờ thu cuối ngày: 1 khoản", "Lệch -10 đ", "Lý do mẫu", "Thuốc 330 đ" })
             Check(lines.Contains(text), text);
-        Check(!lines.Contains("Chờ thu cuối ngày: 2 lượt") && s.Writes == 0 && !paper.IsPreview &&
+        Check(!lines.Contains("Chờ thu cuối ngày: 2 khoản") && s.Writes == 0 && !paper.IsPreview &&
             paper.Stamp.Contains("CÓ NGÀY CHƯA CHỐT") && s.Details.Contains("LÔ-GIẢ"), "preview and report not auto-issued receipts");
     }
 

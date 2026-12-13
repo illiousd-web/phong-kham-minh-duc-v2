@@ -197,7 +197,7 @@ internal sealed class SettlementPage : UserControl, IDisposable
             }
             detail.Children.Add(buttons);
         }
-        Title(detail, $"Phiếu chờ thu · {d.PendingCount} lượt");
+        Title(detail, $"Chờ thu · {d.PendingCount} khoản");
         foreach (var row in d.Rows.Where(r => r.Kind == "pending")) detail.Children.Add(Text(row.Describe()));
     }
 
@@ -205,7 +205,7 @@ internal sealed class SettlementPage : UserControl, IDisposable
     {
         var reversed = d.Rows.Where(r => r.Kind is "cancel" or "refund")
             .Select(r => (r.Source, r.RecordId)).ToHashSet();
-        var eligible = d.Rows.Where(row => row.Kind == "payment" && row.Amount > 0 &&
+        var eligible = d.Rows.Where(row => row.CanCorrect &&
             !reversed.Contains((row.Source, row.RecordId))).ToArray();
         if (eligible.Length == 0) return;
         Title(summary, "Điều chỉnh vào ngày hiện tại");

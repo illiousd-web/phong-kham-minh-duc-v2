@@ -128,9 +128,14 @@ public static class BillingRules
         }
     }
 
+    // Reserved price rows remain visible to pricing staff. Only a physician's
+    // order creates a payable CLS item; never offer one as a manual K13 line.
+    public static bool IsGeneralService(ServicePrice row) =>
+        !row.Code.StartsWith("CLS_", StringComparison.Ordinal);
+
     public static string[] DefaultSelection(Bill bill, PriceList prices) =>
         bill.Items.Length == 0 ? prices.Items.Where(x => x.Code == "KHAM").Select(x => x.Code).ToArray() :
-        bill.Items.Select(x => x.Code).Intersect(prices.Items.Select(x => x.Code)).ToArray();
+        bill.Items.Select(x => x.Code).Intersect(prices.Items.Where(IsGeneralService).Select(x => x.Code)).ToArray();
 
     // Selection estimate only. Payment always uses the server's approved due.
     public static Money Estimate(PriceList prices, string[] codes)
@@ -140,7 +145,7 @@ public static class BillingRules
         var sum = new Money(0);
         foreach (var code in codes)
         {
-            var item = prices.Items.FirstOrDefault(x => x.Code == code)
+            var item = prices.Items.FirstOrDefault(x => IsGeneralService(x) && x.Code == code)
                 ?? throw new BillingError("Dịch vụ không thuộc bảng giá đang áp dụng.");
             try { sum = sum.Plus(item.Price); }
             catch (OverflowException) { throw new BillingError("Tổng vượt giới hạn tiền. Không thể lập phiếu."); }

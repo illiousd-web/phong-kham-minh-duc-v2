@@ -13,8 +13,11 @@ public sealed record SettlementEntry(string Source, long? RecordId, long? VisitI
 {
     public string Label => (Source switch
     {
-        "service" => "Dịch vụ", "drug" => "Thuốc", _ => throw new JsonException()
+        "service" => "Dịch vụ", "cls" => "Chỉ định CLS", "drug" => "Thuốc", _ => throw new JsonException()
     }) + (RecordId.HasValue ? $" #{RecordId}" : "") + (VisitId.HasValue ? $" · Lượt #{VisitId}" : "");
+
+    [JsonIgnore]
+    public bool CanCorrect => (Source is "service" or "drug") && Kind == "payment" && RecordId > 0 && Amount > 0;
 
     public string Describe()
     {
@@ -45,10 +48,12 @@ public sealed record TransferCheck(string Source, long RecordId, string Transact
         var kind = Source switch
         {
             "service_payment" => "Thu dịch vụ", "service_refund" => "Hoàn dịch vụ",
+            "cls_payment" => "Thu CLS", "cls_refund" => "Hoàn CLS",
             "drug_sale" => "Bán thuốc", "drug_refund" => "Hoàn thuốc", _ => throw new JsonException()
         };
         return $"{TransactionCode} · {kind} #{RecordId}" +
             (Source == "drug_refund" ? $" · Phiếu bán #{ReceiptId}" : "") +
+            (Source is "cls_payment" or "cls_refund" ? $" · Chỉ định CLS #{ReceiptId}" : "") +
             $" · {SettlementReport.Dong(Amount)} · " +
             (Matched ? "Đã khớp" : ActorId.HasValue ? "Chưa khớp" : "Chưa đối chiếu") +
             (Cancelled ? " · PHIẾU ĐÃ HỦY" : "") + (Duplicate ? " · TRÙNG MÃ" : "") +
@@ -175,7 +180,7 @@ public sealed record SettlementReport(SettlementDay[] Days)
     public string Period => $"{Days[0].Day:dd/MM/yyyy} – {Days[^1].Day:dd/MM/yyyy} · Giờ Việt Nam (UTC+7)";
 
     internal static string Pending(SettlementDay d) =>
-        $"Chờ thu cuối ngày: {d.PendingCount} lượt · Đã có giá {Dong(d.Pending)} · Chưa có giá {d.PendingUnpricedCount} lượt";
+        $"Chờ thu cuối ngày: {d.PendingCount} khoản · Đã có giá {Dong(d.Pending)} · Chưa có giá {d.PendingUnpricedCount} lượt";
 
     public IEnumerable<string> Totals()
     {
@@ -183,10 +188,10 @@ public sealed record SettlementReport(SettlementDay[] Days)
         // last day belongs on the headline; each day retains its own details.
         var services = Days.Sum(d => d.ServiceRevenue);
         var sales = Days.Sum(d => d.DrugRevenue);
-        yield return $"DOANH THU THUẦN {Dong(checked(services + sales))} · Dịch vụ {Dong(services)} · Thuốc {Dong(sales)}";
+        yield return $"DOANH THU THUẦN {Dong(checked(services + sales))} · Dịch vụ (gồm CLS) {Dong(services)} · Thuốc {Dong(sales)}";
         yield return $"Giảm khi thu {Dong(Days.Sum(d => d.Discount))} · Hủy {Dong(Days.Sum(d => d.Cancel))}" +
             $" · Hoàn {Dong(Days.Sum(d => d.Refund))} · Điều chỉnh {Dong(Days.Sum(d => d.Correction))}";
-        yield return $"Không thu {Days.Sum(d => d.NoChargeCount)} lượt · {Dong(Days.Sum(d => d.NoCharge))} · {Pending(Days[^1])}";
+        yield return $"Không thu {Days.Sum(d => d.NoChargeCount)} khoản · {Dong(Days.Sum(d => d.NoCharge))} · {Pending(Days[^1])}";
         yield return $"Tiền mặt {Dong(Days.Sum(d => d.Cash))} · Chuyển khoản {Dong(Days.Sum(d => d.Transfer))}" +
             $" · Chưa khớp {Days.Sum(d => d.Unmatched)} mã";
         yield return $"Đã chốt {Days.Count(d => d.Status == "closed")}/{Days.Length} ngày · Xem lệch từng ngày, không bù trừ.";
@@ -195,9 +200,9 @@ public sealed record SettlementReport(SettlementDay[] Days)
     public static IEnumerable<string> Detail(SettlementDay d)
     {
         yield return $"NGÀY {d.Day:dd/MM/yyyy} · {d.State}";
-        yield return $"Dịch vụ {Dong(d.ServiceRevenue)} · Thuốc {Dong(d.DrugRevenue)} · Giảm khi thu {Dong(d.Discount)}";
+        yield return $"Dịch vụ (gồm CLS) {Dong(d.ServiceRevenue)} · Thuốc {Dong(d.DrugRevenue)} · Giảm khi thu {Dong(d.Discount)}";
         yield return $"Hủy {Dong(d.Cancel)} · Hoàn {Dong(d.Refund)} · Điều chỉnh {Dong(d.Correction)}" +
-            $" · Không thu {d.NoChargeCount} lượt ({Dong(d.NoCharge)})";
+            $" · Không thu {d.NoChargeCount} khoản ({Dong(d.NoCharge)})";
         foreach (var line in d.Handover()) yield return line;
         yield return $"CHI TIẾT CHỨNG TỪ ({d.Rows.Length})";
         foreach (var row in d.Rows) yield return row.Describe();

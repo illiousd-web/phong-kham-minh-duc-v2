@@ -25,6 +25,7 @@ internal sealed partial class BillingPage
         detail.Children.Clear();
         detail.Children.Add(Title("Phiên bản mới"));
         detail.Children.Add(Note("Áp dụng ngay khi công bố. Không thay đổi dịch vụ hoặc giá của phiếu cũ."));
+        detail.Children.Add(Note("Giá cận lâm sàng: nhập CLS_ và 7 chữ số của mã chỉ số đang dùng. Lễ tân chỉ thu theo chỉ định."));
         var rows = new StackPanel { Spacing = 8 };
         var fields = new List<(TextBox Code, TextBox Name, TextBox Price)>();
         void Add(string code, string name, string price)
@@ -89,7 +90,7 @@ internal sealed partial class BillingPage
             try { total.Text = "Tạm tính: " + BillingRules.Estimate(prices, Codes()); }
             catch (BillingError error) { total.Text = error.Message; }
         }
-        foreach (var item in prices.Items)
+        foreach (var item in prices.Items.Where(BillingRules.IsGeneralService))
         {
             var check = new CheckBox { Content = Label($"{item.Name} ({item.Code})   ·   {item.Price}"),
                 IsChecked = chosen.Contains(item.Code) };

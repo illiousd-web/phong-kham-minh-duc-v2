@@ -250,6 +250,9 @@ impl Session<'_> {
                     SELECT collector_id AS actor FROM v2.payments,bounds
                         WHERE paid_at>=start_at AND paid_at<end_at
                     UNION ALL
+                    SELECT actor_id FROM v2.cls_payments,bounds
+                        WHERE paid_at>=start_at AND paid_at<end_at
+                    UNION ALL
                     SELECT actor_id FROM v2.drug_sales,bounds
                         WHERE paid_at>=start_at AND paid_at<end_at
                  ) SELECT coalesce(bool_and(actor=$2),false) FROM collectors",
