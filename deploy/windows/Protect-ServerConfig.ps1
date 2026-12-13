@@ -15,7 +15,7 @@ if ($files.Count -ne 4 -or @($files | Where-Object { $_.FullName -cnotin $requir
 foreach ($file in $files) {
     $node = Get-Item -LiteralPath $file.FullName -Force
     if ($node.LinkType) { throw 'Configuration files must not be links.' }
-    $acl = Get-DeploymentAcl $false ReadAndExecute
+    $acl = Get-DeploymentAcl $false Read
     [IO.FileSystemAclExtensions]::SetAccessControl($file, $acl)
 }
 $port = 0

@@ -55,7 +55,7 @@ Start-Service MinhDucApi
 Get-Service MinhDucApi
 ```
 
-Có thể đặt Automatic bằng chính sách vận hành sau khi nghiệm thu. Kiểm tra ngay chứng chỉ/cổng/DB. Không khởi động lại liên tục nếu gặp lỗi cấu hình hoặc schema.
+Có thể đặt Automatic bằng chính sách vận hành sau khi nghiệm thu. Kiểm tra ngay chứng chỉ/cổng/DB. Không khởi động lại liên tục nếu gặp lỗi cấu hình hoặc schema. Nếu bộ cài dừng sau khi tạo dịch vụ nhưng trước khi chép chương trình, dịch vụ còn ở Disabled: dùng bộ gỡ đã kiểm chứng, khắc phục lỗi rồi cài lại; không bỏ qua kiểm tra xung đột tên.
 
 ## 4. Cài và thử máy trạm
 

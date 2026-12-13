@@ -83,6 +83,8 @@ $embeddedAcl = Join-Path $repo 'api/src/service/verify-acl.ps1'
 $tok = $null; $err = $null
 $null = [System.Management.Automation.Language.Parser]::ParseFile($embeddedAcl, [ref]$tok, [ref]$err)
 Assert-Check ($err.Count -eq 0) 'embedded Windows ACL gate syntax'
+Assert-Check ((SourceCode $ast['Protect-ServerConfig.ps1']) -match 'Get-DeploymentAcl\s+\$false\s+Read(\s|$)' -and
+    (Get-Content -LiteralPath $embeddedAcl -Raw) -match 'else \{ 0x120089 \}') 'runtime ACL allows reading secrets without granting execute on secret files'
 $clientSource = (SourceCode $ast['Install-Workstation.ps1']) + (SourceCode $ast['Uninstall-Workstation.ps1'])
 Assert-Check ($clientSource -notmatch '(?i)(NetFirewallRule|New-Service|Start-Service|Invoke-RestMethod|DROP\s+DATABASE)') 'workstation installer and remover are local only'
 

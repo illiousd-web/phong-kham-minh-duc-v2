@@ -18,7 +18,7 @@ try {
         $acl = $descriptor.DiscretionaryAcl
         if ($null -eq $acl -or $acl.Count -ne 3) { exit 1 }
         $masks = @{ 'S-1-5-32-544' = 0x1f01ff; 'S-1-5-18' = 0x1f01ff }
-        $masks[$sid] = if ($modify) { 0x1301bf } else { 0x1200a9 }
+        $masks[$sid] = if ($modify) { 0x1301bf } elseif ($isDir) { 0x1200a9 } else { 0x120089 }
         $flags = if ($isDir) { 3 } else { 0 }
         foreach ($ace in $acl) {
             $principal = $ace.SecurityIdentifier.Value
