@@ -51,6 +51,16 @@ enum Endpoint {
     PublishPrices,
     Bills,
     Billing(Action),
+    Available,
+    Lots,
+    Alerts,
+    Ledger,
+    Requests,
+    Receive,
+    Preview,
+    Issue,
+    RequestChange,
+    ApproveChange,
 }
 use Endpoint::*;
 use store::clinic::billing::{Action, Command};
@@ -67,6 +77,10 @@ impl Endpoint {
         use Permission::*;
         match self {
             Health | Login => Access::Public,
+            Available => Access::Required(StockAvailable),
+            Lots | Alerts | Ledger | Requests => Access::Required(StockRead),
+            Receive | Preview | Issue | RequestChange => Access::Required(StockWrite),
+            ApproveChange => Access::Required(StockApprove),
             Current | Change | Logout => Access::Required(Session),
             List | Create | Edit | Lock | Unlock | Roles | Reset => Access::Required(Admin),
             DebtRead | DebtWrite => Access::Required(Debt),
@@ -91,6 +105,16 @@ impl Endpoint {
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (MethodFilter::GET, "stock/available", Available),
+    (MethodFilter::GET, "stock/lots", Lots),
+    (MethodFilter::GET, "stock/alerts", Alerts),
+    (MethodFilter::GET, "stock/ledger", Ledger),
+    (MethodFilter::GET, "stock/requests", Requests),
+    (MethodFilter::POST, "stock/receive", Receive),
+    (MethodFilter::POST, "stock/preview", Preview),
+    (MethodFilter::POST, "stock/issue", Issue),
+    (MethodFilter::POST, "stock/request", RequestChange),
+    (MethodFilter::POST, "stock/approve", ApproveChange),
     (MethodFilter::GET, "icd", Icd),
     (MethodFilter::GET, "drugs", Drugs),
     (MethodFilter::GET, "prescriptions", PrescriptionRead),
@@ -207,6 +231,41 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
 fn failure(e: Error) -> Response {
     use Error::*;
     let (status, code, message) = match e {
+        StockInvalid(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "STOCK_INVALID",
+            "Dữ liệu kho không hợp lệ. Kiểm tra trường được đánh dấu",
+        ),
+        StockShortage => (
+            StatusCode::CONFLICT,
+            "STOCK_SHORTAGE",
+            "Không đủ tồn phù hợp. Kiểm tra số lượng và hạn dùng",
+        ),
+        StockStale => (
+            StatusCode::CONFLICT,
+            "STOCK_STALE",
+            "Tồn kho, ngày hoặc nội dung xác nhận đã đổi. Tải lại và kiểm tra trước khi lập lại",
+        ),
+        StockDuplicate => (
+            StatusCode::CONFLICT,
+            "STOCK_DUPLICATE",
+            "Chứng từ đã được ghi. Kiểm tra sổ và yêu cầu chờ duyệt",
+        ),
+        StockUnverified => (
+            StatusCode::CONFLICT,
+            "STOCK_UNVERIFIED",
+            "Chưa xác minh đủ hoạt chất. Cần quản trị viên nạp lại danh mục trước khi nhập kho",
+        ),
+        StockUnit => (
+            StatusCode::CONFLICT,
+            "STOCK_UNIT",
+            "Đơn vị nhỏ nhất không khớp với đơn vị đã chốt cho thuốc này",
+        ),
+        StockReversed => (
+            StatusCode::CONFLICT,
+            "STOCK_REVERSED",
+            "Không thể đảo dòng đã đảo hoặc dòng đảo",
+        ),
         Field(_) => (
             StatusCode::BAD_REQUEST,
             "INVALID_FIELD",
@@ -399,7 +458,13 @@ fn failure(e: Error) -> Response {
         BillReason => body["field"] = json!("reason"),
         BillTransaction => body["field"] = json!("transaction_code"),
         BillAmount | BillFullAmount => body["field"] = json!("amount"),
-        Field(field) => body["field"] = json!(field),
+        StockShortage => body["field"] = json!("quantity"),
+        StockStale => body["field"] = json!("version"),
+        StockDuplicate => body["field"] = json!("document"),
+        StockReversed => body["field"] = json!("original_id"),
+        StockUnverified => body["field"] = json!("drug_code"),
+        StockUnit => body["field"] = json!("unit"),
+        StockInvalid(field) | Field(field) => body["field"] = json!(field),
         RxOverrideReason => body["field"] = json!("override_reason"),
         RxLine { line, field, .. } => {
             body["line"] = json!(line);
@@ -644,7 +709,7 @@ async fn perform(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<Value> {
-    use store::clinic::Creation;
+    use store::clinic::{Creation, stock};
     match op {
         Health | Login => return Err(Error::Forbidden),
         Current => return Ok(profile(session.current().await?)),
@@ -780,6 +845,23 @@ async fn perform(
                 )
                 .await;
         }
+        Available => return session.available(query(uri)?).await,
+        Lots | Alerts => return session.lots(query(uri)?, op == Alerts).await,
+        Ledger => return session.ledger(query(uri)?).await,
+        Requests => return session.requests(query(uri)?).await,
+        Preview => return session.preview(parse(body)?).await,
+        Receive | Issue | RequestChange | ApproveChange => {
+            let command = match op {
+                Receive => stock::Command::Receive(parse(body)?),
+                Issue => stock::Command::Issue(parse(body)?),
+                RequestChange => stock::Command::Request(parse(body)?),
+                ApproveChange => stock::Command::Approve(parse(body)?),
+                _ => return Err(Error::Forbidden),
+            };
+            return session
+                .create_record(key(headers)?, Creation::Stock(command))
+                .await;
+        }
         Prices => return session.prices().await,
         Bills => {
             let f: BillingFilter = query(uri)?;
@@ -818,6 +900,14 @@ fn every_route_has_an_explicit_policy() {
             "icd" | "drugs" | "prescriptions" | "exams" | "exams/finish" | "exams/corrections" => {
                 Access::Required(Permission::Examine)
             }
+            "stock/available" => Access::Required(Permission::StockAvailable),
+            "stock/lots" | "stock/alerts" | "stock/ledger" | "stock/requests" => {
+                Access::Required(Permission::StockRead)
+            }
+            "stock/receive" | "stock/preview" | "stock/issue" | "stock/request" => {
+                Access::Required(Permission::StockWrite)
+            }
+            "stock/approve" => Access::Required(Permission::StockApprove),
             "health" | "login" => Access::Public,
             "session" | "password" | "logout" => Access::Required(Permission::Session),
             "queue" if method == MethodFilter::GET => Access::Required(Permission::ReadQueue),
@@ -848,7 +938,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 46);
+    assert_eq!(keys.len(), 56);
 }
 
 #[tokio::test]

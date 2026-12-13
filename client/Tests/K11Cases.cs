@@ -7,11 +7,12 @@ internal static class K11Cases
 {
     public static IEnumerable<(string Name, Func<Task> Run)> All()
     {
-        yield return ("K11: K1 account fields, nine exact roles, Unicode and UTF-8 limits", Validation);
+        yield return ("K11: K1 account fields, ten exact roles, Unicode and UTF-8 limits", Validation);
         yield return ("K11: list, create and refresh only after server confirmation", Create);
         yield return ("K11: duplicate username is a field error; no reflected secret or retry", Duplicate);
         yield return ("K11: replace roles, lock, unlock, admin reset; refresh each time", Manage);
         yield return ("K11: last active admin and self-targeting blocked before any write", LastAdmin);
+        yield return ("K14: last active stockkeeper and self-removal warnings", LastStockkeeper);
         yield return ("K11: personal password for non-admin, wrong current, revocation after success", Own);
         yield return ("K11: stale authorization, session expiry and malformed list fail closed", Denied);
         yield return ("K11: timeout, invalid acknowledgement and network failure never replay writes", Uncertain);
@@ -45,7 +46,7 @@ internal static class K11Cases
         using var server = new Server();
         var m = await server.Open();
         Check(AccountRules.Roles.Keys.ToHashSet().SetEquals(
-            ["reception", "doctor", "nurse", "lab", "pharmacy", "cashier", "manager", "admin", "ksk"]), "roles");
+            ["reception", "doctor", "nurse", "lab", "pharmacy", "cashier", "manager", "admin", "ksk", "stockkeeper"]), "roles");
         var min = string.Concat(Enumerable.Repeat("😀", 12));
         var max = string.Concat(Enumerable.Repeat("😀", 64));
         AccountRules.ValidateCreate(new string('a', 64), new string('đ', 120), ["admin", "doctor"], min, min);
@@ -146,6 +147,20 @@ internal static class K11Cases
         await Reject(() => m.ResetAsync(1, NewValue, NewValue, default));
         await Reject(() => m.LockAsync(1, false, default));
         Check(server.Writes == 0, "no bypass of self policy");
+    }
+
+    private static async Task LastStockkeeper()
+    {
+        using var server = new Server { Rows = [Admin, Other with { Roles = ["stockkeeper"] }] };
+        var m = await server.Open();
+        Check(m.StockWarning(2, true).Contains("thủ kho cuối"), "last keeper lock");
+        Check(m.StockWarning(2, false, ["pharmacy"]).Contains("thủ kho cuối"), "last keeper role");
+        server.Rows[0] = Admin with { Roles = ["admin", "stockkeeper"] };
+        server.Rows[1] = Other with { Roles = ["admin", "stockkeeper"] };
+        await m.ReloadAsync(default);
+        Check((await Reject(() => m.LockAsync(1, true, default))).Message.Contains("thủ kho"), "self lock");
+        Check((await Reject(() => m.RolesAsync(1, ["admin"], default))).Message.Contains("thủ kho"), "self demotion");
+        Check(server.Writes == 0 && m.StockWarning(2, true) == "", "another keeper remains");
     }
 
     private static async Task Own()

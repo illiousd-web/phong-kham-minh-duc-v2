@@ -4,6 +4,7 @@ mod drugs;
 pub mod exam;
 mod patients;
 pub mod prescriptions;
+pub mod stock;
 mod visits;
 
 use crate::auth::{Error, Permission, Result, Session};
@@ -53,6 +54,7 @@ pub struct Assessment {
 
 #[derive(Serialize)]
 pub enum Creation {
+    Stock(stock::Command),
     Prices(billing::PriceBook),
     Bill(billing::Command),
     Finish(exam::Finish),
@@ -103,6 +105,7 @@ impl Session<'_> {
 
     pub async fn create_record(&self, key: &str, command: Creation) -> Result<Value> {
         let (op, permission) = match &command {
+            Creation::Stock(c) => c.policy(),
             Creation::Prices(_) => ("billing.prices", Permission::BillManage),
             Creation::Bill(c) => c.action.policy(),
             Creation::Finish(_) => ("exam.finish", Permission::Examine),
@@ -142,6 +145,7 @@ impl Session<'_> {
             return Ok(row.get(1));
         }
         let receipt = match command {
+            Creation::Stock(c) => self.change_stock(c).await?,
             Creation::Prices(p) => self.publish_prices(p).await?,
             Creation::Bill(c) => self.change_bill(c).await?,
             Creation::Finish(f) => self.finish(f).await?,

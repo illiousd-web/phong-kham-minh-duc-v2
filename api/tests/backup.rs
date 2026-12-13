@@ -59,7 +59,7 @@ impl Fixture {
         self.driver.await.unwrap().unwrap();
     }
 
-    async fn seed(&mut self) {
+    async fn seed(&mut self, url: &str) {
         self.db
             .query_one("SELECT pg_advisory_lock(20261212,4)", &[])
             .await
@@ -127,6 +127,115 @@ impl Fixture {
             SELECT setval('v2.bills_id_seq',89,false);
             SELECT setval('v2.patients_id_seq',77,false);
         "#).await.unwrap();
+        self.seed_stock(url).await;
+    }
+
+    async fn seed_stock(&self, url: &str) {
+        // Exercise stock API in the same scratch DB so round-trip includes
+        // real stock projections, pending approvals, allocations and audit.
+        let manager: i64 = self.db.query_one(
+            "INSERT INTO v2.users(username,display_name,password_hash)
+                SELECT 'k14_ql_gia','Quản lý kho giả',password_hash FROM v2.users WHERE id=1 RETURNING id",
+            &[],
+        ).await.unwrap().get(0);
+        self.db
+            .execute(
+                "INSERT INTO v2.user_roles VALUES (1,'stockkeeper'),($1,'manager')",
+                &[&manager],
+            )
+            .await
+            .unwrap();
+        let keeper_token = key();
+        let manager_token = key();
+        let keeper_hash = Sha256::digest(keeper_token.as_bytes());
+        let manager_hash = Sha256::digest(manager_token.as_bytes());
+        self.db
+            .execute(
+                "INSERT INTO v2.sessions(user_id,token_hash) VALUES (1,$1),($2,$3)",
+                &[&&keeper_hash[..], &manager, &&manager_hash[..]],
+            )
+            .await
+            .unwrap();
+        let router = api::router(url.into());
+        let send = |token: &str, method: &str, path: &str, json: serde_json::Value| {
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("/api/v2/stock/{path}"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("idempotency-key", key())
+                .body(Body::from(json.to_string()))
+                .unwrap();
+            let r = router.clone();
+            async move {
+                let response = r.oneshot(req).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(status, 200, "stock backup fixture: {:?}", result["code"]);
+                result
+            }
+        };
+        let j = serde_json::Value::Null;
+        use serde_json::json;
+        send(
+            &keeper_token,
+            "POST",
+            "receive",
+            json!({"drug_code":"FAKE01","catalog_revision":1,"unit":"viên",
+          "lot_number":"K14-BACKUP-GIA","expires_on":"2099-01-01","received_on":"2026-01-01",
+          "pack_unit":"hộp","pack_count":3,"units_per_pack":6,
+          "document":"K14-BACKUP-GIA-NHAP","source":"Nguồn kho giả"}),
+        )
+        .await;
+        let plan = send(
+            &keeper_token,
+            "POST",
+            "preview",
+            json!({"drug_code":"FAKE01","quantity":5}),
+        )
+        .await;
+        send(
+            &keeper_token,
+            "POST",
+            "issue",
+            json!({"drug_code":"FAKE01","quantity":5,
+          "preview_token":plan["preview_token"],"document":"K14-BACKUP-GIA-XUAT"}),
+        )
+        .await;
+        let list = send(&keeper_token, "GET", "lots?drug_code=FAKE01", j.clone()).await;
+        let lot = &list["items"][0];
+        assert_eq!(lot["balance"], 13);
+        send(
+            &keeper_token,
+            "POST",
+            "request",
+            json!({"kind":"dispose","lot_id":lot["lot_id"],"version":lot["version"],
+          "quantity":2,"document":"K14-BACKUP-GIA-HUY","reason":"Kiểm kê dữ liệu giả"}),
+        )
+        .await;
+        let q = send(&manager_token, "GET", "requests", j.clone()).await;
+        send(
+            &manager_token,
+            "POST",
+            "approve",
+            json!({"request_id":q["items"][0]["request_id"]}),
+        )
+        .await;
+        let list = send(&keeper_token, "GET", "lots?drug_code=FAKE01", j.clone()).await;
+        let lot = &list["items"][0];
+        assert_eq!(lot["balance"], 11);
+        send(&keeper_token,"POST","request",json!({"kind":"adjust","lot_id":lot["lot_id"],"version":lot["version"],
+          "quantity":10,"document":"K14-BACKUP-GIA-DEM","reason":"Điều chỉnh dữ liệu giả chưa duyệt"})).await;
+        self.db
+            .execute(
+                "DELETE FROM v2.sessions WHERE token_hash IN ($1,$2)",
+                &[&&keeper_hash[..], &&manager_hash[..]],
+            )
+            .await
+            .unwrap();
     }
 
     // Independent digest of every persistent table (including generated columns)
@@ -156,6 +265,11 @@ impl Fixture {
             "payments",
             "bill_adjustments",
             "bill_prints",
+            "stock_units",
+            "stock_lots",
+            "stock_documents",
+            "stock_entries",
+            "stock_approvals",
             "audit_log",
         ] {
             hash.update(table);
@@ -171,6 +285,9 @@ impl Fixture {
             "visits",
             "allergy_history",
             "bills",
+            "stock_lots",
+            "stock_documents",
+            "stock_entries",
             "audit_log",
         ] {
             let sql = format!("SELECT last_value,is_called FROM v2.{table}_id_seq");
@@ -412,7 +529,7 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         key: key(),
     };
     let mut db = Fixture::open(&cli.url).await;
-    db.seed().await;
+    db.seed(&cli.url).await;
     let original = db.digest().await;
     let tmp = tempfile::tempdir().unwrap();
     let vault = tmp.path().join("vault");

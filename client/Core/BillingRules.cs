@@ -76,7 +76,7 @@ public static class BillingRules
         .ToString("dd/MM/yyyy HH:mm:ss", CultureInfo.InvariantCulture) ?? "—";
 
     // Reject invisible-only input and direction overrides before confirmation.
-    private static bool Visible(string text, int limit)
+    internal static bool Visible(string text, int limit)
     {
         var runes = text.EnumerateRunes();
         if (runes.Count() > limit || runes.Any(r => Rune.GetUnicodeCategory(r)

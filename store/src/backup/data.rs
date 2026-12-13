@@ -94,8 +94,28 @@ const TABLES: &[Table] = &[
         "visit_id:int8 bill_id:int8 print_number:int8 actor_id:int8 status:text printed_at:timestamptz",
     ),
     Table(
+        "stock_units",
+        "drug_code:text unit:text catalog_revision:int8",
+    ),
+    Table(
+        "stock_lots",
+        "!id:int8 drug_code:text lot_number:text expires_on:date",
+    ),
+    Table(
+        "stock_documents",
+        "!id:int8 document:text document_key:text kind:text actor_id:int8 created_at:timestamptz drug_code:text name:text lot_id:int8 version:int8 delta:int8 original_id:int8 reason:text received_on:date source:text pack_unit:text pack_count:int8 units_per_pack:int8",
+    ),
+    Table(
+        "stock_approvals",
+        "document_id:int8 requester_id:int8 manager_id:int8 created_at:timestamptz",
+    ),
+    Table(
+        "stock_entries",
+        "!id:int8 document_id:int8 drug_code:text lot_id:int8 delta:int8 balance:int8 original_id:int8 created_at:timestamptz previous_id:int8 prior_balance:int8",
+    ),
+    Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8",
     ),
 ];
 

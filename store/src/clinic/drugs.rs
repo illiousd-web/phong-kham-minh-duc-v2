@@ -194,7 +194,7 @@ impl Session<'_> {
             )
             .await
             .map_err(|_| db_error)?;
-        for d in drugs {
+        for (i, d) in drugs.into_iter().enumerate() {
             let (parts, part_keys): (Vec<_>, Vec<_>) = d.ingredients.into_iter().unzip();
             let changed = self
                 .tx
@@ -210,7 +210,13 @@ impl Session<'_> {
                     ],
                 )
                 .await
-                .map_err(|_| db_error)?;
+                .map_err(|e| {
+                    if e.as_db_error().and_then(|db| db.constraint()) == Some("stock_catalog_identity") {
+                        format!("CSV thuốc dòng {}: mã thuốc đã gắn kho, không thể đổi danh mục. Dùng mã và tên phân biệt mới", i+2)
+                    } else {
+                        db_error.to_owned()
+                    }
+                })?;
             if changed == 0 {
                 continue;
             }
