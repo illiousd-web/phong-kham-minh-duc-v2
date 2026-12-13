@@ -29,7 +29,7 @@ async fn identify(req: Request, next: Next) -> Response {
 enum ApiError {
     NotFound,
     Method,
-    Database(bool),
+    Database(bool, serde_json::Value),
 }
 
 impl IntoResponse for ApiError {
@@ -45,14 +45,15 @@ impl IntoResponse for ApiError {
                 "METHOD_NOT_ALLOWED",
                 "Phương thức không được hỗ trợ",
             ),
-            Self::Database(_) => (
+            Self::Database(..) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "DATABASE_UNAVAILABLE",
                 "Chưa đọc được trạng thái cơ sở dữ liệu",
             ),
         };
         let mut body = json!({"code":code,"message":message,"status":status.as_u16()});
-        if let Self::Database(connected) = self {
+        if let Self::Database(connected, tls) = self {
+            body["tls"] = tls;
             body["version"] = json!(env!("CARGO_PKG_VERSION"));
             body["database_ok"] = json!(connected);
             body["migration_version"] = json!(null);
@@ -61,7 +62,40 @@ impl IntoResponse for ApiError {
     }
 }
 
-async fn health(State(url): State<Arc<str>>) -> Response {
+fn certificate_status(expires: Option<i64>, now: i64) -> serde_json::Value {
+    let Some(end) = expires else {
+        return serde_json::Value::Null;
+    };
+    let seconds = (end - now).max(0);
+    let days = (seconds + 86399) / 86400;
+    let warning = if end <= now {
+        Some("Chứng chỉ máy chủ đã hết hạn. Hãy thay ngay.")
+    } else if days <= 30 {
+        Some("Chứng chỉ máy chủ còn tối đa 30 ngày. Hãy gia hạn ngay.")
+    } else {
+        None
+    };
+    json!({"days_remaining":days,"warning":warning})
+}
+
+#[test]
+fn expiry_threshold() {
+    for (seconds, days, warn) in [
+        (31 * 86400, 31, false),
+        (30 * 86400 + 1, 31, false),
+        (30 * 86400, 30, true),
+        (86400, 1, true),
+        (0, 0, true),
+    ] {
+        let tls = certificate_status(Some(seconds), 0);
+        assert_eq!(tls["days_remaining"], days);
+        assert_eq!(tls["warning"].is_string(), warn);
+    }
+    assert!(certificate_status(None, 0).is_null());
+}
+
+async fn health(State(url): State<Arc<str>>, expires: Option<i64>) -> Response {
+    let tls = certificate_status(expires, time::OffsetDateTime::now_utc().unix_timestamp());
     let mut connected = false;
     let probe = async {
         let client = store::connect(&url).await.ok()?;
@@ -72,7 +106,7 @@ async fn health(State(url): State<Arc<str>>) -> Response {
         Ok(Some(Ok(version))) => Json(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "database_ok": true,
-            "migration_version": version
+            "tls":tls,"migration_version": version
         }))
         .into_response(),
         Ok(Some(Err(error))) => {
@@ -80,25 +114,33 @@ async fn health(State(url): State<Arc<str>>) -> Response {
             let (code, version) = match error {
                 Newer(n) => ("DATABASE_NEWER", Some(n)),
                 InvalidHistory => ("MIGRATION_HISTORY_INVALID", None),
-                Database => return ApiError::Database(true).into_response(),
+                Database => return ApiError::Database(true, tls).into_response(),
             };
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
                     "version":env!("CARGO_PKG_VERSION"), "database_ok":true,
-                    "migration_version":version,"status":503,"code":code,"message":error.message()
+                    "tls":tls,"migration_version":version,"status":503,"code":code,"message":error.message()
                 })),
             )
                 .into_response()
         }
-        _ => ApiError::Database(connected).into_response(),
+        _ => ApiError::Database(connected, tls).into_response(),
     }
 }
 
 mod routes;
 
 pub fn router(url: String) -> Router {
-    routes::registered()
+    build_router(url, None)
+}
+
+pub fn https_router(url: String, expires: i64) -> Router {
+    build_router(url, Some(expires))
+}
+
+fn build_router(url: String, expires: Option<i64>) -> Router {
+    routes::registered(expires)
         .route_layer(middleware::from_fn(routes::require_declaration))
         .fallback(|| async { ApiError::NotFound })
         .method_not_allowed_fallback(|| async { ApiError::Method })

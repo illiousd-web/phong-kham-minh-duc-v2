@@ -8,7 +8,7 @@ Rust chia thành ba crate. `api` xác thực, kiểm quyền, điều phối tha
 
 ## Phạm vi thực tế
 
-[Khung hiện tại](KHUNG.md) mới có Money với phép toán kiểm tràn (một phần BB-T1), kiểm phiên bản CSDL trước khi mở cổng (một phần BB-B3), migration và health qua HTTP. Chỉ thử trên loopback. [K1](XAC_THUC.md) bổ sung xác thực, quyền và nhật ký cho quản trị người dùng (BB-A1, BB-A2). Chưa có HTTPS, WinUI, schema nghiệp vụ, sao lưu hay bộ cập nhật. Bảng dưới phân công trách nhiệm thiết kế theo [yêu cầu gốc](YEU_CAU_TOI_THIEU.md). Mỗi mã cần test tự động trước khi nghiệm thu.
+[Khung hiện tại](KHUNG.md) mới có Money với phép toán kiểm tràn (một phần BB-T1), kiểm phiên bản CSDL trước khi mở cổng (một phần BB-B3), migration và health qua HTTP. HTTP thuần chỉ dùng trên loopback. [K2](HTTPS_NOI_BO.md) bật HTTPS cho API trong LAN. [K1](XAC_THUC.md) bổ sung xác thực, quyền và nhật ký cho quản trị người dùng (BB-A1, BB-A2). Chưa có WinUI, schema nghiệp vụ, sao lưu hay bộ cập nhật. Bảng dưới phân công trách nhiệm thiết kế theo [yêu cầu gốc](YEU_CAU_TOI_THIEU.md). Mỗi mã cần test tự động trước khi nghiệm thu.
 
 | Mã | Tầng cưỡng chế và hành vi cần kiểm thử |
 |---|---|

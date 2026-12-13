@@ -47,7 +47,7 @@ async fn postgres_health() {
     let (_, body) = request(addr, "GET /api/v2/health", 200).await;
     assert_eq!(
         body,
-        json!({"version":env!("CARGO_PKG_VERSION"),"database_ok":true,"migration_version":store::LATEST})
+        json!({"tls":null,"version":env!("CARGO_PKG_VERSION"),"database_ok":true,"migration_version":store::LATEST})
     );
 
     for (n, code, message) in [
@@ -62,6 +62,8 @@ async fn postgres_health() {
             let result = std::process::Command::new(env!("CARGO_BIN_EXE_api"))
                 .env("V2_DATABASE_URL", &url)
                 // Use the already occupied loopback port to avoid hanging on regression.
+                .env_remove("V2_TLS_DIR")
+                .env_remove("V2_TLS_NAME")
                 .env("V2_BIND", addr.to_string())
                 .args(args)
                 .output()
@@ -99,7 +101,7 @@ async fn public_errors() {
     let (first, body) = request(addr, "GET /api/v2/health", 503).await;
     assert_eq!(
         body,
-        json!({"version":env!("CARGO_PKG_VERSION"),"database_ok":false,"migration_version":null,"status":503,"code":"DATABASE_UNAVAILABLE","message":"Chưa đọc được trạng thái cơ sở dữ liệu"})
+        json!({"tls":null,"version":env!("CARGO_PKG_VERSION"),"database_ok":false,"migration_version":null,"status":503,"code":"DATABASE_UNAVAILABLE","message":"Chưa đọc được trạng thái cơ sở dữ liệu"})
     );
     let (second, body) = request(addr, "GET /internal/stack", 404).await;
     assert_ne!(first, second);
@@ -141,6 +143,8 @@ async fn verify_startup(url: &str) {
     let addr = reserved.local_addr().unwrap();
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_api"));
     cmd.env("V2_DATABASE_URL", url)
+        .env_remove("V2_TLS_DIR")
+        .env_remove("V2_TLS_NAME")
         .env("V2_BIND", addr.to_string());
     let rejected = cmd.output().unwrap();
     assert!(!rejected.status.success());
@@ -200,6 +204,8 @@ fn rejects_non_loopback_before_database_or_listener_startup() {
     ] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_api"))
             .env_remove("V2_DATABASE_URL")
+            .env_remove("V2_TLS_DIR")
+            .env_remove("V2_TLS_NAME")
             .env("V2_BIND", value)
             .output()
             .unwrap();

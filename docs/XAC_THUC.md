@@ -2,7 +2,7 @@
 
 ## Khởi tạo
 
-**Chưa có HTTPS nên API chỉ lắng nghe trên loopback.** Máy chủ từ chối khởi động trước khi kết nối CSDL hoặc mở cổng nếu `V2_BIND` trỏ tới địa chỉ LAN, `0.0.0.0`, `::` hoặc bất kỳ địa chỉ nào ngoài loopback. Chấp nhận IPv4 trong dải `127.0.0.0/8` và IPv6 `::1`. Có thể chỉ định cổng như `127.0.0.1:3100` hoặc `[::1]:3100`. Nếu chỉ ghi IP, cổng mặc định là 8082. Nếu không đặt biến, API dùng `127.0.0.1:8082`.
+**HTTP thuần chỉ lắng nghe trên loopback.** Từ K2, để phục vụ LAN phải cấu hình [HTTPS nội bộ](HTTPS_NOI_BO.md) với chứng chỉ hợp lệ. Nếu không đặt biến TLS, API chỉ chấp nhận IPv4 trong dải `127.0.0.0/8` và IPv6 `::1`. Có thể chỉ định cổng như `127.0.0.1:3100` hoặc `[::1]:3100`. Nếu chỉ ghi IP, cổng mặc định là 8082. Nếu không đặt biến, API dùng `127.0.0.1:8082`.
 
 Chỉ thử với dữ liệu giả. Dùng CSDL riêng minhduc_v2 và đặt V2_DATABASE_URL, V2_BIND theo [hướng dẫn môi trường](MOI_TRUONG_CODEX.md). Từ gốc repo, chạy lần lượt các lệnh sau, thay phần trong ngoặc nhọn bằng tên tự chọn.
 

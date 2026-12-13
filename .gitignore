@@ -18,3 +18,4 @@ data/
 *.sqlite3
 *.pem
 *.crt
+*.cer

@@ -83,7 +83,7 @@ pub(super) async fn require_declaration(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-pub(super) fn registered() -> Router<Arc<str>> {
+pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
     let mut router = Router::new();
     for &(method, path, op) in ROUTES {
         router = router.route(
@@ -92,7 +92,7 @@ pub(super) fn registered() -> Router<Arc<str>> {
                 method,
                 move |state: State<Arc<str>>, headers: HeaderMap, body: Bytes| async move {
                     if op == Health && op.access() == Access::Public {
-                        return health(state).await;
+                        return health(state, expires).await;
                     }
                     let mut response = match dispatch(&state.0, op, headers, body).await {
                         Ok(value) => Json(value).into_response(),
