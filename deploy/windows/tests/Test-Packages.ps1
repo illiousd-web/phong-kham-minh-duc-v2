@@ -133,7 +133,7 @@ foreach ($zip in $zips) {
         foreach ($entry in $archive.Entries) {
             if (-not $entry.Name) { continue }
             if ($entry.FullName -notmatch '^[a-zA-Z0-9._ /+@()-]+$' -or
-                $entry.FullName -match '(^|/)\.\.?(/|$)|^/|\.(key|pfx|p12|pem|cer|crt|env|dump|backup|db)$') {
+                $entry.FullName -match '(^|/)\.\.?(/|$)|^/|(^|/)createdump\.exe$|\.(key|pfx|p12|pem|cer|crt|env|dump|backup|db|pdb)$') {
                 throw 'Unsafe or secret-bearing package entry'
             }
             $real.Add($entry.FullName, $entry)

@@ -34,8 +34,9 @@ try {
             [IO.File]::Copy($ServerExe, (Join-Path $app 'api.exe'))
         } else {
             foreach ($item in Read-Tree $ClientDir) {
-                if ($item.Extension -ieq '.pdb') { continue }
                 $relative = [IO.Path]::GetRelativePath($ClientDir, $item.FullName).Replace('\','/')
+                # Optional debugger artifacts are not needed at the clinic; do not ship a dump tool.
+                if ($item.Extension -ieq '.pdb' -or $relative -ieq 'createdump.exe') { continue }
                 Assert-AppPath "app/$relative" $component
                 $dest = Join-Path $app $relative
                 $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
