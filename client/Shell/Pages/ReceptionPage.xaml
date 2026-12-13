@@ -1,0 +1,50 @@
+<UserControl x:Class="MinhDuc.Shell.Pages.ReceptionPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="12">
+            <InfoBar x:Name="Feedback" IsOpen="False" IsClosable="False" />
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Border Background="{StaticResource ClinicWhite}" BorderBrush="{StaticResource ClinicLine}"
+                        BorderThickness="1" CornerRadius="{StaticResource ClinicCardRadius}" Padding="16" VerticalAlignment="Top">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="Tìm hồ sơ bệnh nhân" FontSize="{StaticResource ClinicSectionSize}" FontWeight="SemiBold"/>
+                        <TextBox x:Name="Query" Header="Họ tên, mã hồ sơ hoặc số điện thoại"
+                                 IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="SearchButton" Content="Tìm bệnh nhân" Click="SearchClicked" />
+                            <Button x:Name="MoreButton" Content="Trang tiếp" Click="MoreClicked" IsEnabled="False"/>
+                        </StackPanel>
+                        <ListView x:Name="Results" Height="270" SelectionMode="Single" SelectionChanged="PatientSelected"
+                                  AutomationProperties.Name="Kết quả tìm bệnh nhân" />
+                    </StackPanel>
+                </Border>
+                <StackPanel Grid.Column="1" Spacing="12">
+                    <Border Background="{StaticResource ClinicWhite}" BorderBrush="{StaticResource ClinicLine}"
+                            BorderThickness="1" CornerRadius="{StaticResource ClinicCardRadius}" Padding="16">
+                        <StackPanel Spacing="10">
+                            <TextBlock Text="Hồ sơ đang chọn" FontSize="{StaticResource ClinicSectionSize}" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="SelectedPatient" Text="Chưa chọn bệnh nhân." TextWrapping="Wrap" />
+                            <ContentControl x:Name="PatientAllergy" HorizontalContentAlignment="Left" />
+                            <Button x:Name="AdmitButton" Content="Đưa vào hàng chờ" Click="AdmitClicked" IsEnabled="False"
+                                    Background="{StaticResource ClinicAccent}" Foreground="{StaticResource ClinicWhite}" />
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{StaticResource ClinicWhite}" BorderBrush="{StaticResource ClinicLine}"
+                            BorderThickness="1" CornerRadius="{StaticResource ClinicCardRadius}" Padding="16">
+                        <StackPanel Spacing="10">
+                            <TextBlock Text="Tạo hồ sơ mới" FontSize="{StaticResource ClinicSectionSize}" FontWeight="SemiBold"/>
+                            <TextBlock Text="Tìm hồ sơ trước khi tạo. Chỉ họ tên là bắt buộc." TextWrapping="Wrap"
+                                       Foreground="{StaticResource ClinicQuiet}" />
+                            <TextBox x:Name="FullName" Header="Họ và tên" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"/>
+                            <TextBox x:Name="BirthDate" Header="Ngày sinh (YYYY-MM-DD)" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"/>
+                            <TextBox x:Name="Phone" Header="Số điện thoại" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"/>
+                            <Button x:Name="CreateButton" Content="Tạo bệnh nhân" Click="CreateClicked" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Grid>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

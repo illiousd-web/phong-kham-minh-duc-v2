@@ -63,7 +63,8 @@ impl Endpoint {
             List | Create | Edit | Lock | Unlock | Roles | Reset => Access::Required(Admin),
             DebtRead | DebtWrite => Access::Required(Debt),
             ApproveDiscount => Access::Required(Discount),
-            PatientRead | PatientSearch | VisitRead | QueueRead => Access::Required(ClinicRead),
+            PatientRead | PatientSearch | VisitRead => Access::Required(ClinicRead),
+            QueueRead => Access::Required(ReadQueue),
             VisitCancel => Access::Required(CancelVisit),
             VisitTransfer => Access::Required(TransferVisit),
             PatientCreate | PatientEdit | VisitRegister | QueueEnter => Access::Required(Reception),
@@ -181,6 +182,21 @@ fn failure(e: Error) -> Response {
             "DUPLICATE_PATIENT",
             "Cảnh báo trùng hồ sơ. Kiểm tra lại danh sách trước khi xác nhận. Nếu danh sách trống, bỏ xác nhận cũ và thử lại",
         ),
+        NotVisitOwner => (
+            StatusCode::FORBIDDEN,
+            "khong_phai_chu_luot",
+            "Bạn không phải bác sĩ phụ trách lượt khám này",
+        ),
+        MissingCancelReason => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "CANCEL_REASON",
+            "Cần nhập lý do hủy lượt khám",
+        ),
+        MissingTransferReason => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_FIELD",
+            "Cần nhập lý do chuyển lượt khám",
+        ),
         CancelReason => (
             StatusCode::BAD_REQUEST,
             "CANCEL_REASON",
@@ -251,6 +267,7 @@ fn failure(e: Error) -> Response {
     let mut body = json!({"code":code,"status":status.as_u16(),"message":message});
     match e {
         Field(field) => body["field"] = json!(field),
+        MissingTransferReason => body["field"] = json!("reason"),
         ActiveVisit(visit) => body["active_visit"] = visit,
         DuplicatePatients {
             candidates,
@@ -594,7 +611,8 @@ fn every_route_has_an_explicit_policy() {
             }
             "health" | "login" => Access::Public,
             "session" | "password" | "logout" => Access::Required(Permission::Session),
-            "patients" | "visits" | "queue" if method == MethodFilter::GET => {
+            "queue" if method == MethodFilter::GET => Access::Required(Permission::ReadQueue),
+            "patients" | "visits" if method == MethodFilter::GET => {
                 Access::Required(Permission::ClinicRead)
             }
             "patients/search" => Access::Required(Permission::ClinicRead),

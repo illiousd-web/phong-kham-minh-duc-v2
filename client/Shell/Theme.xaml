@@ -21,6 +21,15 @@
     <SolidColorBrush x:Key="ClinicWarningLine" Color="#DED7EF" />
     <SolidColorBrush x:Key="ClinicTableHeaderInk" Color="#4D5E68" />
     <SolidColorBrush x:Key="ClinicTableLine" Color="#E6EBEE" />
+    <SolidColorBrush x:Key="AllergyPresentFill" Color="#FFF0E8" />
+    <SolidColorBrush x:Key="AllergyPresentInk" Color="#8B3521" />
+    <SolidColorBrush x:Key="AllergyPresentLine" Color="#F0C4B6" />
+    <SolidColorBrush x:Key="AllergyNoneFill" Color="#EDF8F1" />
+    <SolidColorBrush x:Key="AllergyNoneInk" Color="#205E3E" />
+    <SolidColorBrush x:Key="AllergyNoneLine" Color="#C5E3D0" />
+    <SolidColorBrush x:Key="AllergyUnknownFill" Color="#F3F1FA" />
+    <SolidColorBrush x:Key="AllergyUnknownInk" Color="#504276" />
+    <SolidColorBrush x:Key="AllergyUnknownLine" Color="#DED7EF" />
     <FontFamily x:Key="ClinicFont">Segoe UI Variable, Segoe UI</FontFamily>
     <CornerRadius x:Key="ControlCornerRadius">7</CornerRadius>
     <CornerRadius x:Key="ClinicCardRadius">10</CornerRadius>

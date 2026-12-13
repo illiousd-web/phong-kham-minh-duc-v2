@@ -3,8 +3,14 @@ use domain::clinic::{can_transition, clean, date};
 use time::{Date, OffsetDateTime};
 use tokio_postgres::Row;
 
-fn valid_reason(reason: &str) -> bool {
-    !reason.contains('\0') && (1..=500).contains(&reason.chars().count())
+// Preserve the existing 400 contract for invalid values (NUL / too long).
+// Missing, null and blank reasons are semantic errors (422) in both workflows.
+fn visit_reason(reason: Option<&str>, missing: Error, invalid: Error) -> Result<String> {
+    let reason = reason.map(clean).filter(|s| !s.is_empty()).ok_or(missing)?;
+    if reason.contains('\0') || reason.chars().count() > 500 {
+        return Err(invalid);
+    }
+    Ok(reason)
 }
 
 fn visit_data(row: &Row) -> Value {
@@ -36,6 +42,14 @@ impl Session<'_> {
         let reception = Permission::Reception.allows(&self.user.roles);
         let owner = row.and_then(|r| r.get::<_, Option<i64>>("doctor_id"));
         let owns = doctor && owner == Some(self.user.id);
+        // Keep role denials distinct from a doctor lacking this specific visit.
+        let not_owner = || {
+            if doctor {
+                Error::NotVisitOwner
+            } else {
+                Error::Forbidden
+            }
+        };
         let state = row.map(|r| r.get::<_, &str>("status"));
         let can_move = |to| state.is_some_and(|from| can_transition(from, to));
         match action {
@@ -46,23 +60,22 @@ impl Session<'_> {
             Start if !can_move("in_progress") => Err(Error::WrongTransition),
             // The first doctor who starts an unassigned waiting visit claims it.
             Start if owner.is_none() || owns => Ok(()),
-            Start => Err(Error::Forbidden),
+            Start => Err(not_owner()),
             QueueFinish if !can_move("completed") => Err(Error::WrongTransition),
-            QueueFinish | SaveDraft | FinishExam | Correct | ReadExam if !owns => {
-                Err(Error::Forbidden)
-            }
+            ReadExam if !owns => Err(Error::Forbidden),
+            QueueFinish | SaveDraft | FinishExam | Correct if !owns => Err(not_owner()),
             SaveDraft | FinishExam if state != Some("in_progress") => Err(Error::ExamLocked),
             Correct if state != Some("completed") => Err(Error::ExamLocked),
             QueueFinish | SaveDraft | FinishExam | Correct | ReadExam => Ok(()),
             Cancel if !can_move("cancelled") => Err(Error::WrongTransition),
             Cancel if state == Some("waiting") && (owns || manager || reception) => Ok(()),
             Cancel if state == Some("in_progress") && (owns || manager) => Ok(()),
-            Cancel => Err(Error::Forbidden),
+            Cancel => Err(not_owner()),
             Transfer if !matches!(state, Some("waiting" | "in_progress")) => {
                 Err(Error::WrongTransition)
             }
             Transfer if owns || manager => Ok(()),
-            Transfer => Err(Error::Forbidden),
+            Transfer => Err(not_owner()),
             Register | Enqueue => Err(Error::WrongTransition),
         }
     }
@@ -133,12 +146,7 @@ impl Session<'_> {
             .await?;
         let previous: &str = row.get("status");
         let doctor: Option<i64> = row.get("doctor_id");
-        let reason = reason.map(clean);
-        if (previous == "in_progress" && reason.is_none())
-            || reason.as_ref().is_some_and(|r| !valid_reason(r))
-        {
-            return Err(Error::CancelReason);
-        }
+        let reason = visit_reason(reason, Error::MissingCancelReason, Error::CancelReason)?;
         let role = if doctor == Some(self.user.id) && Permission::Examine.allows(&self.user.roles) {
             "doctor"
         } else if Permission::ManageVisit.allows(&self.user.roles) {
@@ -166,10 +174,7 @@ impl Session<'_> {
         let row = self
             .checked_visit(id, Some(version), VisitAction::Transfer)
             .await?;
-        let reason = reason
-            .map(clean)
-            .filter(|r| valid_reason(r))
-            .ok_or(Error::Field("reason"))?;
+        let reason = visit_reason(reason, Error::MissingTransferReason, Error::Field("reason"))?;
         let previous: Option<i64> = row.get("doctor_id");
         if previous == Some(doctor) {
             return Err(Error::Field("doctor_id"));
@@ -295,7 +300,7 @@ impl Session<'_> {
         after: Option<&str>,
         limit: Option<i64>,
     ) -> Result<Value> {
-        self.require(Permission::ClinicRead)?;
+        self.require(Permission::ReadQueue)?;
         let day = day.map(|s| date(s).ok_or(Error::Invalid)).transpose()?;
         let limit = page_size(limit)?;
         match status {

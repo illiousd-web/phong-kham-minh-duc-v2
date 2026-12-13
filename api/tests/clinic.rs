@@ -503,7 +503,7 @@ async fn retries_across_sessions_and_queue_conflicts() {
         "PATCH",
         "visits",
         "",
-        json!({"visit_id":y.1["id"],"version":2,"status":"cancelled"}),
+        json!({"visit_id":y.1["id"],"version":2,"status":"cancelled","reason":"Mẫu"}),
         200,
     )
     .await;
@@ -525,7 +525,7 @@ async fn retries_across_sessions_and_queue_conflicts() {
         "PATCH",
         "visits",
         "",
-        json!({"visit_id":id,"version":2,"status":"cancelled"}),
+        json!({"visit_id":id,"version":2,"status":"cancelled","reason":"Mẫu"}),
         200,
     )
     .await;

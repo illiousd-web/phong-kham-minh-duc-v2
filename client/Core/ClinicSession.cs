@@ -7,7 +7,7 @@ using System.Text.Json;
 
 namespace MinhDuc.Core;
 
-public sealed record Identity(string DisplayName, IReadOnlyCollection<string> Roles);
+public sealed record Identity(long Id, string DisplayName, IReadOnlyCollection<string> Roles);
 
 public sealed class LoginRejectedException : Exception;
 
@@ -66,13 +66,14 @@ public sealed class ClinicSession : IDisposable
                 cancellationToken: cancellation);
             var root = identity.RootElement;
             if (root.GetProperty("locked").GetBoolean()) throw new LoginRejectedException();
+            var id = root.GetProperty("id").GetInt64();
             var name = root.GetProperty("display_name").GetString();
             var roles = root.GetProperty("roles").EnumerateArray()
                 .Select(item => item.GetString() ?? throw new JsonException()).ToArray();
-            if (string.IsNullOrWhiteSpace(name) || roles.Length == 0) throw new JsonException();
+            if (id <= 0 || string.IsNullOrWhiteSpace(name) || roles.Length == 0) throw new JsonException();
             cancellation.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(disposed, this);
-            User = new Identity(name, Array.AsReadOnly(roles));
+            User = new Identity(id, name, Array.AsReadOnly(roles));
             bearer = candidate;
             candidate = null;
         }
@@ -89,6 +90,27 @@ public sealed class ClinicSession : IDisposable
         if (request is null) return;
         using var response = await client.SendAsync(request, cancellation);
         if (response.StatusCode != HttpStatusCode.Unauthorized) response.EnsureSuccessStatusCode();
+    }
+
+    internal async Task<T> CallAsync<T>(HttpMethod method, string path, object? body,
+        string? key, CancellationToken cancellation)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        var token = bearer ?? throw new ClinicProblem(401, new ApiProblem { Code = "INVALID_SESSION" });
+        using var request = Authorized(method, "/api/v2/" + path, token);
+        if (body is not null) request.Content = JsonContent.Create(body, options: ClinicApi.Json);
+        if (key is not null) request.Headers.Add("Idempotency-Key", key);
+        using var response = await client.SendAsync(request, cancellation);
+        if (!response.IsSuccessStatusCode)
+        {
+            ApiProblem? problem;
+            try { problem = await response.Content.ReadFromJsonAsync<ApiProblem>(ClinicApi.Json, cancellation); }
+            catch (JsonException) { problem = null; }
+            catch (NotSupportedException) { problem = null; }
+            throw new ClinicProblem((int)response.StatusCode, problem);
+        }
+        return await response.Content.ReadFromJsonAsync<T>(ClinicApi.Json, cancellation)
+            ?? throw new JsonException();
     }
 
     private static HttpRequestMessage Authorized(HttpMethod method, string path, byte[] token)

@@ -8,7 +8,7 @@ using System.Xml.Linq;
 using MinhDuc.Core;
 
 var screens = Enum.GetValues<Screen>();
-var cases = new (string Name, Func<Task> Run)[]
+var k5Cases = new (string Name, Func<Task> Run)[]
 {
     ("Navigation for all nine server roles", Sync(() =>
     {
@@ -16,7 +16,7 @@ var cases = new (string Name, Func<Task> Run)[]
         {
             ["reception"] = [Screen.Reception, Screen.Queue], ["doctor"] = [Screen.Queue, Screen.Exam, Screen.Prescription],
             ["nurse"] = [Screen.Queue], ["lab"] = [], ["pharmacy"] = [], ["cashier"] = [],
-            ["manager"] = [], ["admin"] = [], ["ksk"] = []
+            ["manager"] = [Screen.Queue], ["admin"] = [], ["ksk"] = []
         };
         foreach (var (role, allowed) in expected)
             Check(screens.Where(s => NavigationPolicy.Allows(s, [role])).SequenceEqual(allowed), role);
@@ -86,13 +86,14 @@ var cases = new (string Name, Func<Task> Run)[]
     ("Source guard: no session persistence/logging or TLS bypass hooks", Sync(VerifyNoPersistence)),
 };
 
+var cases = k5Cases.Concat(K6Cases.All()).ToArray();
 var failures = 0;
 foreach (var (name, run) in cases)
 {
     try { await run(); Console.WriteLine("PASS " + name); }
     catch (Exception e) { failures++; Console.Error.WriteLine($"FAIL {name}: {e.GetType().Name}: {e.Message}"); }
 }
-Console.WriteLine($"K5: {cases.Length - failures}/{cases.Length} passed");
+Console.WriteLine($"Client K5/K6: {cases.Length - failures}/{cases.Length} passed");
 return failures == 0 ? 0 : 1;
 
 static Func<Task> Sync(Action action) => () => { action(); return Task.CompletedTask; };
@@ -145,7 +146,7 @@ static void VerifyShell()
     var theme = XDocument.Load("client/Shell/Theme.xaml");
     Check(theme.Descendants().Single(n => (string?)n.Attribute(x + "Key") == "QueueRowHeight").Value == "36", "36 DIP");
     var queue = File.ReadAllText("client/Shell/Pages/QueuePage.xaml.cs");
-    Check(queue.Contains("new Grid") && queue.Contains("QueueRowHeight") && queue.Contains("AddRow(false"), "table measures data rows");
+    Check(queue.Contains("new Grid") && queue.Contains("QueueRowHeight") && queue.Contains("RowGrid(false"), "table measures data rows");
     var shell = XDocument.Load("client/Shell/MainWindow.xaml");
     Check(!shell.Descendants().Any(n => (string?)n.Attribute(x + "Name") == "AllergyBanner"), "shell has no global banner");
     Check(new[] { "TitleLogo", "LoginLogo" }.All(name => shell.Descendants().Any(n =>
@@ -192,8 +193,8 @@ sealed class ScriptedApi(bool failLogout = false, bool locked = false) : HttpMes
         {
             "/api/v2/login" when message.Method == HttpMethod.Post => "{\"token\":\"" + token + "\",\"roles\":[\"admin\"]}",
             "/api/v2/session" when message.Method == HttpMethod.Get => locked
-                ? """{"display_name":"Mẫu","roles":["nurse"],"locked":true}"""
-                : """{"display_name":"Mẫu","roles":["nurse"],"locked":false}""",
+                ? """{"id":1,"display_name":"Mẫu","roles":["nurse"],"locked":true}"""
+                : """{"id":1,"display_name":"Mẫu","roles":["nurse"],"locked":false}""",
             "/api/v2/logout" when message.Method == HttpMethod.Post => "{}",
             _ => throw new InvalidOperationException("Unexpected endpoint")
         };
