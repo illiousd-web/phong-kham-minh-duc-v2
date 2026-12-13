@@ -4,6 +4,7 @@ pub mod auth;
 pub mod backup;
 pub mod clinic;
 mod local;
+pub mod transfer;
 
 const STEPS: &[&str] = &[
     include_str!("../migrations/001.sql"),
@@ -17,6 +18,9 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/009.sql"),
     include_str!("../migrations/010.sql"),
     include_str!("../migrations/011.sql"),
+    include_str!("../migrations/012.sql"),
+    include_str!("../migrations/013.sql"),
+    include_str!("../migrations/014.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -34,6 +38,7 @@ pub async fn connect(url: &str) -> Result<Client, &'static str> {
 pub enum MigrationError {
     Database,
     InvalidHistory,
+    TransferCodes(transfer::Report),
     Newer(i32),
 }
 impl From<Error> for MigrationError {
@@ -47,6 +52,9 @@ impl MigrationError {
             Self::Database => "Không truy cập được siêu dữ liệu migration",
             Self::InvalidHistory => {
                 "Lịch sử migration không phải chuỗi liên tục từ 1, có phiên bản thiếu hoặc trùng"
+            }
+            Self::TransferCodes(_) => {
+                "Dừng migration 012. Xử lý thủ công mã giao dịch trùng hoặc không hợp lệ trước khi chạy lại."
             }
             Self::Newer(_) => "CSDL mới hơn phiên bản ứng dụng. Hãy dùng bản ứng dụng tương thích.",
         }
@@ -95,7 +103,14 @@ pub async fn migrate(c: &mut Client) -> Result<(), MigrationError> {
 
 async fn apply(c: &mut Client, steps: &[&str]) -> Result<(), MigrationError> {
     loop {
-        let tx = c.transaction().await?;
+        // Do not pin a snapshot before waiting for another migrator or a
+        // legacy till. The v12 backfill must see every payment committed
+        // before its table locks were granted, even on REPEATABLE READ hosts.
+        let tx = c
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
         // Re-read after obtaining the database-wide lock on every step.
         tx.query_one("SELECT pg_advisory_xact_lock(20261212, 2)", &[])
             .await?;
@@ -104,7 +119,11 @@ async fn apply(c: &mut Client, steps: &[&str]) -> Result<(), MigrationError> {
             tx.commit().await?;
             return Ok(());
         };
-        tx.batch_execute(sql).await?;
+        if current + 1 == 12 {
+            transfer::upgrade(&tx, sql).await?;
+        } else {
+            tx.batch_execute(sql).await?;
+        }
         tx.execute(
             "INSERT INTO v2.schema_migrations(version) VALUES ($1)",
             &[&(current + 1)],

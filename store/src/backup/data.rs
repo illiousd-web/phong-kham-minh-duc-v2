@@ -82,6 +82,10 @@ const TABLES: &[Table] = &[
         "bill_id:int8 position:int4 code:text name:text price:int8",
     ),
     Table(
+        "transfer_references",
+        "code_key:text original:text source:text record_id:int8",
+    ),
+    Table(
         "payments",
         "visit_id:int8 bill_id:int8 amount:int8 method:text transaction_code:text collector_id:int8 collector_name:text paid_at:timestamptz",
     ),
@@ -114,8 +118,56 @@ const TABLES: &[Table] = &[
         "!id:int8 document_id:int8 drug_code:text lot_id:int8 delta:int8 balance:int8 original_id:int8 created_at:timestamptz previous_id:int8 prior_balance:int8",
     ),
     Table(
+        "drug_price_books",
+        "version:int8 effective_at:timestamptz actor_id:int8",
+    ),
+    Table(
+        "drug_prices",
+        "version:int8 drug_code:text catalog_revision:int8 price:int8",
+    ),
+    Table(
+        "drug_discounts",
+        "!id:int8 visit_id:int8 cart_hash:bytea lines:jsonb gross:int8 amount:int8 actor_id:int8 reason:text created_at:timestamptz",
+    ),
+    Table(
+        "drug_sales",
+        "!id:int8 visit_id:int8 patient_id:int8 patient_name:text patient_code:text rx_version:int8 exam_revision:int8 price_version:int8 cart_hash:bytea discount_id:int8 lines:jsonb gross:int8 discount:int8 total:int8 actor_id:int8 seller:text paid_at:timestamptz method:text transaction_code:text",
+    ),
+    Table(
+        "drug_return_requests",
+        "!id:int8 sale_id:int8 actor_id:int8 reason:text lines:jsonb amount:int8 created_at:timestamptz",
+    ),
+    Table(
+        "drug_refunds",
+        "!id:int8 request_id:int8 sale_id:int8 actor_id:int8 lines:jsonb amount:int8 reason:text created_at:timestamptz method:text transaction_code:text",
+    ),
+    Table(
+        "drug_rejections",
+        "request_id:int8 actor_id:int8 reason:text created_at:timestamptz",
+    ),
+    Table(
+        "drug_cancellations",
+        "sale_id:int8 actor_id:int8 reason:text created_at:timestamptz",
+    ),
+    Table(
+        "drug_prints",
+        "sale_id:int8 print_count:int8 actor_id:int8 status:text refunded:int8 printed_at:timestamptz",
+    ),
+    Table(
+        "stock_sale_issues",
+        "sale_id:int8 drug_code:text document_id:int8",
+    ),
+    Table(
+        "stock_return_disposals",
+        "refund_id:int8 sale_id:int8 document_id:int8 lot_id:int8 quantity:int8 created_at:timestamptz",
+    ),
+    Table(
+        "stock_disposal_acknowledgments",
+        "refund_id:int8 actor_id:int8 reason:text created_at:timestamptz",
+    ),
+    Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8",
     ),
 ];
 
@@ -273,7 +325,8 @@ pub(super) async fn drop_schema(tx: &Transaction<'_>) -> Result<()> {
     tx.batch_execute(&format!(
         "DROP TABLE {tables} RESTRICT;
          DROP FUNCTION v2.reject_audit_change(), v2.reject_record_change(),
-                       v2.phone_key(text), v2.clinic_now() RESTRICT;
+                       v2.phone_key(text), v2.clinic_now(),
+                       v2.require_transfer(), v2.require_stock_postings() RESTRICT;
          DROP SCHEMA v2 RESTRICT;"
     ))
     .await
@@ -375,6 +428,27 @@ impl<'a> Rows<'a> {
         let values: Vec<Option<String>> = read(self.input)?;
         if values.len() != self.width || values.iter().flatten().any(|v| v.contains('\0')) {
             return Err(INVALID.into());
+        }
+        if self.table.0 == "transfer_references" {
+            let code = values[0].as_deref().ok_or(INVALID)?;
+            let original = values[1].as_deref().ok_or(INVALID)?;
+            let source = values[2].as_deref().ok_or(INVALID)?;
+            let id = values[3]
+                .as_deref()
+                .and_then(|value| value.parse::<i64>().ok())
+                .ok_or(INVALID)?;
+            // Legacy raw text may retain historical formatting; recompute
+            // only its canonical key. Never silently restore a forged key.
+            if code.is_empty()
+                || crate::transfer::key(original) != code
+                || !matches!(
+                    source,
+                    "service_payment" | "service_refund" | "drug_sale" | "drug_refund"
+                )
+                || id <= 0
+            {
+                return Err(INVALID.into());
+            }
         }
         self.seen += 1;
         if self.table.1.starts_with('!') || self.table.0 == "schema_migrations" {

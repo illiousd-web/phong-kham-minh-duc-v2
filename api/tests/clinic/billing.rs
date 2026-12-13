@@ -702,3 +702,6 @@ async fn billing_completed_before_upgrade_is_not_assumed_unpaid() {
     a.send(&r,"POST","billing/select",&random(),json!({"visit_id":historic,"visit_version":4,"version":0,"price_version":prices,"codes":["KHAM"]}),409).await;
     a.check("SELECT NOT EXISTS(SELECT FROM v2.bills)").await;
 }
+
+#[path = "transfer.rs"]
+mod transfer;

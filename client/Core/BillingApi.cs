@@ -195,7 +195,8 @@ public sealed class BillingDesk(ClinicApi api)
         ClinicProblem problem => problem.Problem?.Code switch
         {
             "BILL_REASON_REQUIRED" => "Cần nhập lý do.",
-            "BILL_TRANSACTION_REQUIRED" => "Chuyển khoản cần mã giao dịch.",
+            "BILL_TRANSACTION_REQUIRED" => "Kiểm tra mã chuyển khoản (1–100 ký tự, phải có chữ hoặc số).",
+            "TRANSFER_CODE_DUPLICATE" => "Mã giao dịch đã được sử dụng. Hãy kiểm tra lại.",
             "BILL_AMOUNT_INVALID" => "Số tiền không hợp lệ.",
             "BILL_FULL_AMOUNT_REQUIRED" => "Chỉ được thu đủ một lần theo tổng phải thu.",
             "BILL_SERVICE_INVALID" => "Kiểm tra mã dịch vụ và bảng giá hiện hành.",

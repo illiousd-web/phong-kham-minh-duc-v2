@@ -11,6 +11,7 @@ use time::Date;
 
 mod read;
 pub use read::{Ledger, Lots, Requests, Search};
+mod sales;
 mod write;
 
 const LOTS: &str = include_str!("stock/lots.sql");
@@ -122,6 +123,7 @@ struct Lot {
 struct Stock {
     code: String,
     name: String,
+    unit: Option<String>,
     revision: i64,
     today: Date,
     lots: Vec<Lot>,
@@ -130,6 +132,15 @@ struct Stock {
 struct Allocation<'a> {
     lot: &'a Lot,
     quantity: i64,
+}
+
+fn allocation_lines(plan: &[Allocation<'_>]) -> Vec<Value> {
+    plan.iter()
+        .map(|a| {
+            json!({"lot_id":a.lot.id,"lot_number":a.lot.number,
+                   "expires_on":a.lot.expiry.to_string(),"quantity":a.quantity})
+        })
+        .collect()
 }
 
 impl Stock {
@@ -228,10 +239,9 @@ impl Session<'_> {
             .await?
             .ok_or(Error::StockInvalid("drug_code"))?;
         let today = self.stock_today().await?;
-        let lots = self
-            .tx
-            .query(LOTS, &[&code])
-            .await?
+        let rows = self.tx.query(LOTS, &[&code]).await?;
+        let unit = rows.first().map(|r| r.get("unit"));
+        let lots = rows
             .into_iter()
             .map(|r| Lot {
                 id: r.get("lot_id"),
@@ -244,6 +254,7 @@ impl Session<'_> {
         Ok(Stock {
             code,
             name: drug.get(0),
+            unit,
             revision: drug.get(1),
             today,
             lots,
@@ -266,13 +277,7 @@ impl Session<'_> {
         let stock = self.lock_stock(&p.drug_code).await?;
         let plan = stock.allocate(p.quantity)?;
         let mac = stock.confirmation(self.user.id, p.quantity, &plan)?;
-        let lines: Vec<_> = plan
-            .iter()
-            .map(|a| {
-                json!({"lot_id":a.lot.id,"lot_number":a.lot.number,
-            "expires_on":a.lot.expiry.to_string(),"quantity":a.quantity})
-            })
-            .collect();
+        let lines = allocation_lines(&plan);
         Ok(json!({"preview_token":hex::encode(mac.finalize().into_bytes()),"allocations":lines}))
     }
 }

@@ -2,7 +2,7 @@ namespace MinhDuc.Core;
 
 // F4 shows only a watermarked preview. A printable document requires a fresh,
 // numbered server issuance and uses its immutable payment snapshot throughout.
-public sealed class ReceiptText
+public sealed partial class ReceiptText
 {
     public string Heading { get; }
     public string Stamp { get; }

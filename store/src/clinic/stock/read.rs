@@ -96,12 +96,13 @@ impl Session<'_> {
              SELECT e.id,e.lot_id,e.drug_code,d.name,u.unit,l.lot_number,l.expires_on,d.kind,
                     e.delta,e.balance,d.document,d.actor_id,a.display_name AS actor,e.created_at,
                     d.source,d.received_on,d.pack_unit,d.pack_count,d.units_per_pack,
-                    d.reason,e.original_id,m.display_name AS approved_by
+                    d.reason,e.original_id,m.display_name AS approved_by,s.sale_id
              FROM v2.stock_entries e JOIN v2.stock_documents d ON d.id=e.document_id
              JOIN v2.stock_units u ON u.drug_code=e.drug_code
              JOIN v2.stock_lots l ON l.id=e.lot_id JOIN v2.users a ON a.id=d.actor_id
              LEFT JOIN v2.stock_approvals p ON p.document_id=d.id
              LEFT JOIN v2.users m ON m.id=p.manager_id
+             LEFT JOIN v2.stock_sale_issues s ON s.document_id=d.id
              WHERE ($1::text IS NULL OR e.drug_code=$1) AND ($2::text IS NULL OR l.lot_number=$2)
                AND ($3::date IS NULL OR (e.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date >= $3)
                AND ($4::date IS NULL OR (e.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date <= $4)

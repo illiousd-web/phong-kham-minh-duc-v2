@@ -213,14 +213,27 @@ impl Session<'_> {
             .confirmation(self.user.id, i.quantity, &plan)?
             .verify_slice(&token)
             .map_err(|_| Error::StockStale)?;
+        self.post_issue(&stock, i.quantity, &plan, &i.document)
+            .await
+    }
+
+    // Internal only. Both callers have verified the actor and the signed
+    // preview and use allocations from the locked stock, never client lots.
+    pub(super) async fn post_issue(
+        &self,
+        stock: &Stock,
+        quantity: i64,
+        plan: &[Allocation<'_>],
+        document: &str,
+    ) -> Result<(i64, String)> {
         let doc = self
             .document(
-                &stock,
+                stock,
                 Document {
-                    document: &i.document,
+                    document,
                     kind: "issue",
                     lot_id: None,
-                    delta: -i.quantity,
+                    delta: -quantity,
                     version: None,
                     original_id: None,
                     reason: None,
@@ -229,7 +242,7 @@ impl Session<'_> {
             )
             .await?;
         for line in plan {
-            self.append_stock(&stock, doc.0, line.lot, -line.quantity, None)
+            self.append_stock(stock, doc.0, line.lot, -line.quantity, None)
                 .await?;
         }
         // A unique document or an entry insert may itself have waited across
@@ -241,12 +254,15 @@ impl Session<'_> {
     }
 
     async fn reversal(&self, lot_id: i64, original: i64) -> Result<i64> {
+        // Checked both on request and approval. A K15 sale is never a
+        // reversible manual issue, even when its payment was refunded.
         let row = self
             .tx
             .query_opt(
                 "SELECT delta,original_id IS NOT NULL OR EXISTS
              (SELECT FROM v2.stock_entries WHERE original_id=$1)
-             FROM v2.stock_entries WHERE id=$1 AND lot_id=$2",
+             FROM v2.stock_entries e WHERE id=$1 AND lot_id=$2 AND NOT EXISTS
+             (SELECT FROM v2.stock_sale_issues s WHERE s.document_id=e.document_id)",
                 &[&original, &lot_id],
             )
             .await?

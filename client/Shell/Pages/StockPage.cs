@@ -232,6 +232,11 @@ internal sealed partial class StockPage : UserControl, IDisposable
         if (row.OriginalId is long id) detail.Children.Add(Label($"Đảo dòng gốc #{id}"));
         if (row.Reason is not null) detail.Children.Add(Label($"Lý do: {row.Reason}"));
         if (row.ApprovedBy is not null) detail.Children.Add(Label($"Quản lý duyệt: {row.ApprovedBy}"));
+        if (row.SaleId is long saleId)
+        {
+            detail.Children.Add(Label($"Phiếu bán thuốc #{saleId} · Xử lý trả thuốc riêng, không đảo xuất bán."));
+            return;
+        }
         if (!desk.Keeper || row.Kind == "reverse") return;
         detail.Children.Add(Click("Đề nghị đảo dòng", async () =>
         {

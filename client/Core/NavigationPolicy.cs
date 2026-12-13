@@ -1,6 +1,6 @@
 namespace MinhDuc.Core;
 
-public enum Screen { Reception, Queue, Exam, Prescription, Billing, Prices, Stock, Accounts, MyPassword }
+public enum Screen { Reception, Queue, Exam, Prescription, Billing, Prices, Stock, DrugSales, Accounts, MyPassword }
 public enum Shortcut { None, Reception, PrintPreview }
 
 /// <summary>Navigation only. The API makes all actual authorization decisions.</summary>
@@ -14,7 +14,7 @@ public static class NavigationPolicy
         Screen.Exam or Screen.Prescription => roles.Contains("doctor"),
         Screen.Billing => roles.Contains("reception") || roles.Contains("manager"),
         Screen.Prices => roles.Contains("reception") || roles.Contains("manager") || roles.Contains("doctor"),
-        Screen.Stock => roles.Any(r => r is "stockkeeper" or "manager" or "doctor" or "reception"),
+        Screen.Stock or Screen.DrugSales => roles.Any(r => r is "stockkeeper" or "manager" or "doctor" or "reception"),
         Screen.Accounts => roles.Contains("admin"),
         Screen.MyPassword => roles.Count > 0, // Any authenticated identity; not an admin operation.
         _ => false
@@ -23,7 +23,7 @@ public static class NavigationPolicy
     public static bool CanPrint(Screen screen, IReadOnlyCollection<string> roles) =>
         screen switch
         {
-            Screen.Billing => roles.Contains("reception"),
+            Screen.Billing or Screen.DrugSales => roles.Contains("reception"),
             Screen.Prices or Screen.Stock or Screen.Accounts or Screen.MyPassword => false,
             _ => Allows(screen, roles)
         };

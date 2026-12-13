@@ -101,7 +101,7 @@ impl Fixture {
             INSERT INTO v2.drug_ingredients VALUES
                 ('FAKE01',1,'Chất X','chat x'),('FAKE01',2,'Chất Y','chat y');
             INSERT INTO v2.prescriptions VALUES
-                (1,2,'[{"drug_code":"FAKE01","ingredients":["Chất X","Chất Y"],"quantity":1,"dosage":"Liều mẫu"}]');
+                (1,2,'[{"drug_code":"FAKE01","name":"Thuốc mẫu","strength":"Mức giả","catalog_revision":1,"ingredients":["Chất X","Chất Y"],"quantity":1,"dosage":"Liều mẫu"}]');
             INSERT INTO v2.audit_log(actor_id,action,patient_id,reviewed_patient_ids)
                 VALUES (1,'patient.create',1,ARRAY[2]::bigint[]);
             INSERT INTO v2.audit_log(actor_id,action,visit_id,prescription_id,rx_review)
@@ -114,6 +114,7 @@ impl Fixture {
             INSERT INTO v2.bills(visit_id,patient_id,patient_code,patient_name,exam_revision,price_version,version,total,actor_id)
                 SELECT 1,id,code,full_name,1,1,1,123,1 FROM v2.patients WHERE id=1;
             INSERT INTO v2.bill_items VALUES(1,1,'KHAM','Khám bệnh',123);
+            INSERT INTO v2.transfer_references VALUES ('k13backupgia','K13-BACKUP-GIA','service_payment',1);
             INSERT INTO v2.payments(visit_id,bill_id,amount,method,transaction_code,collector_id,collector_name)
                 VALUES(1,1,110,'transfer','K13-BACKUP-GIA',1,'Người thu giả');
             INSERT INTO v2.bill_adjustments(visit_id,bill_id,kind,actor_id,amount_before,amount_after,reason,method)
@@ -140,7 +141,7 @@ impl Fixture {
         ).await.unwrap().get(0);
         self.db
             .execute(
-                "INSERT INTO v2.user_roles VALUES (1,'stockkeeper'),($1,'manager')",
+                "INSERT INTO v2.user_roles VALUES (1,'stockkeeper'),(1,'reception'),($1,'manager')",
                 &[&manager],
             )
             .await
@@ -160,7 +161,7 @@ impl Fixture {
         let send = |token: &str, method: &str, path: &str, json: serde_json::Value| {
             let req = Request::builder()
                 .method(method)
-                .uri(format!("/api/v2/stock/{path}"))
+                .uri(format!("/api/v2/{path}"))
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .header("idempotency-key", key())
@@ -183,7 +184,7 @@ impl Fixture {
         send(
             &keeper_token,
             "POST",
-            "receive",
+            "stock/receive",
             json!({"drug_code":"FAKE01","catalog_revision":1,"unit":"viên",
           "lot_number":"K14-BACKUP-GIA","expires_on":"2099-01-01","received_on":"2026-01-01",
           "pack_unit":"hộp","pack_count":3,"units_per_pack":6,
@@ -193,42 +194,94 @@ impl Fixture {
         let plan = send(
             &keeper_token,
             "POST",
-            "preview",
+            "stock/preview",
             json!({"drug_code":"FAKE01","quantity":5}),
         )
         .await;
         send(
             &keeper_token,
             "POST",
-            "issue",
+            "stock/issue",
             json!({"drug_code":"FAKE01","quantity":5,
           "preview_token":plan["preview_token"],"document":"K14-BACKUP-GIA-XUAT"}),
         )
         .await;
-        let list = send(&keeper_token, "GET", "lots?drug_code=FAKE01", j.clone()).await;
+        let list = send(
+            &keeper_token,
+            "GET",
+            "stock/lots?drug_code=FAKE01",
+            j.clone(),
+        )
+        .await;
         let lot = &list["items"][0];
         assert_eq!(lot["balance"], 13);
         send(
             &keeper_token,
             "POST",
-            "request",
+            "stock/request",
             json!({"kind":"dispose","lot_id":lot["lot_id"],"version":lot["version"],
           "quantity":2,"document":"K14-BACKUP-GIA-HUY","reason":"Kiểm kê dữ liệu giả"}),
         )
         .await;
-        let q = send(&manager_token, "GET", "requests", j.clone()).await;
+        let q = send(&manager_token, "GET", "stock/requests", j.clone()).await;
         send(
             &manager_token,
             "POST",
-            "approve",
+            "stock/approve",
             json!({"request_id":q["items"][0]["request_id"]}),
         )
         .await;
-        let list = send(&keeper_token, "GET", "lots?drug_code=FAKE01", j.clone()).await;
+        let list = send(
+            &keeper_token,
+            "GET",
+            "stock/lots?drug_code=FAKE01",
+            j.clone(),
+        )
+        .await;
         let lot = &list["items"][0];
         assert_eq!(lot["balance"], 11);
-        send(&keeper_token,"POST","request",json!({"kind":"adjust","lot_id":lot["lot_id"],"version":lot["version"],
+        send(&keeper_token,"POST","stock/request",json!({"kind":"adjust","lot_id":lot["lot_id"],"version":lot["version"],
           "quantity":10,"document":"K14-BACKUP-GIA-DEM","reason":"Điều chỉnh dữ liệu giả chưa duyệt"})).await;
+        // K15: real purchase, return, stock-disposal and separate print
+        // issuances. Preserve both raw transfer references and their keys.
+        send(
+            &manager_token,
+            "POST",
+            "drug-sales/prices",
+            json!({"version":0,"items":[{"drug_code":"FAKE01","catalog_revision":1,"price":321}]}),
+        )
+        .await;
+        let pick = json!({"visit_id":1,"items":[{"drug_code":"FAKE01","quantity":1}]});
+        let offer = send(&keeper_token, "POST", "drug-sales/preview", pick).await;
+        let sale=send(&keeper_token,"POST","drug-sales/pay",json!({"visit_id":1,"items":[{"drug_code":"FAKE01","quantity":1}],
+          "preview_token":offer["preview_token"],"method":"transfer","transaction_code":" K15-BACKUP GIA BAN ","amount":321})).await;
+        send(
+            &keeper_token,
+            "POST",
+            "drug-sales/print",
+            json!({"sale_id":sale["sale_id"],"print_count":0,"refunded":0,"status":"paid"}),
+        )
+        .await;
+        let req=send(&keeper_token,"POST","drug-sales/request",json!({"sale_id":sale["sale_id"],
+          "items":[{"drug_code":"FAKE01","quantity":1,"returned":0}],"reason":"Trả thuốc dữ liệu giả"})).await;
+        let refund=send(&manager_token,"POST","drug-sales/approve",json!({"request_id":req["request_id"],
+          "reason":"Hoàn tiền dữ liệu giả","method":"transfer","transaction_code":"K15-BACKUP GIA HOAN"})).await;
+        send(
+            &keeper_token,
+            "POST",
+            "drug-sales/dispose",
+            json!({"refund_id":refund["refund_id"],"reason":"Xác nhận hủy dữ liệu giả"}),
+        )
+        .await;
+        send(
+            &keeper_token,
+            "POST",
+            "drug-sales/print",
+            json!({"sale_id":sale["sale_id"],"print_count":1,"refunded":321,"status":"returned"}),
+        )
+        .await;
+        let after = send(&keeper_token, "GET", "stock/lots?drug_code=FAKE01", j).await;
+        assert_eq!(after["items"][0]["balance"], 10);
         self.db
             .execute(
                 "DELETE FROM v2.sessions WHERE token_hash IN ($1,$2)",
@@ -262,6 +315,7 @@ impl Fixture {
             "service_prices",
             "bills",
             "bill_items",
+            "transfer_references",
             "payments",
             "bill_adjustments",
             "bill_prints",
@@ -270,6 +324,18 @@ impl Fixture {
             "stock_documents",
             "stock_entries",
             "stock_approvals",
+            "drug_price_books",
+            "drug_prices",
+            "drug_discounts",
+            "drug_sales",
+            "drug_return_requests",
+            "drug_refunds",
+            "drug_rejections",
+            "drug_cancellations",
+            "drug_prints",
+            "stock_sale_issues",
+            "stock_return_disposals",
+            "stock_disposal_acknowledgments",
             "audit_log",
         ] {
             hash.update(table);
@@ -288,6 +354,10 @@ impl Fixture {
             "stock_lots",
             "stock_documents",
             "stock_entries",
+            "drug_discounts",
+            "drug_sales",
+            "drug_return_requests",
+            "drug_refunds",
             "audit_log",
         ] {
             let sql = format!("SELECT last_value,is_called FROM v2.{table}_id_seq");
@@ -348,8 +418,9 @@ impl Cli {
         assert_eq!(
             out.status.success(),
             succeeds,
-            "{command} unexpected outcome: {}",
-            out.status
+            "{command} unexpected outcome: {} ({})",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stderr).into_owned()
     }

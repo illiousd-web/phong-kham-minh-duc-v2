@@ -92,11 +92,12 @@ impl Request {
         Ok(value)
     }
     fn payment(&self) -> Result<(&str, Option<String>)> {
-        let code = clean(self.transaction_code.as_deref().unwrap_or_default());
+        let code = self.transaction_code.as_deref().unwrap_or_default();
         match self.method.as_deref() {
-            Some("cash") if code.is_empty() => Ok(("cash", None)),
-            Some("transfer") if receipt_text(&code, 100) && self.amount != Some(0) => {
-                Ok(("transfer", Some(code)))
+            Some("cash") if code.trim().is_empty() => Ok(("cash", None)),
+            Some("transfer") if self.amount != Some(0) => {
+                crate::transfer::validate(code)?;
+                Ok(("transfer", Some(code.to_owned())))
             }
             Some("transfer" | "cash") => Err(Error::BillTransaction),
             _ => Err(Error::Field("method")),
@@ -400,6 +401,9 @@ impl Session<'_> {
             return Err(Error::BillFullAmount);
         }
         let (method, code) = r.payment()?;
+        if let Some(original) = &code {
+            crate::transfer::claim(&self.tx, original, "service_payment", id).await?;
+        }
         self.tx.execute("INSERT INTO v2.payments(visit_id,bill_id,amount,method,transaction_code,collector_id,collector_name)
             VALUES ($1,$2,$3,$4,$5,$6,$7)",&[&r.visit_id,&id,&due.dong(),&method,&code,&self.user.id,&self.user.display_name]).await?;
         self.tx.execute("INSERT INTO v2.audit_log(actor_id,action,visit_id,bill_id,amount_before,amount_after)
@@ -460,6 +464,9 @@ impl Session<'_> {
             }
             None => return Err(Error::BillLocked),
         };
+        if let Some(original) = &code {
+            crate::transfer::claim(&self.tx, original, "service_refund", id).await?;
+        }
         self.tx.execute("INSERT INTO v2.bill_adjustments(visit_id,bill_id,kind,actor_id,amount_before,amount_after,reason,method,transaction_code)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",&[&r.visit_id,&id,&kind,&self.user.id,&before.dong(),&after.dong(),&reason,&method,&code]).await?;
         self.tx.execute("INSERT INTO v2.audit_log(actor_id,action,visit_id,bill_id,amount_before,amount_after,billing_reason)

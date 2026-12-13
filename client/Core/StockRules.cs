@@ -19,7 +19,7 @@ public sealed record StockLot(long LotId, string DrugCode, string Name, string U
 public sealed record StockEntry(long Id, long LotId, string DrugCode, string Name, string Unit, string LotNumber,
     DateOnly ExpiresOn, string Kind, long Delta, [property: JsonRequired] long Balance, string Document,
     long ActorId, string Actor, DateTimeOffset CreatedAt, string? Source, string? PackUnit, long? PackCount,
-    long? UnitsPerPack, string? Reason, long? OriginalId, string? ApprovedBy, DateOnly? ReceivedOn);
+    long? UnitsPerPack, string? Reason, long? OriginalId, string? ApprovedBy, DateOnly? ReceivedOn, long? SaleId = null);
 
 public sealed record StockRequest(long RequestId, long LotId, string DrugCode, string Name, string Unit,
     string LotNumber, DateOnly ExpiresOn, string Kind, long Delta, [property: JsonRequired] long Balance,

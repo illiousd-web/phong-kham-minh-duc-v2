@@ -146,7 +146,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 })?;
         }
         Command::Migrate => {
-            store::migrate(&mut client).await.map_err(|e| e.message())?;
+            if let Err(error) = store::migrate(&mut client).await {
+                // Only the explicit local operator command can print these identifiers.
+                if let store::MigrationError::TransferCodes(report) = &error {
+                    eprintln!("{}", report.for_operator());
+                }
+                return Err(error.message().into());
+            }
             if store::version(&client).await.map_err(|e| e.message())? != store::LATEST {
                 return Err("Phiên bản CSDL không phù hợp".into());
             }
