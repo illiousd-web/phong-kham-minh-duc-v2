@@ -25,6 +25,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/015.sql"),
     include_str!("../migrations/016.sql"),
     include_str!("../migrations/017.sql"),
+    include_str!("../migrations/018.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -256,7 +257,7 @@ mod tests {
             (SELECT jsonb_agg(to_jsonb(c) ORDER BY action,id) FROM v2.audit_log c))";
         let before: serde_json::Value = a.query_one(existing, &[]).await.unwrap().get(0);
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
-        assert_eq!(version(&a).await.unwrap(), 17);
+        assert_eq!(version(&a).await.unwrap(), LATEST);
         assert_eq!(
             a.query_one(existing, &[])
                 .await

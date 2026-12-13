@@ -42,15 +42,22 @@ service AS (
     LEFT JOIN v2.payments x ON x.visit_id=r.visit_id AND x.paid_at<p.hi
     LEFT JOIN v2.bill_adjustments t ON t.visit_id=r.visit_id AND t.kind<>'discount' AND t.created_at<p.hi
 ),
--- CLS is charged per order, not per completed visit. Reconstruct only
--- payments known at the business-day cutoff. Neither a later payment nor
--- a visit status change may erase an outstanding amount from a prior day.
+-- CLS requests and rejections never post. Only an approval known at
+-- the cutoff changes a balance, on its decision day (not request day).
+cls_approved AS (
+    SELECT r.*,d.decided_at,d.decider_id
+    FROM v2.cls_adjustment_requests r JOIN v2.cls_adjustment_decisions d ON d.request_id=r.id
+    CROSS JOIN period p
+    WHERE d.decision='approve' AND d.decided_at<p.hi
+),
 cls_balance AS (
-    SELECT o.id,o.visit_id,o.total,o.created_at,o.actor_id,coalesce(sum(x.amount),0) AS received
+    -- All pre-payment adjustments strictly reduce the due amount (cancel
+    -- and no_charge reduce it to zero). Refunds never reopen an order.
+    SELECT o.*,coalesce(a.due,o.total) AS due
     FROM v2.cls_orders o CROSS JOIN period p
-    LEFT JOIN v2.cls_payments x ON x.order_id=o.id AND x.paid_at<p.hi
+    LEFT JOIN (SELECT order_id,min(after_amount) AS due FROM cls_approved
+               WHERE kind IN ('discount','cancel','no_charge') GROUP BY order_id) a ON a.order_id=o.id
     WHERE o.created_at<p.hi
-    GROUP BY o.id
 ),
 -- One row per event. Keep discount decisions (possibly superseded or never
 -- used) separate from the reduction actually applied to each paid receipt.
@@ -73,14 +80,23 @@ events(source,record_id,visit_id,kind,amount,method,transaction_code,booked_at,a
            NULL,NULL,NULL,NULL,false,b.valid
     FROM waiting w JOIN service b USING(visit_id)
     UNION ALL
-    SELECT 'cls',o.id,o.visit_id,'pending',(o.total-o.received)::bigint,NULL,NULL,
-           o.created_at,o.actor_id,NULL,NULL,NULL,NULL,false,o.received BETWEEN 0 AND o.total
-    FROM cls_balance o WHERE o.received<>o.total
+    SELECT 'cls',o.id,o.visit_id,'pending',o.due,NULL,NULL,
+           o.created_at,o.actor_id,NULL,NULL,NULL,NULL,false,o.due BETWEEN 1 AND o.total
+    FROM cls_balance o CROSS JOIN period p
+    WHERE o.due>0 AND NOT EXISTS (SELECT FROM v2.cls_payments x WHERE x.order_id=o.id AND x.paid_at<p.hi)
     UNION ALL
     SELECT 'cls',o.id,o.visit_id,'payment',x.amount,x.method,x.transaction_code,
-           x.paid_at,x.actor_id,x.id,NULL,NULL,0,false,x.amount BETWEEN 1 AND o.total
-    FROM v2.cls_payments x JOIN v2.cls_orders o ON o.id=x.order_id CROSS JOIN period p
+           x.paid_at,x.actor_id,x.id,NULL,NULL,o.total-x.amount,false,x.amount=o.due
+    FROM v2.cls_payments x JOIN cls_balance o ON o.id=x.order_id CROSS JOIN period p
     WHERE x.paid_at>=p.lo AND x.paid_at<p.hi
+    UNION ALL
+    SELECT 'cls',o.id,o.visit_id,a.kind,a.before_amount-a.after_amount,a.method,a.transaction_code,
+           a.decided_at,a.decider_id,a.id,a.reason,
+           CASE WHEN a.kind='refund' THEN (x.paid_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date END,
+           NULL,false,a.kind<>'refund' OR x.id IS NOT NULL
+    FROM cls_approved a JOIN cls_balance o ON o.id=a.order_id CROSS JOIN period p
+    LEFT JOIN v2.cls_payments x ON x.order_id=a.order_id AND x.paid_at<p.hi
+    WHERE a.decided_at>=p.lo
     UNION ALL
     SELECT 'drug',s.id,s.visit_id,'payment',s.total,s.method,s.transaction_code,
            s.paid_at,s.actor_id,NULL,NULL,NULL,s.discount,c.sale_id IS NOT NULL,true

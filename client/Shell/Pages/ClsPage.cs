@@ -106,9 +106,10 @@ internal sealed class ClsPage : UserControl, IDisposable
         }
     }
 
-    private static string Status(ClsOrder order) => order.VisitStatus == "cancelled" ? "Lượt đã hủy" :
-        (order.Performed ? "Đã thực hiện" : "Chưa thực hiện") + " · " +
-        (order.Remaining.Dong == 0 ? "Đã thu đủ" : order.Paid.Dong > 0 ? "Đã thu một phần" : "Chưa thu");
+    private static string Status(ClsOrder order) =>
+        (order.VisitStatus == "cancelled" ? "Lượt đã hủy · " : "") +
+        (order.Performed ? "Đã thực hiện" : "Chưa thực hiện") + " · " + order.StatusLabel +
+        (order.PendingAdjustment is { } pending ? $" · Chờ duyệt: {pending.Label}" : "");
 
     private void ResetDetail()
     {
@@ -137,40 +138,122 @@ internal sealed class ClsPage : UserControl, IDisposable
             desk.OrderAsync(items.SelectedIndex < 0 ? null : desk.Available[items.SelectedIndex], scope)), true));
     }
 
-    private void Select(ClsOrder order)
+    private void OrderHeading(ClsOrder order)
     {
         ResetDetail();
-        detail.Children.Add(Title($"Chỉ định #{order.Id} · {Status(order)}"));
+        detail.Children.Add(Title(Status(order)));
         detail.Children.Add(Text(order.Summary));
         detail.Children.Add(Text(order.Balance));
+    }
+
+    private void Select(ClsOrder order)
+    {
+        OrderHeading(order);
+        if (order.PendingAdjustment is { } pending)
+        {
+            detail.Children.Add(Text(pending.Details));
+            if (desk.CanDecide(order, false))
+            {
+                var why = ReasonField("Lý do quyết định (bắt buộc nếu từ chối)");
+                if (desk.CanDecide(order, true))
+                    detail.Children.Add(ActionButton("Duyệt đề nghị", () =>
+                        SubmitAsync(() => desk.DecideAsync(order, true, why.Text, scope)), true));
+                else detail.Children.Add(Text("Trạng thái đã thay đổi. Không thể duyệt đề nghị cũ."));
+                detail.Children.Add(ActionButton("Từ chối đề nghị", () =>
+                    SubmitAsync(() => desk.DecideAsync(order, false, why.Text, scope)), true));
+            }
+        }
         if (desk.CanPerform(order))
             detail.Children.Add(ActionButton("Ghi nhận đã thực hiện", () =>
                 SubmitAsync(() => desk.PerformAsync(order, scope)), true));
+
         if (desk.CanPay(order))
         {
-            var amount = new TextBox { Header = "Thu lần này (đồng)", MaxLength = 25,
-                PlaceholderText = "Một phần hoặc toàn bộ số còn lại" };
-            var method = new ComboBox { Header = "Phương thức", MinWidth = 180 };
-            method.Items.Add("Tiền mặt");
-            method.Items.Add("Chuyển khoản");
-            method.SelectedIndex = 0;
-            var code = new TextBox { Header = "Mã giao dịch chuyển khoản", MaxLength = 100, Visibility = Visibility.Collapsed };
-            Field("amount", amount);
-            detail.Children.Add(method);
-            Field("transaction_code", code);
-            var codeError = errors["transaction_code"];
-            method.SelectionChanged += (_, _) =>
+            detail.Children.Add(Title($"Thu đủ một lần · {order.Remaining}"));
+            if (order.PendingAdjustment is not null)
+                detail.Children.Add(Text("Đề nghị chờ duyệt chưa làm thay đổi số phải thu. Kiểm tra trước khi nhận tiền."));
+            var payment = Method(false);
+            detail.Children.Add(ActionButton("Kiểm tra khoản thu", () =>
             {
-                code.Visibility = method.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
-                code.Text = "";
-                code.ClearUndoRedoHistory();
-                codeError.Visibility = Visibility.Collapsed;
-            };
-            detail.Children.Add(ActionButton("Kiểm tra khoản thu", () => SubmitAsync(() =>
-                desk.PayAsync(order, amount.Text, method.SelectedIndex == 1 ? "transfer" : "cash", code.Text, scope)), true));
+                var (mode, code) = payment();
+                return SubmitAsync(() => desk.PayAsync(order, mode, code, scope));
+            }, true));
         }
+        foreach (var kind in new[] { "cancel", "no_charge", "discount", "refund" })
+        {
+            if (!desk.CanRequest(order, kind)) continue;
+            detail.Children.Add(ActionButton("Đề nghị: " + ClsAdjustment.KindLabel(kind),
+                () => { Request(order, kind); return Task.CompletedTask; }));
+        }
+        detail.Children.Add(ActionButton("Lịch sử điều chỉnh", async () =>
+        {
+            var history = await desk.HistoryAsync(order, scope);
+            if (scope.IsCancellationRequested) return;
+            OrderHeading(order);
+            Back(order);
+            detail.Children.Add(Title("Lịch sử điều chỉnh · tối đa 100 đề nghị mới nhất"));
+            if (history.Length == 0) detail.Children.Add(Text("Chưa có đề nghị."));
+            foreach (var entry in history) detail.Children.Add(Text(entry.Details));
+        }));
         if (desk.OrderingFor is not null)
             detail.Children.Add(ActionButton("Thêm chỉ định", () => { AddOrder(); return Task.CompletedTask; }));
+    }
+
+    private void Back(ClsOrder order) =>
+        detail.Children.Add(ActionButton("Quay lại chỉ định", () => { Select(order); return Task.CompletedTask; }));
+
+    private TextBox ReasonField(string title)
+    {
+        var why = new TextBox { Header = title, MaxLength = 500, TextWrapping = TextWrapping.Wrap };
+        Field("reason", why);
+        return why;
+    }
+
+    private Func<(string Method, string Code)> Method(bool refund)
+    {
+        var method = new ComboBox { Header = refund ? "Phương thức hoàn" : "Phương thức thu", MinWidth = 180 };
+        method.Items.Add("Tiền mặt");
+        method.Items.Add("Chuyển khoản");
+        method.SelectedIndex = 0;
+        var code = new TextBox
+        {
+            Header = refund ? "Mã giao dịch hoàn mới" : "Mã giao dịch chuyển khoản",
+            MaxLength = 100, Visibility = Visibility.Collapsed
+        };
+        detail.Children.Add(method);
+        Field("transaction_code", code);
+        var codeError = errors["transaction_code"];
+        method.SelectionChanged += (_, _) =>
+        {
+            code.Visibility = method.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            code.Text = "";
+            code.ClearUndoRedoHistory();
+            codeError.Visibility = Visibility.Collapsed;
+        };
+        return () => (method.SelectedIndex == 1 ? "transfer" : "cash", code.Text);
+    }
+
+    private void Request(ClsOrder order, string kind)
+    {
+        OrderHeading(order);
+        Back(order);
+        detail.Children.Add(Title("Đề nghị: " + ClsAdjustment.KindLabel(kind)));
+        detail.Children.Add(Text("Chỉ có hiệu lực sau khi quản lý duyệt. Không sửa giá gốc."));
+        var why = ReasonField("Lý do (bắt buộc)");
+        TextBox? amount = null;
+        if (kind is "discount" or "refund")
+        {
+            amount = new TextBox { Header = kind == "refund" ? "Số tiền hoàn (đồng)" : "Số tiền giảm (đồng)", MaxLength = 25 };
+            Field("amount", amount);
+            detail.Children.Add(Text(kind == "refund" ? "Chỉ hoàn một lần, kể cả khi hoàn một phần." :
+                "Số phải thu sau giảm phải lớn hơn 0. Muốn miễn toàn bộ, chọn Không thu."));
+        }
+        var method = kind == "refund" ? Method(true) : null;
+        detail.Children.Add(ActionButton("Gửi quản lý duyệt", () =>
+        {
+            var (mode, code) = method?.Invoke() ?? ("", "");
+            return SubmitAsync(() => desk.RequestAsync(order, kind, amount?.Text ?? "", why.Text, mode, code, scope));
+        }, true));
     }
 
     private async Task SubmitAsync(Func<Task<string?>> submit)

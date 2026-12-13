@@ -68,6 +68,22 @@ công nợ hoặc mở lại trong yêu cầu tổng quan không áp dụng cho 
   hàng trả và các chứng từ hủy kho. Đối chiếu số lượng theo lô và đơn
   vị nhỏ nhất.
 
+### Từ K18: quyết toán cận lâm sàng (CLS)
+
+- Đếm **khoản**, không đếm bệnh nhân: một lượt có thể có cả phiếu K13 và nhiều chỉ định CLS.
+  Dòng `source=cls` dùng `record_id` của chỉ định. Chờ thu cuối ngày là số phải thu
+  ở thời điểm đó, sau giảm đã duyệt. Không dùng bảng giá mới để tính lại.
+- Chỉ ghi sổ khi duyệt, theo ngày Việt Nam của quyết định. Yêu cầu đang chờ
+  hoặc bị từ chối không đổi số liệu. Hủy trước thu loại khoản chờ, **không**
+  trừ doanh thu hay tiền mặt. Không thu ghi số tiền được miễn. Giảm giá chỉ
+  tính vào tổng giảm khi nhận đủ tiền theo mức đã duyệt.
+- Mỗi chỉ định chỉ thu một lần. Khoản thu cộng vào doanh thu dịch vụ và
+  đúng phương thức. Khoản hoàn đã duyệt trừ doanh thu và phương thức hoàn
+  trong ngày duyệt, không mở lại khoản chờ và không sửa ngày thu đã chốt.
+  Đối chiếu riêng từng mã: `cls_payment` gắn ID lần thu, `cls_refund` gắn ID
+  yêu cầu hoàn được duyệt; `receipt_id` là ID chỉ định. Dùng quy trình
+  [điều chỉnh CLS](CHI_DINH_CLS_K18.md), không thay bằng chứng từ kế toán K16.
+
 ## Nâng cấp
 
 Sao lưu và diễn tập bằng đúng binary cũ tương thích schema 14 trước

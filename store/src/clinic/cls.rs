@@ -1,7 +1,45 @@
-//! K18. CLS uses a dedicated append-only receipt stream; K13 stays single-pay.
+//! K18. One immutable full collection per CLS order, with approved adjustments.
 use super::{Error, Permission, Result, Session, page, page_size, visits::VisitAction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+mod adjustments;
+pub use adjustments::{Adjustment, AdjustmentFilter, Decide};
+
+struct State {
+    paid: i64,
+    due: i64,
+    discounted: bool,
+    performed: bool,
+    status: String,
+    visit_status: String,
+}
+
+const STATE: &str = "
+ LEFT JOIN v2.cls_performed f ON f.order_id=o.id
+ LEFT JOIN v2.cls_payments pay ON pay.order_id=o.id
+ LEFT JOIN LATERAL (
+    SELECT r.kind,r.after_amount FROM v2.cls_adjustment_requests r
+    JOIN v2.cls_adjustment_decisions d ON d.request_id=r.id AND d.decision='approve'
+    WHERE r.order_id=o.id AND r.kind<>'refund' ORDER BY d.decided_at DESC,r.id DESC LIMIT 1
+ ) adjust ON true
+ LEFT JOIN LATERAL (
+    SELECT r.before_amount-r.after_amount AS amount FROM v2.cls_adjustment_requests r
+    JOIN v2.cls_adjustment_decisions d ON d.request_id=r.id AND d.decision='approve'
+    WHERE r.order_id=o.id AND r.kind='refund' LIMIT 1
+ ) refund ON true
+ CROSS JOIN LATERAL (SELECT coalesce(adjust.after_amount,o.total) AS due,
+    CASE WHEN adjust.kind='cancel' THEN 'cancelled' WHEN adjust.kind='no_charge' THEN 'no_charge'
+      WHEN refund.amount IS NOT NULL THEN 'refunded' WHEN pay.id IS NOT NULL THEN 'paid' ELSE 'open' END AS status
+ ) balance";
+
+fn check_method(method: &str, code: Option<&str>) -> Result<()> {
+    match (method, code) {
+        ("cash", None) => Ok(()),
+        ("transfer", Some(code)) => crate::transfer::validate(code),
+        ("cash" | "transfer", _) => Err(Error::BillTransaction),
+        _ => Err(Error::Field("method")),
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +80,8 @@ pub enum Command {
     Order(Order),
     Pay(Pay),
     Perform(Perform),
+    Request(Adjustment),
+    Decide(Decide),
 }
 impl Command {
     pub(super) fn policy(&self) -> (&'static str, Permission) {
@@ -49,6 +89,8 @@ impl Command {
             Self::Order(_) => ("cls.order", Permission::Examine),
             Self::Pay(_) => ("cls.pay", Permission::Reception),
             Self::Perform(_) => ("cls.perform", Permission::Examine),
+            Self::Request(_) => ("cls.adjustment.request", Permission::ClsRead),
+            Self::Decide(_) => ("cls.adjustment.decide", Permission::BillManage),
         }
     }
 }
@@ -91,22 +133,24 @@ impl Session<'_> {
                 .await?;
         }
         let limit = page_size(f.limit)?;
+        let sql=format!("SELECT jsonb_build_object('id',o.id,'visit_id',o.visit_id,'patient_code',p.code,
+               'patient_name',p.full_name,'code',o.code,'name',o.name,'total',o.total,
+               'paid',coalesce(pay.amount,0),'due',balance.due,'refunded',coalesce(refund.amount,0),
+               'remaining',CASE WHEN balance.status='open' THEN balance.due ELSE 0 END,
+               'performed',f.order_id IS NOT NULL,'status',balance.status,
+               'visit_status',v.status,'pending_adjustment',
+                 (SELECT jsonb_build_object('id',r.id,'kind',r.kind,'reason',r.reason,
+                   'before',r.before_amount,'after',r.after_amount,'method',r.method,
+                   'requested_at',r.requested_at,'requester_id',r.requester_id)
+                  FROM v2.cls_adjustment_requests r LEFT JOIN v2.cls_adjustment_decisions d ON d.request_id=r.id
+                  WHERE r.order_id=o.id AND d.request_id IS NULL ORDER BY r.id DESC LIMIT 1))
+             FROM v2.cls_orders o JOIN v2.visits v ON v.id=o.visit_id
+             JOIN v2.patients p ON p.id=v.patient_id {STATE}
+             WHERE ($1::bigint IS NULL OR o.visit_id=$1) AND o.id>$2
+             ORDER BY o.id LIMIT $3");
         let rows = self
             .tx
-            .query(
-                "SELECT jsonb_build_object('id',o.id,'visit_id',o.visit_id,'patient_code',p.code,
-               'patient_name',p.full_name,'code',o.code,'name',o.name,'total',o.total,
-               'paid',x.paid,'remaining',o.total-x.paid,'performed',f.order_id IS NOT NULL,
-               'visit_status',v.status)
-             FROM v2.cls_orders o JOIN v2.visits v ON v.id=o.visit_id
-             JOIN v2.patients p ON p.id=v.patient_id
-             LEFT JOIN v2.cls_performed f ON f.order_id=o.id
-             CROSS JOIN LATERAL (SELECT coalesce(sum(amount),0)::bigint paid
-               FROM v2.cls_payments WHERE order_id=o.id) x
-             WHERE ($1::bigint IS NULL OR o.visit_id=$1) AND o.id>$2
-             ORDER BY o.id LIMIT $3",
-                &[&f.visit_id, &f.after.unwrap_or(0), &(limit + 1)],
-            )
+            .query(&sql, &[&f.visit_id, &f.after.unwrap_or(0), &(limit + 1)])
             .await?;
         Ok(page(rows.iter().map(|r| r.get(0)).collect(), limit, "id"))
     }
@@ -116,6 +160,8 @@ impl Session<'_> {
             Command::Order(x) => self.order_cls(x).await,
             Command::Pay(x) => self.pay_cls(x).await,
             Command::Perform(x) => self.perform_cls(x).await,
+            Command::Request(x) => self.request_cls_adjustment(x).await,
+            Command::Decide(x) => self.decide_cls_adjustment(x).await,
         }
     }
 
@@ -173,6 +219,10 @@ impl Session<'_> {
         let visit = self.cls_order_visit(x.order_id).await?;
         self.checked_visit(visit, None, VisitAction::SaveDraft)
             .await?;
+        let state = self.cls_lock_state(x.order_id).await?;
+        if matches!(state.status.as_str(), "cancelled" | "refunded") {
+            return Err(Error::BillLocked);
+        }
         // S1: clinical performance is independent of collections.
         if self
             .tx
@@ -190,49 +240,59 @@ impl Session<'_> {
         Ok(json!({"id":x.order_id}))
     }
 
+    async fn cls_lock_visit(&self, id: i64) -> Result<()> {
+        self.tx
+            .query_one("SELECT id FROM v2.visits WHERE id=$1 FOR SHARE", &[&id])
+            .await?;
+        Ok(())
+    }
+
+    async fn cls_lock_state(&self, id: i64) -> Result<State> {
+        self.tx
+            .query_one(
+                "SELECT id FROM v2.cls_orders WHERE id=$1 FOR UPDATE",
+                &[&id],
+            )
+            .await?;
+        // Separate statement after taking the lock; waiters see newly
+        // committed approvals and payments under READ COMMITTED.
+        let sql = format!(
+            "SELECT coalesce(pay.amount,0),balance.due,balance.status,
+            o.total<>balance.due,f.order_id IS NOT NULL,v.status
+            FROM v2.cls_orders o JOIN v2.visits v ON v.id=o.visit_id {STATE} WHERE o.id=$1"
+        );
+        let r = self.tx.query_one(&sql, &[&id]).await?;
+        Ok(State {
+            paid: r.get(0),
+            due: r.get(1),
+            status: r.get(2),
+            discounted: r.get(3),
+            performed: r.get(4),
+            visit_status: r.get(5),
+        })
+    }
+
     async fn pay_cls(&self, x: Pay) -> Result<Value> {
         let visit = self.cls_order_visit(x.order_id).await?;
-        let status: String = self
-            .tx
-            .query_one(
-                "SELECT status FROM v2.visits WHERE id=$1 FOR SHARE",
-                &[&visit],
-            )
-            .await?
-            .get(0);
-        if status == "cancelled" {
-            return Err(Error::BillLocked);
-        }
-        let total: i64 = self
-            .tx
-            .query_one(
-                "SELECT total FROM v2.cls_orders WHERE id=$1 FOR UPDATE",
-                &[&x.order_id],
-            )
-            .await?
-            .get(0);
-        let paid: i64 = self
-            .tx
-            .query_one(
-                "SELECT coalesce(sum(amount),0)::bigint FROM v2.cls_payments WHERE order_id=$1",
-                &[&x.order_id],
-            )
-            .await?
-            .get(0);
-        let due = total.checked_sub(paid).ok_or(Error::BillAmount)?;
-        if x.expected_remaining != due {
+        self.cls_lock_visit(visit).await?;
+        let state = self.cls_lock_state(x.order_id).await?;
+        if state.status == "paid" || state.status == "refunded" {
             return Err(Error::Stale);
         }
-        if x.amount <= 0 || x.amount > due {
+        if state.status != "open" || state.visit_status == "cancelled" {
+            return Err(Error::BillLocked);
+        }
+        if x.expected_remaining != state.due {
+            return Err(Error::Stale);
+        }
+        if x.amount <= 0 {
             return Err(Error::BillAmount);
         }
-        let code = x.transaction_code.as_deref();
-        match (x.method.as_str(), code) {
-            ("cash", None) => {}
-            ("transfer", Some(code)) => crate::transfer::validate(code)?,
-            ("cash" | "transfer", _) => return Err(Error::BillTransaction),
-            _ => return Err(Error::Field("method")),
+        if x.amount != state.due {
+            return Err(Error::BillFullAmount);
         }
+        let code = x.transaction_code.as_deref();
+        check_method(&x.method, code)?;
         let id: i64 = self
             .tx
             .query_one(
@@ -246,6 +306,6 @@ impl Session<'_> {
             crate::transfer::claim(&self.tx, code, "cls_payment", id).await?;
         }
         self.log_clinic("cls.pay", None, Some(visit)).await?;
-        Ok(json!({"id":id,"order_id":x.order_id,"remaining":due-x.amount}))
+        Ok(json!({"id":id,"order_id":x.order_id,"remaining":0}))
     }
 }

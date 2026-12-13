@@ -1,35 +1,48 @@
-# K18 · Chỉ định cận lâm sàng và thu tiền
+# K18 · Chỉ định CLS, thu trọn và điều chỉnh có duyệt
 
-Base `82eaec85980af927fa426bf062fcec32e81b926d`. Dữ liệu thử GIẢ. Không nạp danh mục, người bệnh hay giá thật từ repo.
+Base `82eaec85980af927fa426bf062fcec32e81b926d`. Mọi ví dụ dữ liệu và giá dưới đây đều **GIẢ**. Không đưa dữ liệu bệnh nhân, danh mục thật, giá thật hay bí mật vào Git.
 
-## S1–S5 đã chốt
+## Chốt áp dụng
 
-| Mặc định | Hợp đồng K18 |
+| Chốt | Hợp đồng |
 | --- | --- |
-| S1 | Có thể ghi nhiều lần thu theo một chỉ định. Chỉ đồng nguyên dương, không thu vượt số còn lại; máy chủ tính tổng/đã thu/còn lại. Có thể ghi nhận thực hiện khi chưa thu hoặc mới thu một phần. Hai quầy cùng thu dựa trên dư nợ cũ chỉ một thao tác thắng. |
-| S2 | Lễ tân xem chỉ định thật và thu theo ID; không tạo chỉ định, thêm mã dịch vụ hay sửa tổng. Thu K13 không nhận mã dành riêng cho CLS. |
-| S3 | Bác sĩ gửi mã danh mục, không gửi giá. Máy chủ chụp tên, đơn giá và phiên bản bảng giá đang hiệu lực trong giao dịch tạo chỉ định. Đổi bảng giá không đổi chỉ định cũ. |
-| S4 | Chỉ bác sĩ đang phụ trách lượt `in_progress` được tạo chỉ định và ghi nhận thực hiện. Máy chủ kiểm vai trò, sở hữu lượt và khóa lượt. Bác sĩ khác hoặc bác sĩ đã chuyển lượt không có quyền. |
-| S5 | Không có cờ khẩn trong dữ liệu, API hay WinUI. API ghi từ chối trường lạ. |
+| S1 (đã sửa) | Mỗi chỉ định thu đúng một lần toàn bộ số phải thu sau duyệt giảm, không trả góp, không để lại dư nợ sau thu. Cùng lượt có thể thu nhiều lần, mỗi lần thu một chỉ định khác. Chưa thu vẫn ghi nhận thực hiện được. |
+| S2 | Lễ tân chỉ thu theo ID chỉ định đã có, không tạo chỉ định, thêm mã dịch vụ hoặc tự sửa giá. K13 không cho thêm mã giá dành riêng cho CLS vào phiếu dịch vụ thường. |
+| S3 | Máy chủ chụp mã, tên, giá và phiên bản bảng giá tại lúc chỉ định. Cập nhật bảng giá không đổi khoản cũ; giảm được duyệt ghi bản riêng, không sửa giá gốc. |
+| S4 | Chỉ bác sĩ đang phụ trách lượt `in_progress` được chỉ định. Máy chủ kiểm quyền; chuyển chủ lượt thì chủ cũ mất quyền. |
+| S5 | Chưa có cờ khẩn. API ghi từ chối trường lạ; WinUI không có mục đánh dấu khẩn. |
 
-## Danh mục và giá
+## Trạng thái và duyệt
 
-K18 sử dụng mã dùng chung CLS 7 chữ số đang hoạt động trong `clinical_index` (K17, QĐ1227). Quản lý cấu hình giá trong bảng giá dịch vụ K13 với mã **`CLS_<mã>`**. Ví dụ **GIẢ**: `CLS_9000001` tương ứng `9000001`; giá thử **100.000 đồng**, không phải giá thực tế. Không tự suy giá hoặc ánh xạ PL01/PL02. Bảng giá dùng giới hạn K13 hiện có: tối đa 30 mã trong một phiên bản, tính cả mã CLS. Mã thiếu giá, ngừng dùng hoặc sai danh mục không tạo được chỉ định. Một mã chỉ được chỉ định một lần trong cùng lượt. Tiền khám và các dịch vụ K13 không có tiền tố đó tiếp tục luồng cũ.
+- **Yêu cầu chưa duyệt hoặc bị từ chối không đổi số tiền, lượt thực hiện hay trạng thái chỉ định.** Lễ tân, quản lý hoặc bác sĩ có quyền đọc lượt hiện hành được lập yêu cầu kèm lý do. Mỗi chỉ định có tối đa một yêu cầu đang chờ. Quản lý duyệt hoặc từ chối bằng thao tác riêng (cùng người nếu họ có vai trò quản lý); từ chối phải ghi lý do. Máy chủ dùng khóa và kiểm lại trạng thái/số tiền trước khi duyệt.
+- **Hủy:** chỉ trước khi thu và chưa thực hiện; sau duyệt không thu, không thực hiện. Không trừ doanh thu vì chưa có khoản thu.
+- **Miễn thu:** chỉ trước khi thu, kể cả đã thực hiện; sau duyệt phải thu bằng 0, không tạo phiếu thu, vẫn được thực hiện nếu lượt còn hợp lệ.
+- **Giảm:** chỉ trước khi thu, tối đa một lần duyệt và số tiền mới phải dương; nếu giảm tới 0 dùng miễn thu. Hủy lượt khám chặn thu và giảm; hủy/miễn chỉ định vẫn có thể duyệt nếu đúng trạng thái. Thu trọn số mới trong một lần.
+- **Hoàn:** chỉ sau khi thu, có thể toàn bộ hoặc một phần của khoản đã thu, tối đa một quyết định hoàn cho chỉ định ở K18. Hoàn một phần không mở thêm khoản phải thu và không cho hoàn lần hai. Sau khi đã thu không dùng hủy/miễn/giảm. Hoàn không xóa lần thực hiện đã ghi trước đó và không cho ghi thực hiện mới sau hoàn. Hoàn có phương thức riêng; chuyển khoản phải có mã mới trong không gian mã duy nhất của K15.
+- Nếu thu hoặc thực hiện làm yêu cầu đang chờ không còn đúng điều kiện, duyệt bị chặn; quản lý có thể từ chối để đóng yêu cầu. Gửi lại cùng khóa/cùng nội dung trả kết quả cũ, không ghi lần hai; tạo lần thu khác khi đã thu hoặc khi số dư kỳ vọng thay đổi trả 409. Thu thiếu/thừa trả 422.
+- Yêu cầu và quyết định chỉ ghi thêm, liên kết người yêu cầu/người duyệt, thời gian, lý do và số trước/sau; sao lưu được. Không sửa hoặc xóa thanh toán gốc. K16 ghi thu/hoàn theo ngày thực hiện ghi nhận tại Việt Nam, phản ánh giảm đã dùng và miễn thu, giữ số dư tại cuối ngày và không sửa kỳ đã khóa.
 
-Migration 017 chạy thủ công, không seed. Nếu một bảng giá K13 trước K18 đã dùng tiền tố `CLS_`, migration dừng để quản lý đối chiếu và xử lý xung đột; không âm thầm đổi loại dịch vụ lịch sử. K10 bảo toàn ba bảng CLS và các mã chuyển khoản khi sao lưu/khôi phục bản cùng schema. Giữ gói K17 để khôi phục bản sao schema 16 trước khi nâng cấp; không dùng gói K18 phục hồi trực tiếp bản sao schema 16.
+## Danh mục, API và WinUI
 
-## API và WinUI
+Nguồn chỉ định là mã `clinical_index` 7 chữ số đang hoạt động (K17). Quản lý nhập giá vào bảng dịch vụ K13 với mã **`CLS_<mã>`**, ví dụ giả `CLS_9000001`. Giới hạn hiện tại 30 mục cả K13 và CLS trong một bản giá. Không tự suy giá hay ánh xạ PL01/PL02. Thiếu giá/mã ngừng dùng không chỉ định được. Cùng mã chỉ định một lần trong một lượt.
 
-Tuyến ở `/api/v2`, HTTPS. `Idempotency-Key` bắt buộc khi ghi; gửi lại đúng khóa/nội dung không tạo lần thứ hai, dùng lại khóa với nội dung khác bị từ chối. Phân trang theo `after`, `limit`, kết quả `{items,next}`.
+Mọi tuyến trong `/api/v2`, HTTPS. Mọi POST bắt buộc `Idempotency-Key` chuẩn repo.
 
-| Tuyến | Điều kiện/Giá trị |
+| Tuyến | Nội dung |
 | --- | --- |
-| `GET cls/available` | Bác sĩ tìm theo mã/tên trong danh mục đã có giá; `q` và `after` tùy chọn. |
-| `GET cls/orders` | Lễ tân/quản lý đọc; bác sĩ phải cung cấp `visit_id` mình đang phụ trách ở `registered`, `waiting` hoặc `in_progress`. Trả số tiền và trạng thái do máy chủ tính. |
-| `POST cls/orders` | `{visit_id,code}`. Bác sĩ hiện hành chỉ định, không nhận tiền hay ngưỡng do client truyền. |
-| `POST cls/payments` | `{order_id,expected_remaining,amount,method,transaction_code?}`. Lễ tân thu tiền mặt/chuyển khoản, chuyển khoản có mã duy nhất toàn hệ thống K15. Khi số còn phải thu đã đổi, trả 409 để tải lại. |
-| `POST cls/perform` | `{order_id}`. Bác sĩ chủ lượt ghi nhận một lần, không xét đã thu hay chưa. Không phải nhập hoặc duyệt kết quả xét nghiệm. |
+| `GET cls/available` | Bác sĩ tra danh mục có giá. |
+| `GET cls/orders` | Lễ tân/quản lý đọc. Bác sĩ cung cấp `visit_id` đang phụ trách. Số gốc `total`, số phải thu theo duyệt `due`, số đã thu gốc `paid`, số đã hoàn `refunded`, số còn phải thu `remaining` và trạng thái do máy chủ tính. |
+| `POST cls/orders` | Bác sĩ chủ lượt gửi `{visit_id,code}`. |
+| `POST cls/payments` | Lễ tân gửi `{order_id,expected_remaining,amount,method,transaction_code?}`. Máy chủ chỉ chấp nhận toàn bộ số còn phải thu. |
+| `POST cls/perform` | Bác sĩ chủ lượt `{order_id}`, không phụ thuộc tiền. |
+| `GET cls/adjustments?order_id=N` | Xem lịch sử yêu cầu/quyết định theo quyền đọc chỉ định, không trả mã ngân hàng thô. |
+| `POST cls/adjustments` | `{order_id,kind,reason,amount?,method?,transaction_code?}`. `kind`: `cancel`, `no_charge`, `discount`, `refund`. Giảm nhập khoản giảm; hoàn nhập khoản hoàn/phương thức và mã nếu chuyển khoản. |
+| `POST cls/adjustments/decide` | Chỉ quản lý: `{request_id,decision,reason?}`; `decision` là `approve` hoặc `reject`. |
 
-WinUI có mục Cận lâm sàng; bác sĩ chọn lượt theo mã lượt và tra dịch vụ có giá, lễ tân chỉ chọn chỉ định do máy chủ trả về để thu, quản lý xem. Không tự gửi lại sau lỗi. Thu mỗi lần vào quyết toán K16 theo ngày ghi nhận; dư phải thu là số tại cuối kỳ, không cộng dồn giữa các ngày. Ngày đã khóa từ chối giao dịch tài chính ghi ngược. Không đổi phiếu K13, K15 hay dữ liệu đã quyết toán.
+WinUI thu theo số còn phải thu, không nhập số tiền tùy ý; các thao tác nhạy cảm xác nhận với nút an toàn mặc định. Có lịch sử yêu cầu và màn duyệt/từ chối theo quyền; không tự gửi lại khi chưa biết kết quả.
 
-**Để sau:** hủy/hoàn/điều chỉnh chỉ định CLS, chỉ định lặp cùng mã, nút đánh dấu khẩn, thao tác kỹ thuật viên và nhập/duyệt kết quả, mẫu in CLS. Hủy lượt ngăn thu tiếp; khoản chưa xử lý không tự xóa khỏi sổ. Chưa nghiệm thu thao tác trên máy Windows 11 thật.
+## Nâng cấp và giới hạn
+
+Migration 017 và 018 chạy thủ công, không seed. Schema 18 chặn nâng cấp nếu phát hiện dữ liệu thu từng phần/nhiều khoản của bản thử schema 17; không tự ghép/xóa phiếu. Đối chiếu dữ liệu thử theo quy trình có kiểm soát trước khi nâng. K10 sao lưu và khôi phục bản cùng schema, giữ lịch sử và quyết toán. Dùng đúng executable tương thích để phục hồi bản schema cũ trước khi nâng; không dùng gói schema 18 khôi phục trực tiếp bản schema 16/17.
+
+Còn để sau: nhiều lần hoàn cho cùng chỉ định, chỉ định lặp cùng mã, chức năng kỹ thuật viên, nhập/duyệt kết quả, in phiếu CLS, nghiệm thu trên máy Windows 11 thật.

@@ -15,10 +15,29 @@ public sealed partial class ClinicApi
 [JsonNumberHandling(JsonNumberHandling.Strict)]
 public sealed record ClsOrder(long Id, long VisitId, string VisitStatus, string PatientCode, string PatientName,
     string Code, string Name, [property: JsonRequired] Money Total, [property: JsonRequired] Money Paid,
-    [property: JsonRequired] Money Remaining, [property: JsonRequired] bool Performed)
+    [property: JsonRequired] Money Due, [property: JsonRequired] Money Remaining,
+    [property: JsonRequired] Money Refunded, [property: JsonRequired] bool Performed,
+    string Status, ClsAdjustment? PendingAdjustment)
 {
     public string Summary => $"#{Id} · Lượt #{VisitId} · {PatientCode} · {PatientName}\n{Code} · {Name}";
-    public string Balance => $"Tổng {Total} · Đã thu {Paid} · Còn {Remaining}";
+    public string Balance => $"Giá gốc {Total} · Phải thu {Due} · Đã thu {Paid} · Đã hoàn {Refunded} · Còn {Remaining}";
+    public string StatusLabel => Status switch
+    {
+        "open" => "Chưa thu", "paid" => "Đã thu đủ", "cancelled" => "Đã hủy chỉ định",
+        "no_charge" => "Không thu", "refunded" => "Đã hoàn tiền", _ => throw new JsonException()
+    };
+
+    // No split collections. A refund never re-opens a paid order.
+    internal bool ValidBalance() => Total.Dong > 0 && Due.Dong <= Total.Dong && Paid.Dong <= Total.Dong &&
+        Refunded.Dong <= Paid.Dong && (Status switch
+        {
+            "open" => Due.Dong > 0 && Paid.Dong == 0 && Remaining == Due,
+            "paid" => Paid.Dong > 0 && Paid == Due && Refunded.Dong == 0 && Remaining.Dong == 0,
+            "refunded" => Refunded.Dong > 0 && Paid == Due && Remaining.Dong == 0,
+            "cancelled" or "no_charge" => Due.Dong == 0 && Paid.Dong == 0 && Remaining.Dong == 0,
+            _ => false
+        });
+
     public override string ToString() => nameof(ClsOrder);
 }
 
@@ -35,11 +54,13 @@ public sealed class ClsError(string message, string field = "") : Exception(mess
         ClinicProblem { Status: 401 or 403 } denied => new(denied.UserMessage),
         ClinicProblem { Problem.Code: "STALE_VERSION" } => new("Chỉ định đã thay đổi hoặc đã ghi nhận. Tải lại và kiểm tra số còn phải thu."),
         ClinicProblem { Problem.Code: "BILL_SERVICE_INVALID" } => new("Mã chỉ số hoặc bảng giá không còn hiệu lực. Tải lại danh sách."),
-        ClinicProblem { Problem.Code: "BILL_LOCKED" } => new("Không thể thu tiền cho lượt đã hủy."),
+        ClinicProblem { Problem.Code: "BILL_LOCKED" } => new("Trạng thái chỉ định hoặc khoản thu không cho phép thao tác này. Tải lại để kiểm tra."),
         ClinicProblem { Problem.Code: "SETTLEMENT_CLOSED" } => new("Ngày đã chốt. Không thể ghi thêm khoản thu."),
         ClinicProblem { Problem.Code: "TRANSFER_CODE_DUPLICATE" } => new("Mã chuyển khoản đã dùng. Đối chiếu lại giao dịch.", "transaction_code"),
         ClinicProblem { Problem.Code: "BILL_TRANSACTION_REQUIRED" } => new("Kiểm tra mã chuyển khoản.", "transaction_code"),
-        ClinicProblem { Problem.Code: "BILL_AMOUNT_INVALID" } => new("Số tiền phải lớn hơn 0 và không vượt số còn phải thu.", "amount"),
+        ClinicProblem { Problem.Code: "BILL_FULL_AMOUNT_REQUIRED" } => new("Chỉ được thu đủ một lần theo giá đã duyệt."),
+        ClinicProblem { Problem.Code: "BILL_REASON_REQUIRED" } => new("Nhập lý do hợp lệ.", "reason"),
+        ClinicProblem { Problem.Code: "BILL_AMOUNT_INVALID" } => new("Kiểm tra số tiền theo chỉ định.", "amount"),
         ClinicProblem { Status: 404 } => new("Không tìm thấy lượt hoặc chỉ định. Kiểm tra lại mã."),
         ClinicProblem problem => new($"Máy chủ từ chối yêu cầu (HTTP {problem.Status}). Kiểm tra lại trạng thái."),
         JsonException => new("Dữ liệu chỉ định không đầy đủ hoặc số tiền không khớp. Tải lại để kiểm tra."),
@@ -49,10 +70,10 @@ public sealed class ClsError(string message, string field = "") : Exception(mess
 
 // Each desk is bound to one visit filter and one page returned by the server.
 // No POST is retried. An uncertain result or stale balance requires a fresh read.
-public sealed class ClsDesk(ClinicApi api, Func<string, string, string, Task<bool>> confirm)
+public sealed partial class ClsDesk(ClinicApi api, Func<string, string, string, Task<bool>> confirm)
 {
     private int busy;
-    private long? activeVisit;
+    private long? activeVisit, ownedVisit;
     public string? OrderingFor { get; private set; }
     public IReadOnlyList<ClsOrder> Orders { get; private set; } = [];
     public IReadOnlyList<ServicePrice> Available { get; private set; } = [];
@@ -60,7 +81,8 @@ public sealed class ClsDesk(ClinicApi api, Func<string, string, string, Task<boo
     public bool NeedsReload { get; private set; } = true;
     public bool Doctor => api.User.Roles.Contains("doctor");
     public bool Reception => api.User.Roles.Contains("reception");
-    public bool CanListAll => Reception || api.User.Roles.Contains("manager");
+    public bool Manager => api.User.Roles.Contains("manager");
+    public bool CanListAll => Reception || Manager;
 
     public async Task LoadAsync(long? visitId, long? after, CancellationToken ct)
     {
@@ -69,7 +91,7 @@ public sealed class ClsDesk(ClinicApi api, Func<string, string, string, Task<boo
         {
             NeedsReload = true;
             OrderingFor = null;
-            activeVisit = Next = null;
+            ownedVisit = activeVisit = Next = null;
             Orders = [];
             Available = [];
             if (!CanListAll && !Doctor) throw Denied();
@@ -89,8 +111,8 @@ public sealed class ClsDesk(ClinicApi api, Func<string, string, string, Task<boo
                 if (row is null || row.Id <= previous || row.VisitId <= 0 || visitId.HasValue && row.VisitId != visitId ||
                     row.VisitStatus is not ("registered" or "waiting" or "in_progress" or "completed" or "cancelled") ||
                     string.IsNullOrWhiteSpace(row.PatientCode) || string.IsNullOrWhiteSpace(row.PatientName) ||
-                    !ValidCode(row.Code) || string.IsNullOrWhiteSpace(row.Name) || row.Total.Dong == 0 ||
-                    row.Paid.Dong > row.Total.Dong || row.Remaining.Dong != row.Total.Dong - row.Paid.Dong)
+                    !ValidCode(row.Code) || string.IsNullOrWhiteSpace(row.Name) || !row.ValidBalance() ||
+                    row.PendingAdjustment is { } pending && (!pending.Valid() || pending.Decision is not null))
                     throw new JsonException();
                 previous = row.Id;
             }
@@ -98,9 +120,10 @@ public sealed class ClsDesk(ClinicApi api, Func<string, string, string, Task<boo
             {
                 var visit = await api.VisitAsync(id, ct);
                 if (visit.Id != id || visit.PatientId <= 0) throw new JsonException();
-                if (!CanListAll && (visit.DoctorId != api.User.Id ||
-                    visit.Status is not ("registered" or "waiting" or "in_progress"))) throw Denied();
-                if (visit.DoctorId == api.User.Id && visit.Status == "in_progress")
+                if (visit.DoctorId == api.User.Id && visit.Status is "registered" or "waiting" or "in_progress")
+                    ownedVisit = id;
+                if (!CanListAll && ownedVisit is null) throw Denied();
+                if (ownedVisit == id && visit.Status == "in_progress")
                 {
                     var patient = await api.PatientAsync(visit.PatientId, ct);
                     if (patient.Id != visit.PatientId || string.IsNullOrWhiteSpace(patient.Code) ||
@@ -126,9 +149,10 @@ public sealed class ClsDesk(ClinicApi api, Func<string, string, string, Task<boo
 
     private static bool ValidCode(string? code) => code is { Length: 7 } && code.All(char.IsAsciiDigit);
     private bool Current(ClsOrder row) => !NeedsReload && Orders.Any(order => ReferenceEquals(order, row));
-    public bool CanPay(ClsOrder row) => Reception && Current(row) && row.VisitStatus != "cancelled" && row.Remaining.Dong > 0;
+    public bool CanPay(ClsOrder row) => Reception && Current(row) && row.VisitStatus != "cancelled" &&
+        row.Status == "open" && row.Remaining.Dong > 0;
     public bool CanPerform(ClsOrder row) => Doctor && Current(row) && activeVisit == row.VisitId &&
-        row.VisitStatus == "in_progress" && !row.Performed;
+        row.VisitStatus == "in_progress" && row.Status is not ("cancelled" or "refunded") && !row.Performed;
 
     public Task<string?> OrderAsync(ServicePrice? item, CancellationToken ct)
     {
@@ -157,26 +181,22 @@ public sealed class ClsDesk(ClinicApi api, Func<string, string, string, Task<boo
             });
     }
 
-    public Task<string?> PayAsync(ClsOrder row, string input, string method, string reference, CancellationToken ct)
+    public Task<string?> PayAsync(ClsOrder row, string method, string reference, CancellationToken ct)
     {
         if (!CanPay(row)) throw Denied();
-        Money amount;
-        try { amount = Money.Parse(input); }
-        catch (BillingError error) { throw new ClsError(error.Message, "amount"); }
-        if (amount.Dong <= 0 || amount.Dong > row.Remaining.Dong)
-            throw new ClsError($"Nhập số tiền lớn hơn 0 và không quá {row.Remaining}.", "amount");
-        string? code;
-        try { code = BillingRules.Transaction(method, reference); }
-        catch (BillingError error) { throw new ClsError(error.Message, "transaction_code"); }
-        var details = $"{row.Summary}\n{row.Balance}\nThu lần này: {amount} · {BillingRules.Method(method)}" +
-            (code is null ? "" : $"\nMã giao dịch: {code}") + "\nChỉ xác nhận sau khi đã nhận tiền.";
+        var amount = row.Remaining;
+        var code = Transaction(method, reference);
+        var details = $"{row.Summary}\n{row.Balance}\nThu đủ một lần: {amount} · {BillingRules.Method(method)}" +
+            (code is null ? "" : $"\nMã giao dịch: {code}") +
+            (row.PendingAdjustment is { } pending ? $"\nĐề nghị {pending.Label} #{pending.Id} chưa được duyệt, chưa làm thay đổi số phải thu." : "") +
+            "\nChỉ xác nhận sau khi đã nhận đủ tiền.";
         return SubmitAsync("Xác nhận thu cận lâm sàng?", details, "Xác nhận đã thu", async () =>
         {
             var ack = await api.ClsPostAsync<ClsPayment>("payments", new
             {
                 order_id = row.Id, expected_remaining = row.Remaining, amount, method, transaction_code = code
             }, ct);
-            if (ack.Id <= 0 || ack.OrderId != row.Id || ack.Remaining.Dong != row.Remaining.Dong - amount.Dong)
+            if (ack.Id <= 0 || ack.OrderId != row.Id || ack.Remaining.Dong != 0)
                 throw new JsonException();
             return $"Đã ghi khoản thu #{ack.Id} · Chỉ định #{row.Id} · Còn {ack.Remaining}.";
         });

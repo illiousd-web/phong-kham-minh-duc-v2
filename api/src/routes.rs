@@ -18,6 +18,9 @@ enum Endpoint {
     ClsOrder,
     ClsPay,
     ClsPerform,
+    ClsAdjustments,
+    ClsRequest,
+    ClsDecide,
     SettlementDay,
     SettlementReports,
     AssignCashier,
@@ -115,7 +118,8 @@ impl Endpoint {
         match self {
             CatalogList | CatalogVersions => Access::Required(CatalogRead),
             ClsAvailable | ClsOrder | ClsPerform => Access::Required(Examine),
-            ClsOrders => Access::Required(ClsRead),
+            ClsOrders | ClsAdjustments | ClsRequest => Access::Required(ClsRead),
+            ClsDecide => Access::Required(BillManage),
             ClsPay => Access::Required(Reception),
             SettlementDay | MatchTransfer => Access::Required(BillRead),
             Handover => Access::Required(Reception),
@@ -210,6 +214,9 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::POST, "cls/orders", ClsOrder),
     (MethodFilter::POST, "cls/payments", ClsPay),
     (MethodFilter::POST, "cls/perform", ClsPerform),
+    (MethodFilter::GET, "cls/adjustments", ClsAdjustments),
+    (MethodFilter::POST, "cls/adjustments", ClsRequest),
+    (MethodFilter::POST, "cls/adjustments/decide", ClsDecide),
     (MethodFilter::GET, "icd", Icd),
     (MethodFilter::GET, "drugs", Drugs),
     (MethodFilter::GET, "prescriptions", PrescriptionRead),
@@ -830,6 +837,8 @@ async fn dispatch(
             | ClsOrder
             | ClsPay
             | ClsPerform
+            | ClsRequest
+            | ClsDecide
     ) {
         client
             .batch_execute("SET default_transaction_isolation TO 'read committed'")
@@ -1021,12 +1030,15 @@ async fn perform(
         CatalogVersions => return session.catalog_versions(query(uri)?).await,
         ClsAvailable => return session.cls_available(query(uri)?).await,
         ClsOrders => return session.cls_orders(query(uri)?).await,
-        ClsOrder | ClsPay | ClsPerform => {
+        ClsAdjustments => return session.cls_adjustments(query(uri)?).await,
+        ClsOrder | ClsPay | ClsPerform | ClsRequest | ClsDecide => {
             use store::clinic::cls::Command;
             let command = match op {
                 ClsOrder => Command::Order(parse(body)?),
                 ClsPay => Command::Pay(parse(body)?),
                 ClsPerform => Command::Perform(parse(body)?),
+                ClsRequest => Command::Request(parse(body)?),
+                ClsDecide => Command::Decide(parse(body)?),
                 _ => unreachable!(),
             };
             return session
@@ -1282,6 +1294,8 @@ fn every_route_has_an_explicit_policy() {
             "cls/orders" if method == MethodFilter::GET => Access::Required(Permission::ClsRead),
             "cls/available" | "cls/orders" | "cls/perform" => Access::Required(Permission::Examine),
             "cls/payments" => Access::Required(Permission::Reception),
+            "cls/adjustments" => Access::Required(Permission::ClsRead),
+            "cls/adjustments/decide" => Access::Required(Permission::BillManage),
             "icd" | "drugs" | "prescriptions" | "exams" | "exams/finish" | "exams/corrections" => {
                 Access::Required(Permission::Examine)
             }
@@ -1351,7 +1365,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 93);
+    assert_eq!(keys.len(), 96);
 }
 
 #[tokio::test]
