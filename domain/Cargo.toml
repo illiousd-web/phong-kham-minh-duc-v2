@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 unicode-normalization = "0.1"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 serde = { version = "1", features = ["derive"] }
 time = { version = "0.3", features = ["parsing", "macros"] }
 

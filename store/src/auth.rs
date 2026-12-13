@@ -27,6 +27,17 @@ pub enum Error {
     KeyRequired,
     KeyConflict,
     AllergyDetails,
+    RxExamRequired,
+    RxLine {
+        line: usize,
+        field: &'static str,
+        code: &'static str,
+    },
+    RxOverrideReason,
+    RxAllergy {
+        outcome: &'static str,
+        warning: serde_json::Value,
+    },
     Conflict,
     Login,
     NotImplemented,
@@ -298,10 +309,11 @@ impl<'a> Session<'a> {
         let digest = Sha256::digest(token.as_bytes()).to_vec();
         let tx = client.transaction().await?;
         // Re-read with a fresh snapshot after waiting for identity review
-        // or for the receiving doctor's lock during a handoff.
+        // or for the receiving doctor's lock during a handoff, or after
+        // serializing a prescription with an allergy update.
         if matches!(
             permission,
-            Permission::Reception | Permission::TransferVisit
+            Permission::Reception | Permission::TransferVisit | Permission::Examine
         ) {
             tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .await?;

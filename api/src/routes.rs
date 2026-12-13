@@ -44,6 +44,9 @@ enum Endpoint {
     ExamSave,
     ExamFinish,
     ExamCorrect,
+    Drugs,
+    PrescriptionRead,
+    PrescriptionSave,
 }
 use Endpoint::*;
 
@@ -69,15 +72,17 @@ impl Endpoint {
             VisitTransfer => Access::Required(TransferVisit),
             PatientCreate | PatientEdit | VisitRegister | QueueEnter => Access::Required(Reception),
             AllergyRead | AllergyAppend => Access::Required(Clinical),
-            Icd | ExamRead | ExamSave | ExamFinish | ExamCorrect | QueueProgress => {
-                Access::Required(Examine)
-            }
+            Icd | ExamRead | ExamSave | ExamFinish | ExamCorrect | QueueProgress | Drugs
+            | PrescriptionRead | PrescriptionSave => Access::Required(Examine),
         }
     }
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::GET, "icd", Icd),
+    (MethodFilter::GET, "drugs", Drugs),
+    (MethodFilter::GET, "prescriptions", PrescriptionRead),
+    (MethodFilter::PATCH, "prescriptions", PrescriptionSave),
     (MethodFilter::GET, "exams", ExamRead),
     (MethodFilter::PATCH, "exams", ExamSave),
     (MethodFilter::POST, "exams/finish", ExamFinish),
@@ -187,6 +192,36 @@ fn failure(e: Error) -> Response {
             "khong_phai_chu_luot",
             "Bạn không phải bác sĩ phụ trách lượt khám này",
         ),
+        RxExamRequired => (
+            StatusCode::CONFLICT,
+            "RX_EXAM_REQUIRED",
+            "Lưu nháp phiếu khám trước khi kê đơn",
+        ),
+        RxLine { code, .. } => (
+            StatusCode::BAD_REQUEST,
+            code,
+            match code {
+                "RX_DRUG_NOT_FOUND" => "Thuốc không có trong danh mục",
+                "RX_DUPLICATE_DRUG" => "Không được lặp thuốc trong cùng một đơn",
+                _ => "Nhập liều dùng và số lượng hợp lệ cho dòng thuốc",
+            },
+        ),
+        RxOverrideReason => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "RX_OVERRIDE_REASON",
+            "Cần nhập lý do xác nhận lưu vượt cảnh báo dị ứng",
+        ),
+        RxAllergy { outcome, .. } => (
+            StatusCode::CONFLICT,
+            outcome,
+            match outcome {
+                "RX_ALLERGY_UNKNOWN" => "Dị ứng chưa xác định. Chưa lưu đơn thuốc",
+                "RX_ALLERGY_MATCH" => {
+                    "Đơn có thuốc hoặc hoạt chất trùng thông tin dị ứng. Chưa lưu đơn"
+                }
+                _ => "Xác nhận không còn hiệu lực. Kiểm tra lại đơn và thông tin dị ứng",
+            },
+        ),
         MissingCancelReason => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "CANCEL_REASON",
@@ -267,6 +302,18 @@ fn failure(e: Error) -> Response {
     let mut body = json!({"code":code,"status":status.as_u16(),"message":message});
     match e {
         Field(field) => body["field"] = json!(field),
+        RxOverrideReason => body["field"] = json!("override_reason"),
+        RxLine { line, field, .. } => {
+            body["line"] = json!(line);
+            body["field"] = json!(field);
+        }
+        RxAllergy { warning, .. } => {
+            body["allergy_state"] = warning["allergy_state"].clone();
+            body["allergy"] = warning["allergy"].clone();
+            body["review_items"] = warning["review_items"].clone();
+            body["blocking_lines"] = warning["blocking_lines"].clone();
+            body["confirmation_token"] = warning["confirmation_token"].clone();
+        }
         MissingTransferReason => body["field"] = json!("reason"),
         ActiveVisit(visit) => body["active_visit"] = visit,
         DuplicatePatients {
@@ -461,6 +508,19 @@ fn query<T: DeserializeOwned>(uri: &Uri) -> Result<T> {
         .map_err(|_| Error::Invalid)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrugFilter {
+    q: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrescriptionFilter {
+    visit_id: i64,
+}
+
 async fn perform(
     session: &Session<'_>,
     op: Endpoint,
@@ -517,6 +577,16 @@ async fn perform(
                 .icd(p.q.as_deref(), p.parent.as_deref(), p.after.as_deref())
                 .await;
         }
+        Drugs => {
+            let p: DrugFilter = query(uri)?;
+            return session.drugs(p.q.as_deref(), p.after.as_deref()).await;
+        }
+        PrescriptionRead => {
+            return session
+                .read_prescription(query::<PrescriptionFilter>(uri)?.visit_id)
+                .await;
+        }
+        PrescriptionSave => return session.save_prescription(parse(body)?).await,
         ExamRead => {
             let p: ExamFilter = query(uri)?;
             return session.read_exam(p.visit_id, p.revision).await;
@@ -606,7 +676,7 @@ fn every_route_has_an_explicit_policy() {
     for &(method, path, op) in ROUTES {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
-            "icd" | "exams" | "exams/finish" | "exams/corrections" => {
+            "icd" | "drugs" | "prescriptions" | "exams" | "exams/finish" | "exams/corrections" => {
                 Access::Required(Permission::Examine)
             }
             "health" | "login" => Access::Public,
@@ -630,7 +700,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 33);
+    assert_eq!(keys.len(), 36);
 }
 
 #[tokio::test]

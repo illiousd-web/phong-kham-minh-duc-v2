@@ -468,6 +468,7 @@ dependencies = [
  "serde",
  "time",
  "unicode-normalization",
+ "unicode-properties",
 ]
 
 [[package]]

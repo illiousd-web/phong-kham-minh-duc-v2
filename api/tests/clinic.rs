@@ -709,3 +709,6 @@ mod exam;
 
 #[path = "clinic/visit_permissions.rs"]
 mod visit_permissions;
+
+#[path = "clinic/prescriptions.rs"]
+mod prescriptions;

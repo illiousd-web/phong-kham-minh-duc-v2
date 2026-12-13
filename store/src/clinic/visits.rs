@@ -30,6 +30,8 @@ pub(super) enum VisitAction {
     FinishExam,
     Correct,
     ReadExam,
+    RxRead,
+    RxSave,
     Cancel,
     Transfer,
 }
@@ -63,10 +65,14 @@ impl Session<'_> {
             Start => Err(not_owner()),
             QueueFinish if !can_move("completed") => Err(Error::WrongTransition),
             ReadExam if !owns => Err(Error::Forbidden),
-            QueueFinish | SaveDraft | FinishExam | Correct if !owns => Err(not_owner()),
-            SaveDraft | FinishExam if state != Some("in_progress") => Err(Error::ExamLocked),
+            QueueFinish | SaveDraft | FinishExam | Correct | RxRead | RxSave if !owns => {
+                Err(not_owner())
+            }
+            SaveDraft | FinishExam | RxSave if state != Some("in_progress") => {
+                Err(Error::ExamLocked)
+            }
             Correct if state != Some("completed") => Err(Error::ExamLocked),
-            QueueFinish | SaveDraft | FinishExam | Correct | ReadExam => Ok(()),
+            QueueFinish | SaveDraft | FinishExam | Correct | ReadExam | RxRead | RxSave => Ok(()),
             Cancel if !can_move("cancelled") => Err(Error::WrongTransition),
             Cancel if state == Some("waiting") && (owns || manager || reception) => Ok(()),
             Cancel if state == Some("in_progress") && (owns || manager) => Ok(()),
