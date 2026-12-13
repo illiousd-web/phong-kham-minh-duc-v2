@@ -86,14 +86,14 @@ var k5Cases = new (string Name, Func<Task> Run)[]
     ("Source guard: no session persistence/logging or TLS bypass hooks", Sync(VerifyNoPersistence)),
 };
 
-var cases = k5Cases.Concat(K6Cases.All()).ToArray();
+var cases = k5Cases.Concat(K6Cases.All()).Concat(K7Cases.All()).ToArray();
 var failures = 0;
 foreach (var (name, run) in cases)
 {
     try { await run(); Console.WriteLine("PASS " + name); }
     catch (Exception e) { failures++; Console.Error.WriteLine($"FAIL {name}: {e.GetType().Name}: {e.Message}"); }
 }
-Console.WriteLine($"Client K5/K6: {cases.Length - failures}/{cases.Length} passed");
+Console.WriteLine($"Client K5/K6/K7: {cases.Length - failures}/{cases.Length} passed");
 return failures == 0 ? 0 : 1;
 
 static Func<Task> Sync(Action action) => () => { action(); return Task.CompletedTask; };
@@ -158,7 +158,8 @@ static void VerifyShell()
     var banner = clinical.Descendants().Single(n => (string?)n.Attribute(x + "Name") == "AllergyBanner");
     Check(banner.Parent!.Elements().Any(n => n.Name.LocalName == "ScrollViewer"), "pinned sibling, outside scroll");
     var shellCode = File.ReadAllText("client/Shell/MainWindow.xaml.cs");
-    Check(shellCode.Contains("Screen.Exam or Screen.Prescription => new ClinicalPlaceholder") &&
+    Check(shellCode.Contains("Screen.Prescription => new ClinicalPlaceholder") &&
+          shellCode.Contains("new ExamPage(") &&
           shellCode.Contains("VirtualKey.F2, 2") && shellCode.Contains("VirtualKey.F4, 4") &&
           shellCode.Contains("Xem trước khi in"), "page-scoped banner and wired keys");
     Check(shellCode.Contains("TitleLogo.Source = LoginLogo.Source = logo;"), "shared logo source");
