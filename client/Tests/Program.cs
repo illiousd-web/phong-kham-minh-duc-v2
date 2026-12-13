@@ -16,15 +16,16 @@ var k5Cases = new (string Name, Func<Task> Run)[]
         {
             ["reception"] = [Screen.Reception, Screen.Queue], ["doctor"] = [Screen.Queue, Screen.Exam, Screen.Prescription],
             ["nurse"] = [Screen.Queue], ["lab"] = [], ["pharmacy"] = [], ["cashier"] = [],
-            ["manager"] = [Screen.Queue], ["admin"] = [], ["ksk"] = []
+            ["manager"] = [Screen.Queue], ["admin"] = [Screen.Accounts], ["ksk"] = []
         };
         foreach (var (role, allowed) in expected)
-            Check(screens.Where(s => NavigationPolicy.Allows(s, [role])).SequenceEqual(allowed), role);
+            Check(screens.Where(s => NavigationPolicy.Allows(s, [role])).SequenceEqual(allowed.Append(Screen.MyPassword)), role);
     })),
     ("Composite and unrecognized roles", Sync(() =>
     {
         Check(screens.All(s => NavigationPolicy.Allows(s, ["reception", "doctor", "admin"])), "combined");
-        Check(screens.All(s => !NavigationPolicy.Allows(s, ["Doctor", "unknown"])), "deny by default");
+        Check(screens.Where(s => NavigationPolicy.Allows(s, ["Doctor", "unknown"])).SequenceEqual([Screen.MyPassword]),
+            "unrecognized role: session password only");
     })),
     ("F2 reception; F4 Print Preview only after sign-in, on an allowed screen", Sync(() =>
     {
@@ -83,17 +84,18 @@ var k5Cases = new (string Name, Func<Task> Run)[]
         Check(TokenBuffer(session) is null && session.User is null, "invalid session was not published");
     }),
     ("Shell contract: clinical sticky only, 36-DIP rows, shortcuts, same logo", Sync(VerifyShell)),
+    ("K11: safe confirmations, secret inputs and cleanup on navigation", Sync(K11UiCases.Run)),
     ("Source guard: no session persistence/logging or TLS bypass hooks", Sync(VerifyNoPersistence)),
 };
 
-var cases = k5Cases.Concat(K6Cases.All()).Concat(K7Cases.All()).Concat(K9Cases.All()).ToArray();
+var cases = k5Cases.Concat(K6Cases.All()).Concat(K7Cases.All()).Concat(K9Cases.All()).Concat(K11Cases.All()).ToArray();
 var failures = 0;
 foreach (var (name, run) in cases)
 {
     try { await run(); Console.WriteLine("PASS " + name); }
     catch (Exception e) { failures++; Console.Error.WriteLine($"FAIL {name}: {e.GetType().Name}: {e.Message}"); }
 }
-Console.WriteLine($"Client K5/K6/K7/K9: {cases.Length - failures}/{cases.Length} passed");
+Console.WriteLine($"Client K5/K6/K7/K9/K11: {cases.Length - failures}/{cases.Length} passed");
 return failures == 0 ? 0 : 1;
 
 static Func<Task> Sync(Action action) => () => { action(); return Task.CompletedTask; };

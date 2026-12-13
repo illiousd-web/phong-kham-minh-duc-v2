@@ -1,6 +1,6 @@
 namespace MinhDuc.Core;
 
-public enum Screen { Reception, Queue, Exam, Prescription }
+public enum Screen { Reception, Queue, Exam, Prescription, Accounts, MyPassword }
 public enum Shortcut { None, Reception, PrintPreview }
 
 /// <summary>Navigation only. The API makes all actual authorization decisions.</summary>
@@ -12,8 +12,13 @@ public static class NavigationPolicy
         Screen.Queue => roles.Contains("reception") || roles.Contains("doctor") || roles.Contains("nurse") || roles.Contains("manager"),
         // Prescription is in the physician's clinical workflow, not a pharmacy module.
         Screen.Exam or Screen.Prescription => roles.Contains("doctor"),
+        Screen.Accounts => roles.Contains("admin"),
+        Screen.MyPassword => roles.Count > 0, // Any authenticated identity; not an admin operation.
         _ => false
     };
+
+    public static bool CanPrint(Screen screen, IReadOnlyCollection<string> roles) =>
+        screen is not (Screen.Accounts or Screen.MyPassword) && Allows(screen, roles);
 
     public static Shortcut Resolve(bool signedIn, IReadOnlyCollection<string> roles, Screen? screen, int key)
     {
@@ -21,7 +26,7 @@ public static class NavigationPolicy
         return key switch
         {
             2 when Allows(Screen.Reception, roles) => Shortcut.Reception,
-            4 when screen is Screen current && Allows(current, roles) => Shortcut.PrintPreview,
+            4 when screen is Screen current && CanPrint(current, roles) => Shortcut.PrintPreview,
             _ => Shortcut.None
         };
     }
