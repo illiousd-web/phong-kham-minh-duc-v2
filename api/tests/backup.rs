@@ -108,6 +108,23 @@ impl Fixture {
                 SELECT 1,'rx.review',1,1,jsonb_build_object('result','NO_AUTOMATIC_MATCH',
                     'allergy',jsonb_build_object('state','present','id',1,'details',E'Chất mẫu\nA'),
                     'prescription_version',version,'review_items',items) FROM v2.prescriptions;
+            -- K13 ledger fixture: only fabricated service prices and codes.
+            INSERT INTO v2.price_books(version,created_by) VALUES (1,1),(2,1);
+            INSERT INTO v2.service_prices VALUES (1,'KHAM','Khám bệnh',123),(2,'KHAM','Khám bệnh',456);
+            INSERT INTO v2.bills(visit_id,patient_id,patient_code,patient_name,exam_revision,price_version,version,total,actor_id)
+                SELECT 1,id,code,full_name,1,1,1,123,1 FROM v2.patients WHERE id=1;
+            INSERT INTO v2.bill_items VALUES(1,1,'KHAM','Khám bệnh',123);
+            INSERT INTO v2.payments(visit_id,bill_id,amount,method,transaction_code,collector_id,collector_name)
+                VALUES(1,1,110,'transfer','K13-BACKUP-GIA',1,'Người thu giả');
+            INSERT INTO v2.bill_adjustments(visit_id,bill_id,kind,actor_id,amount_before,amount_after,reason,method)
+                VALUES (1,1,'discount',1,123,110,'Giảm giả',NULL),(1,1,'refund',1,110,10,'Hoàn giả','cash');
+            INSERT INTO v2.bill_prints(visit_id,bill_id,print_number,actor_id,status)
+                VALUES (1,1,1,1,'paid'),(1,1,2,1,'refunded');
+            INSERT INTO v2.audit_log(actor_id,action,visit_id,bill_id,amount_before,amount_after,billing_reason)
+                VALUES (1,'billing.refund',1,1,110,10,'Hoàn giả');
+            INSERT INTO v2.audit_log(actor_id,action,visit_id,bill_id,print_number)
+                VALUES (1,'billing.reprint',1,1,2);
+            SELECT setval('v2.bills_id_seq',89,false);
             SELECT setval('v2.patients_id_seq',77,false);
         "#).await.unwrap();
     }
@@ -132,6 +149,13 @@ impl Fixture {
             "drugs",
             "drug_ingredients",
             "prescriptions",
+            "price_books",
+            "service_prices",
+            "bills",
+            "bill_items",
+            "payments",
+            "bill_adjustments",
+            "bill_prints",
             "audit_log",
         ] {
             hash.update(table);
@@ -146,6 +170,7 @@ impl Fixture {
             "patients",
             "visits",
             "allergy_history",
+            "bills",
             "audit_log",
         ] {
             let sql = format!("SELECT last_value,is_called FROM v2.{table}_id_seq");

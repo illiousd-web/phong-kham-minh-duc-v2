@@ -15,6 +15,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/007.sql"),
     include_str!("../migrations/008.sql"),
     include_str!("../migrations/009.sql"),
+    include_str!("../migrations/010.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -191,7 +192,45 @@ mod tests {
         )
         .await
         .unwrap();
+        apply(&mut a, &STEPS[..9]).await.unwrap();
+        a.batch_execute(
+            "INSERT INTO v2.visits(patient_id,status,queue_number) VALUES
+               (2,'completed',2),(2,'waiting',3);",
+        )
+        .await
+        .unwrap();
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
+        // Do not collect twice for historical completions. Active visits
+        // through the cutover are eligible when they complete in K13.
+        assert!(
+            a.query_one(
+                "SELECT count(*) FILTER (WHERE completed_before_k13)=1
+                AND bool_and(completed_before_k13=(status='completed'))
+                AND count(*) FILTER (WHERE status='waiting')=1
+                AND count(*) FILTER (WHERE status='in_progress')=1
+             FROM v2.visits",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        );
+        a.execute(
+            "INSERT INTO v2.visits(patient_id,status,queue_number) VALUES (2,'completed',4)",
+            &[],
+        )
+        .await
+        .unwrap();
+        migrate(&mut a).await.unwrap();
+        assert!(
+            !a.query_one(
+                "SELECT completed_before_k13 FROM v2.visits WHERE queue_number=4",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        );
         let rows = a
             .query(
                 "SELECT d.code,i.name,i.name_key,d.revision FROM v2.drugs d

@@ -34,6 +34,8 @@ pub(super) enum VisitAction {
     RxSave,
     Cancel,
     Transfer,
+    BillManage,
+    BillReception,
 }
 
 impl Session<'_> {
@@ -55,6 +57,9 @@ impl Session<'_> {
         let state = row.map(|r| r.get::<_, &str>("status"));
         let can_move = |to| state.is_some_and(|from| can_transition(from, to));
         match action {
+            BillManage if manager => Ok(()),
+            BillReception if reception => Ok(()),
+            BillManage | BillReception => Err(Error::Forbidden),
             Register | Enqueue if !reception => Err(Error::Forbidden),
             Register if row.is_none() => Ok(()),
             Enqueue if can_move("waiting") => Ok(()),

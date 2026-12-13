@@ -1,4 +1,5 @@
 //! Đồng Việt Nam nguyên. Không định nghĩa phép chia hay làm tròn.
+pub mod billing;
 pub mod clinic;
 pub mod drugs;
 use std::{fmt, str::FromStr};

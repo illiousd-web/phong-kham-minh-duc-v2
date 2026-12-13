@@ -43,7 +43,7 @@ const TABLES: &[Table] = &[
     ),
     Table(
         "visits",
-        "!id:int8 patient_id:int8 registered_at:timestamptz *service_date:date status:text queue_number:int8 version:int8 doctor_id:int8",
+        "!id:int8 patient_id:int8 registered_at:timestamptz *service_date:date status:text queue_number:int8 version:int8 doctor_id:int8 completed_before_k13:bool",
     ),
     Table("queue_counters", "service_date:date last_number:int8"),
     Table(
@@ -66,8 +66,36 @@ const TABLES: &[Table] = &[
     ),
     Table("prescriptions", "visit_id:int8 version:int8 items:jsonb"),
     Table(
+        "price_books",
+        "version:int8 effective_at:timestamptz created_by:int8",
+    ),
+    Table(
+        "service_prices",
+        "version:int8 code:text name:text price:int8",
+    ),
+    Table(
+        "bills",
+        "!id:int8 visit_id:int8 patient_id:int8 patient_code:text patient_name:text exam_revision:int8 price_version:int8 version:int8 total:int8 actor_id:int8 created_at:timestamptz",
+    ),
+    Table(
+        "bill_items",
+        "bill_id:int8 position:int4 code:text name:text price:int8",
+    ),
+    Table(
+        "payments",
+        "visit_id:int8 bill_id:int8 amount:int8 method:text transaction_code:text collector_id:int8 collector_name:text paid_at:timestamptz",
+    ),
+    Table(
+        "bill_adjustments",
+        "visit_id:int8 bill_id:int8 kind:text actor_id:int8 amount_before:int8 amount_after:int8 reason:text method:text transaction_code:text created_at:timestamptz",
+    ),
+    Table(
+        "bill_prints",
+        "visit_id:int8 bill_id:int8 print_number:int8 actor_id:int8 status:text printed_at:timestamptz",
+    ),
+    Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8",
     ),
 ];
 

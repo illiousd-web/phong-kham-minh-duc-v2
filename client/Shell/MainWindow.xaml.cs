@@ -26,6 +26,7 @@ public sealed partial class MainWindow : Window
     private ExamPage? examPage;
     private PrescriptionPage? prescriptionPage;
     private AccountPage? accountPage;
+    private BillingPage? billingPage;
     private bool changingPage;
     private bool allowClose;
     private bool busy;
@@ -189,7 +190,7 @@ public sealed partial class MainWindow : Window
     {
         if (closed || changingPage || printing || dialogs.IsOpen ||
             session?.User is not Identity user || !NavigationPolicy.Allows(target, user.Roles)) return;
-        if (accountPage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
+        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
         changingPage = true;
         try
         {
@@ -211,6 +212,8 @@ public sealed partial class MainWindow : Window
         examPage = null;
         prescriptionPage?.Dispose();
         prescriptionPage = null;
+        billingPage?.Dispose();
+        billingPage = null;
         accountPage?.Dispose();
         accountPage = null;
         screen = selected;
@@ -229,6 +232,8 @@ public sealed partial class MainWindow : Window
                 () => NavigateAsync(Screen.Exam, id), workspaceLifetime!.Token),
             Screen.Prescription => new ExamEntryPage(OpenPrescriptionAsync, () => NavigateAsync(Screen.Queue),
                 prescription: true),
+            Screen.Billing or Screen.Prices => billingPage = new BillingPage(clinic!, dialogs,
+                selected == Screen.Prices, workspaceLifetime!.Token),
             Screen.Accounts or Screen.MyPassword => accountPage = new AccountPage(clinic!, dialogs,
                 selected == Screen.MyPassword, workspaceLifetime!.Token, ReturnToLogin),
             _ => null
@@ -250,7 +255,9 @@ public sealed partial class MainWindow : Window
 
     private async void WindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (allowClose || (examPage is null && prescriptionPage is null)) return;
+        if (allowClose) return;
+        if (billingPage?.IsWorking == true || printing) { args.Cancel = true; return; }
+        if (examPage is null && prescriptionPage is null) return;
         if (examPage?.RequiresCloseGuard != true && prescriptionPage?.RequiresCloseGuard != true &&
             !dialogs.IsOpen && !printing) return;
         args.Cancel = true;
@@ -269,7 +276,7 @@ public sealed partial class MainWindow : Window
 
     private async void LogoutClicked(object sender, RoutedEventArgs args)
     {
-        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true) return;
+        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true) return;
         if (examPage is not null || prescriptionPage is not null)
         {
             changingPage = true;
@@ -333,6 +340,8 @@ public sealed partial class MainWindow : Window
         examPage = null;
         prescriptionPage?.Dispose();
         prescriptionPage = null;
+        billingPage?.Dispose();
+        billingPage = null;
         accountPage?.Dispose();
         accountPage = null;
         workspaceLifetime?.Cancel();
@@ -352,6 +361,17 @@ public sealed partial class MainWindow : Window
         printing = true;
         try
         {
+            if (active == Screen.Billing)
+            {
+                if (billingPage is not null)
+                {
+                    // Never let the K5 sample handler service a live print request.
+                    printer?.Dispose();
+                    printer = null;
+                    await billingPage.PreviewAsync(this);
+                }
+                return;
+            }
             if (active == Screen.Prescription)
             {
                 // F4 on K9 is a close-only preview; neither the order nor a
@@ -403,6 +423,7 @@ public sealed partial class MainWindow : Window
     {
         Screen.Reception => "Tiếp đón", Screen.Queue => "Hàng chờ",
         Screen.Exam => "Phiếu khám", Screen.Prescription => "Kê đơn",
+        Screen.Billing => "Thu tiền dịch vụ", Screen.Prices => "Bảng giá",
         Screen.Accounts => "Quản trị tài khoản", Screen.MyPassword => "Đổi mật khẩu", _ => ""
     };
 }
