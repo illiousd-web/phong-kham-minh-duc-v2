@@ -47,6 +47,24 @@ Assert-Check ($files.Count -ge 10) "syntactically valid PowerShell scripts ($($f
 $install = $ast['Install-Server.ps1']
 $serverCommon = $ast['Server.Common.ps1']
 $serverSource = (SourceCode $install) + ' ' + (SourceCode $serverCommon)
+$startupFunction = $install.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-StartupPolicy'
+}, $true)
+. ([scriptblock]::Create($startupFunction.Extent.Text))
+foreach ($case in @(
+    @{ StartMode = 'Manual'; DelayedAutoStart = $false; Expect = 'demand' },
+    @{ StartMode = 'Disabled'; DelayedAutoStart = $false; Expect = 'disabled' },
+    @{ StartMode = 'Auto'; DelayedAutoStart = $false; Expect = 'auto' },
+    @{ StartMode = 'Auto'; DelayedAutoStart = $true; Expect = 'delayed-auto' }
+)) {
+    Assert-Check ((Get-StartupPolicy ([pscustomobject]$case)) -eq $case.Expect) "upgrade preserves SCM policy $($case.Expect)"
+}
+foreach ($case in @(@{ StartMode = 'Unknown'; DelayedAutoStart = $false }, @{ StartMode = 'Auto'; DelayedAutoStart = 'ambiguous' })) {
+    $rejected = $false
+    try { $null = Get-StartupPolicy ([pscustomobject]$case) } catch { $rejected = $true }
+    Assert-Check $rejected "upgrade refuses unknown/ambiguous startup policy ($($case.StartMode))"
+}
 $serverCommands = @(Commands $install) + @(Commands $serverCommon)
 $fw = @($serverCommands | Where-Object { $_.GetCommandName() -eq 'New-NetFirewallRule' })
 Assert-Check ($fw.Count -eq 1) 'single install firewall rule constructor'
