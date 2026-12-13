@@ -24,6 +24,17 @@ pub fn clean(input: &str) -> String {
         .join(" ")
 }
 
+// Keep the prefix for display. PostgreSQL phone_key maps national and +84 forms.
+pub fn compact_phone(input: &str) -> Option<String> {
+    let value: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '.' | '(' | ')' | '/'))
+        .collect();
+    let digits = value.strip_prefix('+').unwrap_or(&value);
+    ((7..=15).contains(&digits.len()) && digits.bytes().all(|c| c.is_ascii_digit()))
+        .then_some(value)
+}
+
 // Accent folding is for patient lookup only, never for matching drugs.
 pub fn search_key(input: &str) -> String {
     clean(input)
@@ -67,7 +78,7 @@ pub fn can_transition(from: &str, to: &str) -> bool {
         ("registered", "waiting")
             | ("waiting", "in_progress")
             | ("in_progress", "completed")
-            | ("registered" | "waiting", "cancelled")
+            | ("registered" | "waiting" | "in_progress", "cancelled")
     )
 }
 

@@ -1,5 +1,7 @@
+mod duplicates;
 use super::*;
-use domain::clinic::{clean, date, search_key};
+use domain::clinic::{clean, compact_phone, date, search_key};
+use duplicates::Target;
 use time::Date;
 use tokio_postgres::Row;
 
@@ -47,29 +49,32 @@ impl Session<'_> {
         } else {
             None
         };
-        if let Some(phone) = &patient.phone {
-            let digits = phone.strip_prefix('+').unwrap_or(phone);
-            if !(7..=15).contains(&digits.len()) || !digits.bytes().all(|c| c.is_ascii_digit()) {
-                return Err(Error::Invalid);
-            }
-        }
+        let phone = patient
+            .phone
+            .as_deref()
+            .map(|p| compact_phone(p).ok_or(Error::Invalid))
+            .transpose()?;
         Ok(Fields {
             name,
             search,
-            phone: patient.phone,
+            phone,
             birth,
         })
     }
 
-    pub(super) async fn new_patient(&self, p: Patient) -> Result<Value> {
+    pub(super) async fn new_patient(&self, mut p: Patient, key_hash: &[u8]) -> Result<Value> {
+        let confirmation = p.confirm_duplicates.take();
         let f = self.validate(p).await?;
+        let reviewed = self
+            .review(&f, Target::Create(key_hash), confirmation.as_deref())
+            .await?;
         let row = self.tx.query_one(
             "INSERT INTO v2.patients(full_name,search_name,birth_date,phone) VALUES ($1,$2,$3,$4)
              RETURNING id,code,version", &[&f.name,&f.search,&f.birth,&f.phone]).await?;
         let id: i64 = row.get("id");
         self.tx.execute("INSERT INTO v2.allergy_history(patient_id,actor_id,state) VALUES ($1,$2,'unknown')",
             &[&id, &self.user.id]).await?;
-        self.log_clinic("patient.create", Some(id), None).await?;
+        self.log_patient("patient.create", id, reviewed).await?;
         Ok(
             json!({"id":id,"code":row.get::<_,&str>("code"),"version":row.get::<_,i64>("version"),
             "allergy":{"state":"unknown","warning":"Dị ứng chưa xác định","details":null}}),
@@ -81,6 +86,7 @@ impl Session<'_> {
         id: i64,
         version: i64,
         changes: PatientChanges,
+        confirmation: Option<&str>,
     ) -> Result<Value> {
         self.require(Permission::Reception)?;
         if changes.full_name.is_none() && changes.birth_date.is_none() && changes.phone.is_none() {
@@ -89,7 +95,7 @@ impl Session<'_> {
         let old = self
             .tx
             .query_opt(
-                "SELECT full_name,birth_date,phone,version FROM v2.patients WHERE id=$1",
+                "SELECT full_name,birth_date,phone,version,search_name FROM v2.patients WHERE id=$1",
                 &[&id],
             )
             .await?
@@ -99,6 +105,7 @@ impl Session<'_> {
         }
         let f = self
             .validate(Patient {
+                confirm_duplicates: None,
                 full_name: changes
                     .full_name
                     .unwrap_or_else(|| old.get("full_name"))
@@ -110,12 +117,23 @@ impl Session<'_> {
                 phone: changes.phone.unwrap_or_else(|| old.get("phone")),
             })
             .await?;
+        let reviewed = self
+            .review(
+                &f,
+                Target::Edit {
+                    id,
+                    version,
+                    old_name: old.get("search_name"),
+                },
+                confirmation,
+            )
+            .await?;
         let row = self.tx.query_opt(
             "UPDATE v2.patients SET full_name=$3,search_name=$4,birth_date=$5,phone=$6,version=version+1
              WHERE id=$1 AND version=$2 RETURNING version",
             &[&id,&version,&f.name,&f.search,&f.birth,&f.phone]).await?;
         let version = self.patient_version(id, row).await?;
-        self.log_clinic("patient.edit", Some(id), None).await?;
+        self.log_patient("patient.edit", id, reviewed).await?;
         Ok(json!({"id":id,"version":version}))
     }
 
@@ -217,12 +235,13 @@ impl Session<'_> {
             .tx
             .query(
                 "SELECT * FROM v2.patients WHERE id>$1 AND
-             (strpos(search_name,$2)>0 OR code=$3 OR phone=$2) ORDER BY id LIMIT $4",
+             (strpos(search_name,$2)>0 OR code=$3 OR phone_key=v2.phone_key($5)) ORDER BY id LIMIT $4",
                 &[
                     &after.unwrap_or(0),
                     &key,
                     &key.to_ascii_uppercase(),
                     &(limit + 1),
+                    &compact_phone(q),
                 ],
             )
             .await?;

@@ -15,6 +15,9 @@ pub struct Patient {
     full_name: String,
     birth_date: Option<String>,
     phone: Option<String>,
+    // Confirmation authorizes the write, not part of its idempotent business payload.
+    #[serde(skip_serializing)]
+    confirm_duplicates: Option<String>,
 }
 
 // Missing PATCH fields are preserved. An explicit null clears an optional field.
@@ -123,11 +126,11 @@ impl Session<'_> {
             return Ok(row.get(1));
         }
         let receipt = match command {
-            Creation::Patient(p) => self.new_patient(p).await?,
+            Creation::Patient(p) => self.new_patient(p, &key_hash).await?,
             Creation::Assessment(a) => self.assess(a).await?,
             Creation::Visit(id) => self.register(id).await?,
             Creation::Enqueue { visit_id, version } => {
-                self.move_visit(visit_id, version, "waiting").await?
+                self.move_visit(visit_id, version, "waiting", None).await?
             }
         };
         let digest = mac.finalize().into_bytes();

@@ -688,3 +688,6 @@ async fn concurrent_different_payload_one_key_and_missing_history() {
             .contains("chưa xác định")
     );
 }
+
+#[path = "clinic/review.rs"]
+mod review;

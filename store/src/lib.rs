@@ -8,6 +8,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
+    include_str!("../migrations/004.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -153,7 +154,24 @@ mod tests {
         )
         .await
         .unwrap();
+        apply(&mut a, &STEPS[..3]).await.unwrap();
+        a.batch_execute(
+            "INSERT INTO v2.patients(full_name,search_name,phone) VALUES
+            ('Đỗ Mẫu','do mau','+84900000000'), ('Do Mau','do mau','0900000000')",
+        )
+        .await
+        .unwrap();
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
+        assert_eq!(
+            a.query_one(
+                "SELECT count(*) FROM v2.patients WHERE phone_key='0900000000'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+            2
+        );
         assert_eq!(
             a.query_one(
                 "SELECT count(*) FROM v2.audit_log

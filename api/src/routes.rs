@@ -58,9 +58,8 @@ impl Endpoint {
             DebtRead | DebtWrite => Access::Required(Debt),
             ApproveDiscount => Access::Required(Discount),
             PatientRead | PatientSearch | VisitRead | QueueRead => Access::Required(ClinicRead),
-            PatientCreate | PatientEdit | VisitRegister | VisitCancel | QueueEnter => {
-                Access::Required(Reception)
-            }
+            VisitCancel => Access::Required(CancelVisit),
+            PatientCreate | PatientEdit | VisitRegister | QueueEnter => Access::Required(Reception),
             AllergyRead | AllergyAppend => Access::Required(Clinical),
             QueueProgress => Access::Required(Examine),
         }
@@ -152,10 +151,30 @@ fn failure(e: Error) -> Response {
             "STALE_VERSION",
             "Dữ liệu đã thay đổi. Hãy tải lại trước khi sửa",
         ),
-        ActiveVisit => (
+        DuplicatePatients { .. } => (
+            StatusCode::CONFLICT,
+            "DUPLICATE_PATIENT",
+            "Cảnh báo trùng hồ sơ. Kiểm tra lại danh sách trước khi xác nhận. Nếu danh sách trống, bỏ xác nhận cũ và thử lại",
+        ),
+        CancelReason => (
+            StatusCode::BAD_REQUEST,
+            "CANCEL_REASON",
+            "Cần lý do hủy từ 1 đến 500 ký tự",
+        ),
+        CancelDoctorOnly => (
+            StatusCode::CONFLICT,
+            "DOCTOR_REQUIRED",
+            "Lượt đang khám. Chỉ bác sĩ được hủy và phải ghi lý do",
+        ),
+        CancelReceptionOnly => (
+            StatusCode::FORBIDDEN,
+            "RECEPTION_REQUIRED",
+            "Chỉ lễ tân được hủy lượt mới tiếp đón hoặc đang chờ",
+        ),
+        ActiveVisit(_) => (
             StatusCode::CONFLICT,
             "ACTIVE_VISIT",
-            "Bệnh nhân đã có lượt khám đang hoạt động",
+            "Bệnh nhân đã có lượt đang hoạt động. Mở lượt hiện có để tiếp tục, hoàn tất hoặc hủy đúng quyền trước khi đăng ký mới",
         ),
         WrongTransition => (
             StatusCode::CONFLICT,
@@ -214,11 +233,19 @@ fn failure(e: Error) -> Response {
             "Chưa triển khai nghiệp vụ",
         ),
     };
-    (
-        status,
-        Json(json!({"code":code,"status":status.as_u16(),"message":message})),
-    )
-        .into_response()
+    let mut body = json!({"code":code,"status":status.as_u16(),"message":message});
+    match e {
+        ActiveVisit(visit) => body["active_visit"] = visit,
+        DuplicatePatients {
+            candidates,
+            confirmation,
+        } => {
+            body["candidates"] = Value::Array(candidates);
+            body["confirmation_token"] = json!(confirmation);
+        }
+        _ => {}
+    }
+    (status, Json(body)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -312,6 +339,7 @@ struct EditPatient {
     id: i64,
     version: i64,
     patient: store::clinic::PatientChanges,
+    confirm_duplicates: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -347,10 +375,18 @@ struct Transition {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Cancellation {
+    visit_id: i64,
+    version: i64,
+    status: String,
+    reason: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QueueFilter {
-    date: String,
+    date: Option<String>,
     status: Option<String>,
-    after: Option<i64>,
+    after: Option<String>,
     limit: Option<i64>,
 }
 
@@ -428,7 +464,9 @@ async fn perform(
         }
         PatientEdit => {
             let p: EditPatient = parse(body)?;
-            return session.edit_patient(p.id, p.version, p.patient).await;
+            return session
+                .edit_patient(p.id, p.version, p.patient, p.confirm_duplicates.as_deref())
+                .await;
         }
         AllergyRead => {
             let p: History = query(uri)?;
@@ -452,11 +490,13 @@ async fn perform(
         }
         VisitRead => return session.visit(query::<Target>(uri)?.id).await,
         VisitCancel => {
-            let p: Transition = parse(body)?;
+            let p: Cancellation = parse(body)?;
             if p.status != "cancelled" {
                 return Err(Error::WrongTransition);
             }
-            return session.cancel_visit(p.visit_id, p.version).await;
+            return session
+                .cancel_visit(p.visit_id, p.version, p.reason.as_deref())
+                .await;
         }
         QueueProgress => {
             let p: Transition = parse(body)?;
@@ -465,7 +505,12 @@ async fn perform(
         QueueRead => {
             let p: QueueFilter = query(uri)?;
             return session
-                .queue(&p.date, p.status.as_deref(), p.after, p.limit)
+                .queue(
+                    p.date.as_deref(),
+                    p.status.as_deref(),
+                    p.after.as_deref(),
+                    p.limit,
+                )
                 .await;
         }
         // Permission boundaries only. No financial reads or writes in K1.
@@ -487,6 +532,7 @@ fn every_route_has_an_explicit_policy() {
             }
             "patients/search" => Access::Required(Permission::ClinicRead),
             "patients/allergies" => Access::Required(Permission::Clinical),
+            "visits" if method == MethodFilter::PATCH => Access::Required(Permission::CancelVisit),
             "queue" if method == MethodFilter::PATCH => Access::Required(Permission::Examine),
             "patients" | "visits" | "queue" => Access::Required(Permission::Reception),
             "debts" => Access::Required(Permission::Debt),
