@@ -1,4 +1,5 @@
 //! K3 operations run inside the authenticated session transaction.
+pub mod exam;
 mod patients;
 mod visits;
 
@@ -49,6 +50,8 @@ pub struct Assessment {
 
 #[derive(Serialize)]
 pub enum Creation {
+    Finish(exam::Finish),
+    Correct(exam::Correction),
     Patient(Patient),
     Assessment(Assessment),
     Visit(i64),
@@ -95,6 +98,8 @@ impl Session<'_> {
 
     pub async fn create_record(&self, key: &str, command: Creation) -> Result<Value> {
         let (op, permission) = match command {
+            Creation::Finish(_) => ("exam.finish", Permission::Examine),
+            Creation::Correct(_) => ("exam.correct", Permission::Examine),
             Creation::Patient(_) => ("patients", Permission::Reception),
             Creation::Assessment(_) => ("patients/allergies", Permission::Clinical),
             Creation::Visit(_) => ("visits", Permission::Reception),
@@ -110,7 +115,7 @@ impl Session<'_> {
         let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).map_err(|_| Error::Invalid)?;
         mac.update(&serde_json::to_vec(&command).map_err(|_| Error::Invalid)?);
 
-        // Session::begin holds FOR UPDATE on this actor until commit, including
+        // Session::begin holds FOR NO KEY UPDATE on this actor until commit, including
         // across distinct logins. The PK is a second guard against duplicates.
         if let Some(row) = self
             .tx
@@ -126,12 +131,12 @@ impl Session<'_> {
             return Ok(row.get(1));
         }
         let receipt = match command {
+            Creation::Finish(f) => self.finish(f).await?,
+            Creation::Correct(c) => self.correct(c).await?,
             Creation::Patient(p) => self.new_patient(p, &key_hash).await?,
             Creation::Assessment(a) => self.assess(a).await?,
             Creation::Visit(id) => self.register(id).await?,
-            Creation::Enqueue { visit_id, version } => {
-                self.move_visit(visit_id, version, "waiting", None).await?
-            }
+            Creation::Enqueue { visit_id, version } => self.enqueue(visit_id, version).await?,
         };
         let digest = mac.finalize().into_bytes();
         self.tx

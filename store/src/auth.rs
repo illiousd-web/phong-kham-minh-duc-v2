@@ -10,6 +10,8 @@ use tokio_postgres::{Client, Transaction, error::SqlState};
 #[derive(Debug, PartialEq)]
 pub enum Error {
     Invalid,
+    Field(&'static str),
+    ExamLocked,
     MissingRecord,
     Stale,
     ActiveVisit(serde_json::Value),
@@ -18,8 +20,6 @@ pub enum Error {
         confirmation: Option<String>,
     },
     CancelReason,
-    CancelDoctorOnly,
-    CancelReceptionOnly,
     WrongTransition,
     KeyRequired,
     KeyConflict,
@@ -240,6 +240,8 @@ pub enum Permission {
     Clinical,
     Examine,
     CancelVisit,
+    ManageVisit,
+    TransferVisit,
 }
 impl Permission {
     pub fn allows(self, roles: &[String]) -> bool {
@@ -248,7 +250,9 @@ impl Permission {
             Self::ClinicRead => has("reception") || has("doctor") || has("nurse"),
             Self::Reception => has("reception"),
             Self::Clinical => has("doctor") || has("nurse"),
-            Self::CancelVisit => has("reception") || has("doctor"),
+            Self::CancelVisit => has("reception") || has("doctor") || has("manager"),
+            Self::ManageVisit => has("manager"),
+            Self::TransferVisit => has("doctor") || has("manager"),
             Self::Examine => has("doctor"),
             Self::Session => true,
             Self::Admin => has("admin"),
@@ -288,8 +292,12 @@ impl<'a> Session<'a> {
         }
         let digest = Sha256::digest(token.as_bytes()).to_vec();
         let tx = client.transaction().await?;
-        // Duplicate detection needs a fresh snapshot after advisory-lock waits.
-        if permission == Permission::Reception {
+        // Re-read with a fresh snapshot after waiting for identity review
+        // or for the receiving doctor's lock during a handoff.
+        if matches!(
+            permission,
+            Permission::Reception | Permission::TransferVisit
+        ) {
             tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .await?;
         }
@@ -303,12 +311,14 @@ impl<'a> Session<'a> {
                 "SELECT u.id FROM v2.users u JOIN v2.sessions s ON s.user_id=u.id
              WHERE token_hash=$1 AND NOT locked
                AND (locked_until IS NULL OR locked_until<=clock_timestamp())
-             FOR UPDATE OF u",
+             FOR NO KEY UPDATE OF u",
                 &[&digest],
             )
             .await?
             .ok_or(Error::Unauthorized)?
             .get(0);
+        // NO KEY UPDATE still serializes actor writes and allows foreign-key checks
+        // on a handoff recipient who is waiting on the same visit.
         // Recheck after the user lock: a concurrent reset may have removed the session.
         let refreshed = tx
             .execute(
@@ -338,6 +348,7 @@ impl<'a> Session<'a> {
                     Permission::Reception => "reception.denied",
                     Permission::Clinical => "allergy.denied",
                     Permission::CancelVisit => "cancel.denied",
+                    Permission::ManageVisit | Permission::TransferVisit => "transfer.denied",
                     Permission::Examine => "examination.denied",
                 },
                 Some(id),

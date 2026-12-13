@@ -3,15 +3,90 @@ use domain::clinic::{can_transition, clean, date};
 use time::{Date, OffsetDateTime};
 use tokio_postgres::Row;
 
+fn valid_reason(reason: &str) -> bool {
+    !reason.contains('\0') && (1..=500).contains(&reason.chars().count())
+}
+
 fn visit_data(row: &Row) -> Value {
     json!({"id":row.get::<_,i64>("id"),"patient_id":row.get::<_,i64>("patient_id"),
         "service_date":row.get::<_,Date>("service_date").to_string(),
         "status":row.get::<_,&str>("status"),"queue_number":row.get::<_,Option<i64>>("queue_number"),
-        "version":row.get::<_,i64>("version")})
+        "version":row.get::<_,i64>("version"),"doctor_id":row.get::<_,Option<i64>>("doctor_id")})
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum VisitAction {
+    Register,
+    Enqueue,
+    Start,
+    QueueFinish,
+    SaveDraft,
+    FinishExam,
+    Correct,
+    ReadExam,
+    Cancel,
+    Transfer,
 }
 
 impl Session<'_> {
+    fn authorize_visit(&self, action: VisitAction, row: Option<&Row>) -> Result<()> {
+        use VisitAction::*;
+        let doctor = Permission::Examine.allows(&self.user.roles);
+        let manager = Permission::ManageVisit.allows(&self.user.roles);
+        let reception = Permission::Reception.allows(&self.user.roles);
+        let owner = row.and_then(|r| r.get::<_, Option<i64>>("doctor_id"));
+        let owns = doctor && owner == Some(self.user.id);
+        let state = row.map(|r| r.get::<_, &str>("status"));
+        let can_move = |to| state.is_some_and(|from| can_transition(from, to));
+        match action {
+            Register | Enqueue if !reception => Err(Error::Forbidden),
+            Register if row.is_none() => Ok(()),
+            Enqueue if can_move("waiting") => Ok(()),
+            Start if !doctor => Err(Error::Forbidden),
+            Start if !can_move("in_progress") => Err(Error::WrongTransition),
+            // The first doctor who starts an unassigned waiting visit claims it.
+            Start if owner.is_none() || owns => Ok(()),
+            Start => Err(Error::Forbidden),
+            QueueFinish if !can_move("completed") => Err(Error::WrongTransition),
+            QueueFinish | SaveDraft | FinishExam | Correct | ReadExam if !owns => {
+                Err(Error::Forbidden)
+            }
+            SaveDraft | FinishExam if state != Some("in_progress") => Err(Error::ExamLocked),
+            Correct if state != Some("completed") => Err(Error::ExamLocked),
+            QueueFinish | SaveDraft | FinishExam | Correct | ReadExam => Ok(()),
+            Cancel if !can_move("cancelled") => Err(Error::WrongTransition),
+            Cancel if state == Some("waiting") && (owns || manager || reception) => Ok(()),
+            Cancel if state == Some("in_progress") && (owns || manager) => Ok(()),
+            Cancel => Err(Error::Forbidden),
+            Transfer if !matches!(state, Some("waiting" | "in_progress")) => {
+                Err(Error::WrongTransition)
+            }
+            Transfer if owns || manager => Ok(()),
+            Transfer => Err(Error::Forbidden),
+            Register | Enqueue => Err(Error::WrongTransition),
+        }
+    }
+
+    pub(super) async fn checked_visit(
+        &self,
+        id: i64,
+        version: Option<i64>,
+        action: VisitAction,
+    ) -> Result<Row> {
+        let row = self
+            .tx
+            .query_opt("SELECT * FROM v2.visits WHERE id=$1 FOR UPDATE", &[&id])
+            .await?
+            .ok_or(Error::MissingRecord)?;
+        if version.is_some_and(|v| v != row.get::<_, i64>("version")) {
+            return Err(Error::Stale);
+        }
+        self.authorize_visit(action, Some(&row))?;
+        Ok(row)
+    }
+
     pub(super) async fn register(&self, patient: i64) -> Result<Value> {
+        self.authorize_visit(VisitAction::Register, None)?;
         self.check_patient(patient).await?;
         let row = loop {
             if let Some(row) = self
@@ -53,93 +128,164 @@ impl Session<'_> {
     }
 
     pub async fn cancel_visit(&self, id: i64, version: i64, reason: Option<&str>) -> Result<Value> {
-        self.require(Permission::CancelVisit)?;
-        self.move_visit(id, version, "cancelled", reason).await
-    }
-
-    pub async fn examine(&self, id: i64, version: i64, status: &str) -> Result<Value> {
-        self.require(Permission::Examine)?;
-        if !matches!(status, "in_progress" | "completed") {
-            return Err(Error::WrongTransition);
+        let row = self
+            .checked_visit(id, Some(version), VisitAction::Cancel)
+            .await?;
+        let previous: &str = row.get("status");
+        let doctor: Option<i64> = row.get("doctor_id");
+        let reason = reason.map(clean);
+        if (previous == "in_progress" && reason.is_none())
+            || reason.as_ref().is_some_and(|r| !valid_reason(r))
+        {
+            return Err(Error::CancelReason);
         }
-        self.move_visit(id, version, status, None).await
+        let role = if doctor == Some(self.user.id) && Permission::Examine.allows(&self.user.roles) {
+            "doctor"
+        } else if Permission::ManageVisit.allows(&self.user.roles) {
+            "manager"
+        } else {
+            "reception"
+        };
+        let updated = self
+            .write_visit(&row, "cancelled", row.get("queue_number"), doctor)
+            .await?;
+        self.tx.execute(
+            "INSERT INTO v2.audit_log(actor_id,action,visit_id,cancel_role,from_status,to_status,cancel_reason)
+             VALUES ($1,'visit.cancel',$2,$3,$4,'cancelled',$5)",
+            &[&self.user.id,&id,&role,&previous,&reason]).await?;
+        Ok(visit_data(&updated))
     }
 
-    pub(super) async fn move_visit(
+    pub async fn transfer_visit(
         &self,
         id: i64,
         version: i64,
-        status: &str,
+        doctor: i64,
         reason: Option<&str>,
     ) -> Result<Value> {
-        // Check the client's version after acquiring the row, before allocating a number.
-        let row = self.tx.query_opt(
-            "SELECT version,status,service_date,queue_number FROM v2.visits WHERE id=$1 FOR UPDATE",
-            &[&id]).await?.ok_or(Error::MissingRecord)?;
-        if row.get::<_, i64>("version") != version {
-            return Err(Error::Stale);
+        let row = self
+            .checked_visit(id, Some(version), VisitAction::Transfer)
+            .await?;
+        let reason = reason
+            .map(clean)
+            .filter(|r| valid_reason(r))
+            .ok_or(Error::Field("reason"))?;
+        let previous: Option<i64> = row.get("doctor_id");
+        if previous == Some(doctor) {
+            return Err(Error::Field("doctor_id"));
         }
-        let previous: &str = row.get("status");
-        if !can_transition(previous, status) {
-            return Err(Error::WrongTransition);
-        }
-        let cancellation = if status == "cancelled" {
-            let role = if previous == "in_progress" {
-                if !Permission::Examine.allows(&self.user.roles) {
-                    return Err(Error::CancelDoctorOnly);
-                }
-                "doctor"
-            } else {
-                if !Permission::Reception.allows(&self.user.roles) {
-                    return Err(Error::CancelReceptionOnly);
-                }
-                "reception"
-            };
-            let reason = reason.map(clean);
-            if (role == "doctor" && reason.is_none())
-                || reason
-                    .as_ref()
-                    .is_some_and(|r| r.is_empty() || r.contains('\0') || r.chars().count() > 500)
-            {
-                return Err(Error::CancelReason);
-            }
-            Some((role, reason))
-        } else {
-            None
-        };
-        let mut number: Option<i64> = row.get("queue_number");
-        let event = match status {
-            "waiting" => {
-                let day: Date = row.get("service_date");
-                number = Some(self.tx.query_one(
-                    "INSERT INTO v2.queue_counters AS c(service_date,last_number) VALUES ($1,1)
-                     ON CONFLICT (service_date) DO UPDATE SET last_number=c.last_number+1
-                     RETURNING last_number",&[&day]).await?.get(0));
-                "queue.enqueue"
-            }
-            "in_progress" => "queue.start",
-            "completed" => "queue.complete",
-            "cancelled" => "visit.cancel",
-            _ => return Err(Error::WrongTransition),
-        };
-        let updated = self
-            .tx
+        // Admin changes and login lockout take FOR UPDATE on this user.
+        // KEY SHARE does not block ordinary actor sessions that already wait
+        // on this visit, or concurrent handoffs to an active recipient.
+        self.tx
             .query_opt(
-                "UPDATE v2.visits SET status=$3,queue_number=$4,version=version+1
-             WHERE id=$1 AND version=$2 RETURNING *",
-                &[&id, &version, &status, &number],
+                "SELECT id FROM v2.users WHERE id=$1 FOR KEY SHARE",
+                &[&doctor],
             )
             .await?
-            .ok_or(Error::Stale)?;
-        if let Some((role, reason)) = cancellation {
-            self.tx.execute(
-                "INSERT INTO v2.audit_log(actor_id,action,visit_id,cancel_role,from_status,to_status,cancel_reason)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7)",
-                &[&self.user.id,&event,&id,&role,&previous,&status,&reason]).await?;
-        } else {
-            self.log_clinic(event, None, Some(id)).await?;
+            .ok_or(Error::Field("doctor_id"))?;
+        // A separate statement sees the committed roles after any lock wait.
+        if self.tx.query_opt(
+            "SELECT 1 FROM v2.users u JOIN v2.user_roles r ON r.user_id=u.id
+             WHERE u.id=$1 AND NOT u.locked AND (u.locked_until IS NULL OR u.locked_until<=clock_timestamp())
+               AND r.role_code='doctor'",
+            &[&doctor]).await?.is_none() {
+            return Err(Error::Field("doctor_id"));
         }
+        let state: &str = row.get("status");
+        let updated = self
+            .write_visit(&row, state, row.get("queue_number"), Some(doctor))
+            .await?;
+        self.tx.execute(
+            "INSERT INTO v2.audit_log(actor_id,action,visit_id,transfer_to_id,transfer_from_id,transfer_reason)
+             VALUES ($1,'queue.transfer',$2,$3,$4,$5)",
+            &[&self.user.id,&id,&doctor,&previous,&reason]).await?;
         Ok(visit_data(&updated))
+    }
+
+    pub async fn examine(&self, id: i64, version: i64, status: &str) -> Result<Value> {
+        let action = match status {
+            "in_progress" => VisitAction::Start,
+            "completed" => VisitAction::QueueFinish,
+            _ => return Err(Error::WrongTransition),
+        };
+        let row = self.checked_visit(id, Some(version), action).await?;
+        if matches!(action, VisitAction::QueueFinish)
+            && self
+                .tx
+                .query_opt("SELECT 1 FROM v2.exam_drafts WHERE visit_id=$1", &[&id])
+                .await?
+                .is_some()
+        {
+            return Err(Error::ExamLocked);
+        }
+        let owner = if matches!(action, VisitAction::Start) {
+            Some(self.user.id)
+        } else {
+            row.get("doctor_id")
+        };
+        let updated = self
+            .write_visit(&row, status, row.get("queue_number"), owner)
+            .await?;
+        let event = if matches!(action, VisitAction::Start) {
+            "queue.start"
+        } else {
+            "queue.complete"
+        };
+        self.log_clinic(event, None, Some(id)).await?;
+        Ok(visit_data(&updated))
+    }
+
+    pub(super) async fn enqueue(&self, id: i64, version: i64) -> Result<Value> {
+        let row = self
+            .checked_visit(id, Some(version), VisitAction::Enqueue)
+            .await?;
+        let day: Date = row.get("service_date");
+        let number = self.tx.query_one(
+            "INSERT INTO v2.queue_counters AS c(service_date,last_number) VALUES ($1,1)
+             ON CONFLICT (service_date) DO UPDATE SET last_number=c.last_number+1 RETURNING last_number",
+            &[&day]).await?.get(0);
+        let updated = self
+            .write_visit(&row, "waiting", Some(number), None)
+            .await?;
+        self.log_clinic("queue.enqueue", None, Some(id)).await?;
+        Ok(visit_data(&updated))
+    }
+
+    pub(super) async fn complete_with_exam(&self, id: i64, version: i64) -> Result<Value> {
+        let row = self
+            .checked_visit(id, Some(version), VisitAction::FinishExam)
+            .await?;
+        let updated = self
+            .write_visit(
+                &row,
+                "completed",
+                row.get("queue_number"),
+                row.get("doctor_id"),
+            )
+            .await?;
+        self.log_clinic("queue.complete", None, Some(id)).await?;
+        Ok(visit_data(&updated))
+    }
+
+    // Only called after the operation-specific authorization above, on the locked row.
+    async fn write_visit(
+        &self,
+        row: &Row,
+        status: &str,
+        number: Option<i64>,
+        doctor: Option<i64>,
+    ) -> Result<Row> {
+        let id: i64 = row.get("id");
+        let version: i64 = row.get("version");
+        self.tx
+            .query_opt(
+                "UPDATE v2.visits SET status=$3,queue_number=$4,doctor_id=$5,version=version+1
+                 WHERE id=$1 AND version=$2 RETURNING *",
+                &[&id, &version, &status, &number, &doctor],
+            )
+            .await?
+            .ok_or(Error::Stale)
     }
 
     pub async fn queue(

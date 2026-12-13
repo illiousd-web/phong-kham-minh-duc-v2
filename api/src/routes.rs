@@ -35,9 +35,15 @@ enum Endpoint {
     VisitRead,
     VisitRegister,
     VisitCancel,
+    VisitTransfer,
     QueueRead,
     QueueEnter,
     QueueProgress,
+    Icd,
+    ExamRead,
+    ExamSave,
+    ExamFinish,
+    ExamCorrect,
 }
 use Endpoint::*;
 
@@ -59,14 +65,22 @@ impl Endpoint {
             ApproveDiscount => Access::Required(Discount),
             PatientRead | PatientSearch | VisitRead | QueueRead => Access::Required(ClinicRead),
             VisitCancel => Access::Required(CancelVisit),
+            VisitTransfer => Access::Required(TransferVisit),
             PatientCreate | PatientEdit | VisitRegister | QueueEnter => Access::Required(Reception),
             AllergyRead | AllergyAppend => Access::Required(Clinical),
-            QueueProgress => Access::Required(Examine),
+            Icd | ExamRead | ExamSave | ExamFinish | ExamCorrect | QueueProgress => {
+                Access::Required(Examine)
+            }
         }
     }
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (MethodFilter::GET, "icd", Icd),
+    (MethodFilter::GET, "exams", ExamRead),
+    (MethodFilter::PATCH, "exams", ExamSave),
+    (MethodFilter::POST, "exams/finish", ExamFinish),
+    (MethodFilter::POST, "exams/corrections", ExamCorrect),
     (MethodFilter::GET, "health", Health),
     (MethodFilter::POST, "login", Login),
     (MethodFilter::POST, "logout", Logout),
@@ -88,6 +102,7 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::GET, "visits", VisitRead),
     (MethodFilter::POST, "visits", VisitRegister),
     (MethodFilter::PATCH, "visits", VisitCancel),
+    (MethodFilter::POST, "visits/transfer", VisitTransfer),
     (MethodFilter::GET, "queue", QueueRead),
     (MethodFilter::POST, "queue", QueueEnter),
     (MethodFilter::PATCH, "queue", QueueProgress),
@@ -141,6 +156,16 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
 fn failure(e: Error) -> Response {
     use Error::*;
     let (status, code, message) = match e {
+        Field(_) => (
+            StatusCode::BAD_REQUEST,
+            "INVALID_FIELD",
+            "Giá trị trường không hợp lệ hoặc còn thiếu",
+        ),
+        ExamLocked => (
+            StatusCode::CONFLICT,
+            "EXAM_LOCKED",
+            "Phiếu đã khóa hoặc lượt không phù hợp. Hãy kiểm tra trạng thái phiếu khám",
+        ),
         MissingRecord => (
             StatusCode::NOT_FOUND,
             "RECORD_NOT_FOUND",
@@ -160,16 +185,6 @@ fn failure(e: Error) -> Response {
             StatusCode::BAD_REQUEST,
             "CANCEL_REASON",
             "Cần lý do hủy từ 1 đến 500 ký tự",
-        ),
-        CancelDoctorOnly => (
-            StatusCode::CONFLICT,
-            "DOCTOR_REQUIRED",
-            "Lượt đang khám. Chỉ bác sĩ được hủy và phải ghi lý do",
-        ),
-        CancelReceptionOnly => (
-            StatusCode::FORBIDDEN,
-            "RECEPTION_REQUIRED",
-            "Chỉ lễ tân được hủy lượt mới tiếp đón hoặc đang chờ",
         ),
         ActiveVisit(_) => (
             StatusCode::CONFLICT,
@@ -235,6 +250,7 @@ fn failure(e: Error) -> Response {
     };
     let mut body = json!({"code":code,"status":status.as_u16(),"message":message});
     match e {
+        Field(field) => body["field"] = json!(field),
         ActiveVisit(visit) => body["active_visit"] = visit,
         DuplicatePatients {
             candidates,
@@ -383,6 +399,14 @@ struct Cancellation {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Transfer {
+    visit_id: i64,
+    version: i64,
+    doctor_id: i64,
+    reason: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QueueFilter {
     date: Option<String>,
     status: Option<String>,
@@ -390,6 +414,19 @@ struct QueueFilter {
     limit: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IcdFilter {
+    q: Option<String>,
+    parent: Option<String>,
+    after: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExamFilter {
+    visit_id: i64,
+    revision: Option<i64>,
+}
 fn key(headers: &HeaderMap) -> Result<&str> {
     let mut values = headers.get_all("idempotency-key").iter();
     let value = values
@@ -457,6 +494,27 @@ async fn perform(
             let p: ResetPassword = parse(body)?;
             session.reset(p.id, p.new_password).await?;
         }
+        Icd => {
+            let p: IcdFilter = query(uri)?;
+            return session
+                .icd(p.q.as_deref(), p.parent.as_deref(), p.after.as_deref())
+                .await;
+        }
+        ExamRead => {
+            let p: ExamFilter = query(uri)?;
+            return session.read_exam(p.visit_id, p.revision).await;
+        }
+        ExamSave => return session.save_exam(parse(body)?).await,
+        ExamFinish => {
+            return session
+                .create_record(key(headers)?, Creation::Finish(parse(body)?))
+                .await;
+        }
+        ExamCorrect => {
+            return session
+                .create_record(key(headers)?, Creation::Correct(parse(body)?))
+                .await;
+        }
         PatientRead => return session.patient(query::<Target>(uri)?.id).await,
         PatientSearch => {
             let p: Search = parse(body)?;
@@ -498,6 +556,12 @@ async fn perform(
                 .cancel_visit(p.visit_id, p.version, p.reason.as_deref())
                 .await;
         }
+        VisitTransfer => {
+            let p: Transfer = parse(body)?;
+            return session
+                .transfer_visit(p.visit_id, p.version, p.doctor_id, p.reason.as_deref())
+                .await;
+        }
         QueueProgress => {
             let p: Transition = parse(body)?;
             return session.examine(p.visit_id, p.version, &p.status).await;
@@ -525,6 +589,9 @@ fn every_route_has_an_explicit_policy() {
     for &(method, path, op) in ROUTES {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
+            "icd" | "exams" | "exams/finish" | "exams/corrections" => {
+                Access::Required(Permission::Examine)
+            }
             "health" | "login" => Access::Public,
             "session" | "password" | "logout" => Access::Required(Permission::Session),
             "patients" | "visits" | "queue" if method == MethodFilter::GET => {
@@ -533,6 +600,7 @@ fn every_route_has_an_explicit_policy() {
             "patients/search" => Access::Required(Permission::ClinicRead),
             "patients/allergies" => Access::Required(Permission::Clinical),
             "visits" if method == MethodFilter::PATCH => Access::Required(Permission::CancelVisit),
+            "visits/transfer" => Access::Required(Permission::TransferVisit),
             "queue" if method == MethodFilter::PATCH => Access::Required(Permission::Examine),
             "patients" | "visits" | "queue" => Access::Required(Permission::Reception),
             "debts" => Access::Required(Permission::Debt),
@@ -544,7 +612,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 27);
+    assert_eq!(keys.len(), 33);
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 # Phòng khám Minh Đức V2
 
-**Đang xây dựng, chưa dùng thật.** Chỉ dùng dữ liệu giả. Hiện có kiểu tiền, migration PostgreSQL, API kiểm tra sức khỏe và [xác thực, phân quyền, kiểm toán K1](docs/XAC_THUC.md). [HTTPS nội bộ K2](docs/HTTPS_NOI_BO.md) hỗ trợ TLS 1.2 và 1.3. [K3](docs/BENH_NHAN.md) bổ sung API bệnh nhân, dị ứng, tiếp đón và hàng chờ. Chưa có giao diện WinUI 3 hay phiếu khám.
+**Đang xây dựng, chưa dùng thật.** Chỉ dùng dữ liệu giả. Hiện có kiểu tiền, migration PostgreSQL, API kiểm tra sức khỏe và [xác thực, phân quyền, kiểm toán K1](docs/XAC_THUC.md). [HTTPS nội bộ K2](docs/HTTPS_NOI_BO.md) hỗ trợ TLS 1.2 và 1.3. [K3](docs/BENH_NHAN.md) bổ sung API bệnh nhân, dị ứng, tiếp đón và hàng chờ. [K4](docs/PHIEU_KHAM.md) bổ sung phiếu khám thử nghiệm. Chưa có WinUI 3.
 
 Để chạy thử, làm theo [hướng dẫn môi trường Codex](docs/MOI_TRUONG_CODEX.md) từ thư mục chứa Cargo.toml. Đọc [quy tắc an toàn repo công khai](docs/AN_TOAN_REPO_PUBLIC.md) trước khi đưa bất kỳ tệp nào lên GitHub.
 
