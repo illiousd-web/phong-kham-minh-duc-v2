@@ -7,6 +7,23 @@ use tokio_postgres::{
 
 const LOCAL: &str = "PostgreSQL chưa có TLS. Chỉ dùng localhost, IP loopback hoặc Unix socket cục bộ. Kiểm tra host và hostaddr";
 
+// The driver represents both an omitted sslmode and explicit "prefer" as
+// Prefer. Parse again with a distinct initial value to detect overrides,
+// including encoded URL keys, without matching text inside passwords.
+fn explicit_sslmode(input: &str) -> bool {
+    let probe = if input.starts_with("postgres://") || input.starts_with("postgresql://") {
+        let Some((base, query)) = input.split_once('?') else {
+            return false;
+        };
+        format!("{base}?sslmode=require&{query}")
+    } else {
+        format!("sslmode=require {input}")
+    };
+    !probe
+        .parse::<Config>()
+        .is_ok_and(|cfg| cfg.get_ssl_mode() == SslMode::Require)
+}
+
 pub(super) fn config(input: &str) -> Result<Config, &'static str> {
     let mut cfg: Config = input
         .parse()
@@ -52,7 +69,7 @@ pub(super) fn config(input: &str) -> Result<Config, &'static str> {
             cfg.hostaddr(ip);
         }
     }
-    if cfg.get_ssl_mode() != SslMode::Prefer {
+    if cfg.get_ssl_mode() != SslMode::Prefer || explicit_sslmode(input) {
         return Err(
             "Không đặt sslmode cho PostgreSQL cục bộ. Máy chủ chỉ hỗ trợ loopback hoặc Unix socket",
         );
@@ -100,6 +117,9 @@ mod tests {
             "hostaddr=::1,fd00::1 dbname=minhduc_v2",
             "host=/tmp hostaddr=10.0.0.1 dbname=minhduc_v2",
             "host=127.0.0.1 sslmode=disable dbname=minhduc_v2",
+            "host=localhost sslmode=prefer dbname=minhduc_v2",
+            "postgresql://localhost/minhduc_v2?%73slmode=prefer",
+            "postgresql://localhost/minhduc_v2?sslmode=disable&sslmode=prefer",
             "host=remote sslmode=require dbname=minhduc_v2",
             "host=::ffff:192.168.1.10 dbname=minhduc_v2",
             "dbname=minhduc_v2",

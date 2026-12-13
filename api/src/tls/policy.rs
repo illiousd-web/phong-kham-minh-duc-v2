@@ -89,7 +89,18 @@ pub fn local_interface(ip: IpAddr) -> Result<()> {
     }
     for iface in interfaces {
         if let (IpAddr::V4(v), if_addrs::IfAddr::V4(net)) = (ip, iface.addr) {
-            let mask = net.netmask.to_bits();
+            // Use the interface prefix, not a Windows host route (/32).
+            // Point-to-point /31 and single-host /32 have no broadcast.
+            if net.prefixlen == 0 || net.prefixlen > 32 {
+                if net.ip == v {
+                    return Err("Không xác định được mặt nạ mạng cho V2_BIND");
+                }
+                continue;
+            }
+            if net.prefixlen >= 31 {
+                continue;
+            }
+            let mask = u32::MAX << (32 - net.prefixlen);
             let network = net.ip.to_bits() & mask;
             if v.to_bits() == network || v.to_bits() == (network | !mask) {
                 return Err("V2_BIND là địa chỉ mạng hoặc broadcast. Chọn địa chỉ máy chủ");
