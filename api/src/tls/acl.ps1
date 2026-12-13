@@ -28,6 +28,7 @@ $dacl = $raw.DiscretionaryAcl
 if ($null -eq $dacl -or $dacl.Count -ne 1) { exit 28 }
 $ace = $dacl[0]
 if ($ace.AceType -ne 'AccessAllowed' -or $ace.IsInherited -or $ace.SecurityIdentifier.Value -ne $sid.Value) { exit 30 }
-if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -or !($ace.AccessMask -band 1)) { exit 31 }
-if ($node.PSIsContainer -and !($ace.AceFlags -band [Security.AccessControl.AceFlags]::ObjectInherit)) { exit 32 }
+if ($ace.AceFlags.HasFlag([System.Security.AccessControl.AceFlags]::InheritOnly)) { exit 31 }
+if (([int]$ace.AccessMask -band 1) -eq 0) { exit 31 }
+if ($node.PSIsContainer -and -not $ace.AceFlags.HasFlag([System.Security.AccessControl.AceFlags]::ObjectInherit)) { exit 32 }
 exit 0
