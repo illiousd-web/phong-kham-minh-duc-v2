@@ -1,6 +1,7 @@
 use tokio_postgres::{Client, Error, GenericClient, NoTls};
 
 pub mod auth;
+pub mod backup;
 pub mod clinic;
 mod local;
 

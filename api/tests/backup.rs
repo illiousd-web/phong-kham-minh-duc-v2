@@ -1,0 +1,516 @@
+//! Real K10 CLI + disposable local PostgreSQL only. No operational credentials
+//! or patient data, no archive artifacts outside the private temporary vault.
+use axum::{
+    body::{Body, Bytes},
+    http::Request,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use tokio::{net::TcpStream, task::JoinHandle};
+use tokio_postgres::{Client, Config, NoTls, config::Host};
+use tower::ServiceExt;
+
+const DB: &str = "v2_api_test";
+const MARKER: &str = "K10-CHỈ-DỮ-LIỆU-GIẢ";
+
+fn key() -> String {
+    let mut buf = [0; 32];
+    getrandom::fill(&mut buf).unwrap();
+    hex::encode(buf)
+}
+
+// Keep the driver handle so restore can start after a real disconnect instead
+// of racing a background task still holding the test database open.
+struct Fixture {
+    db: Client,
+    driver: JoinHandle<Result<(), tokio_postgres::Error>>,
+}
+
+impl Fixture {
+    async fn open(url: &str) -> Self {
+        let config: Config = url.parse().unwrap();
+        assert_eq!(config.get_dbname(), Some(DB));
+        assert!(
+            matches!(config.get_hosts(),[Host::Tcp(ip)] if ip.parse::<std::net::IpAddr>().is_ok_and(|i| i.is_loopback()))
+        );
+        assert!(config.get_hostaddrs().is_empty());
+        let (db, conn) = config.connect(NoTls).await.unwrap();
+        let driver = tokio::spawn(conn);
+        assert_eq!(
+            db.query_one("SELECT current_database()::text", &[])
+                .await
+                .unwrap()
+                .get::<_, &str>(0),
+            DB
+        );
+        db.batch_execute("SET TIME ZONE 'UTC'; SET bytea_output='hex'")
+            .await
+            .unwrap();
+        Self { db, driver }
+    }
+
+    async fn close(self) {
+        drop(self.db);
+        self.driver.await.unwrap().unwrap();
+    }
+
+    async fn seed(&mut self) {
+        self.db
+            .query_one("SELECT pg_advisory_lock(20261212,4)", &[])
+            .await
+            .unwrap();
+        self.db
+            .batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
+            .await
+            .unwrap();
+        store::migrate(&mut self.db).await.unwrap();
+        store::auth::bootstrap(&mut self.db, "k10_synthetic", key())
+            .await
+            .unwrap();
+        self.db
+            .execute(
+                "INSERT INTO v2.patients(full_name,search_name,birth_date,phone)
+                         VALUES ($1,'k10',DATE '2000-02-29','+84000000000')",
+                &[&MARKER],
+            )
+            .await
+            .unwrap();
+        self.db.batch_execute(r#"
+            INSERT INTO v2.user_roles VALUES (1,'doctor');
+            INSERT INTO v2.sessions(user_id,token_hash) VALUES (1,decode(repeat('01',32),'hex'));
+            INSERT INTO v2.patients(full_name,search_name) VALUES ('Giả lập B','gia lap b');
+            INSERT INTO v2.allergy_history(patient_id,actor_id,state,details)
+                VALUES (1,1,'present',E'Chất mẫu\nA'),(2,1,'none',NULL);
+            INSERT INTO v2.visits(patient_id,registered_at,status,queue_number,doctor_id)
+                VALUES (1,'2024-12-31 17:00:00.123456+00','completed',1,1),
+                       (2,'2024-12-31 17:01:00+00','in_progress',2,1);
+            INSERT INTO v2.queue_counters VALUES ('2025-01-01',2);
+            INSERT INTO v2.request_receipts VALUES
+                (1,'patients',decode(repeat('00',32),'hex'),decode(repeat('ff',32),'hex'),'{"id":1}');
+            INSERT INTO v2.icd VALUES ('FAKE01','Mẫu con','mau con','FAKE02'),('FAKE02','Mẫu gốc','mau goc',NULL);
+            INSERT INTO v2.exam_drafts VALUES (2,3,'{"reason":"Thử\tmẫu","temperature_c":36.5}');
+            INSERT INTO v2.exam_snapshots(visit_id,revision,doctor_id,content)
+                VALUES (1,1,1,'{"diagnoses":[{"code":"FAKE01"}]}');
+            INSERT INTO v2.drugs(code,name,name_key,strength,ingredient_count,ingredients_verified)
+                VALUES ('FAKE01','Thuốc mẫu','thuoc mau','Mức giả',2,true);
+            INSERT INTO v2.drug_ingredients VALUES
+                ('FAKE01',1,'Chất X','chat x'),('FAKE01',2,'Chất Y','chat y');
+            INSERT INTO v2.prescriptions VALUES
+                (1,2,'[{"drug_code":"FAKE01","ingredients":["Chất X","Chất Y"],"quantity":1,"dosage":"Liều mẫu"}]');
+            INSERT INTO v2.audit_log(actor_id,action,patient_id,reviewed_patient_ids)
+                VALUES (1,'patient.create',1,ARRAY[2]::bigint[]);
+            INSERT INTO v2.audit_log(actor_id,action,visit_id,prescription_id,rx_review)
+                SELECT 1,'rx.review',1,1,jsonb_build_object('result','NO_AUTOMATIC_MATCH',
+                    'allergy',jsonb_build_object('state','present','id',1,'details',E'Chất mẫu\nA'),
+                    'prescription_version',version,'review_items',items) FROM v2.prescriptions;
+            SELECT setval('v2.patients_id_seq',77,false);
+        "#).await.unwrap();
+    }
+
+    // Independent digest of every persistent table (including generated columns)
+    // and the next-ID state. A session must not be revived from any backup.
+    async fn digest(&self) -> String {
+        let mut hash = Sha256::new();
+        for table in [
+            "schema_migrations",
+            "roles",
+            "users",
+            "user_roles",
+            "patients",
+            "allergy_history",
+            "visits",
+            "queue_counters",
+            "request_receipts",
+            "icd",
+            "exam_drafts",
+            "exam_snapshots",
+            "drugs",
+            "drug_ingredients",
+            "prescriptions",
+            "audit_log",
+        ] {
+            hash.update(table);
+            let sql = format!("SELECT to_jsonb(t)::text FROM v2.{table} t ORDER BY 1");
+            for row in self.db.query(&sql, &[]).await.unwrap() {
+                hash.update(row.get::<_, &str>(0));
+                hash.update([0]);
+            }
+        }
+        for table in [
+            "users",
+            "patients",
+            "visits",
+            "allergy_history",
+            "audit_log",
+        ] {
+            let sql = format!("SELECT last_value,is_called FROM v2.{table}_id_seq");
+            let row = self.db.query_one(&sql, &[]).await.unwrap();
+            hash.update(row.get::<_, i64>(0).to_be_bytes());
+            hash.update([u8::from(row.get::<_, bool>(1))]);
+        }
+        hex::encode(hash.finalize())
+    }
+
+    async fn check(&self, expected: &str, sessions: i64) {
+        assert_eq!(self.digest().await, expected);
+        let n: i64 = self
+            .db
+            .query_one("SELECT count(*) FROM v2.sessions", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(n, sessions);
+    }
+}
+
+struct Cli {
+    url: String,
+    key: String,
+}
+
+impl Cli {
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_api"));
+        cmd.env("V2_DATABASE_URL", &self.url)
+            .env_remove("V2_TLS_DIR")
+            .env_remove("V2_TLS_NAME")
+            .env_remove("V2_BACKUP_KEY")
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    #[track_caller]
+    fn run(&self, command: &str, path: &Path, extra: &[&str], succeeds: bool) -> String {
+        let mut cmd = self.command();
+        if command == "backup-verify" {
+            cmd.env_remove("V2_DATABASE_URL");
+        }
+        let out = cmd
+            .env("V2_BACKUP_KEY", &self.key)
+            .arg(command)
+            .arg(path)
+            .args(extra)
+            .output()
+            .unwrap();
+        for output in [&out.stderr, &out.stdout] {
+            let text = String::from_utf8_lossy(output);
+            for private in [self.url.as_str(), self.key.as_str(), MARKER] {
+                assert!(!text.contains(private), "{command} disclosed private data");
+            }
+        }
+        assert_eq!(
+            out.status.success(),
+            succeeds,
+            "{command} unexpected outcome: {}",
+            out.status
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    #[track_caller]
+    fn replace(&self, source: &Path, safety: &Path, succeeds: bool) -> String {
+        self.run(
+            "restore",
+            source,
+            &["--replace", DB, "--safety-dir", safety.to_str().unwrap()],
+            succeeds,
+        )
+    }
+}
+
+fn archives(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("mdv2-")
+        })
+        .collect()
+}
+
+fn only_archive(dir: &Path) -> PathBuf {
+    let entries = archives(dir);
+    assert_eq!(entries.len(), 1);
+    entries.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn backup_and_restore_are_not_network_routes() {
+    for router in [
+        api::router(String::new()),
+        api::https_router(String::new(), 0),
+    ] {
+        for path in ["backup-init", "backup", "backup-verify", "restore"] {
+            for method in ["GET", "POST"] {
+                let req = Request::builder()
+                    .uri(format!("/api/v2/{path}"))
+                    .method(method)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = router.clone().oneshot(req).await.unwrap();
+                assert_eq!(response.status(), 404);
+            }
+        }
+    }
+}
+
+struct TestServer(Child);
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        // Only the child started here, never PostgreSQL or a client session.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn running_service_blocks_replace(cli: &Cli, archive: &Path, safety: &Path) {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    drop(socket);
+    let mut server = TestServer(
+        cli.command()
+            .env("V2_BIND", addr.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            assert!(
+                server.0.try_wait().unwrap().is_none(),
+                "test service exited during startup"
+            );
+            if TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("test service did not start");
+    assert!(cli.replace(archive, safety, false).contains("còn kết nối"));
+    assert!(server.0.try_wait().unwrap().is_none());
+    TcpStream::connect(addr).await.unwrap();
+    assert!(archives(safety).is_empty());
+}
+
+async fn busy_connections_block_replace(cli: &Cli, archive: &Path, safety: &Path) {
+    let fixture = Fixture::open(&cli.url).await;
+    // A plain idle connection is enough. The original connection must survive.
+    assert!(cli.replace(archive, safety, false).contains("còn kết nối"));
+    fixture
+        .db
+        .batch_execute("CREATE TEMP TABLE k10_busy (n int)")
+        .await
+        .unwrap();
+    // COPY keeps a real statement active until the client releases the stream.
+    let copy = fixture
+        .db
+        .copy_in::<_, Bytes>("COPY k10_busy FROM STDIN")
+        .await
+        .unwrap();
+    assert!(cli.replace(archive, safety, false).contains("còn kết nối"));
+    drop(copy);
+    fixture.db.query_one("SELECT 1", &[]).await.unwrap();
+    fixture.close().await;
+    assert!(archives(safety).is_empty());
+}
+
+fn rejected_archives(cli: &Cli, archive: &Path, safety: &Path) {
+    let wrong = Cli {
+        url: cli.url.clone(),
+        key: key(),
+    };
+    wrong.run("backup-verify", archive, &[], false);
+    assert!(
+        wrong
+            .replace(archive, safety, false)
+            .contains("Không xác thực")
+    );
+    let path = archive.join("data.enc");
+    let metadata = archive.join("manifest.json");
+    let mut ciphertext = fs::read(&path).unwrap();
+    let original = fs::read(&metadata).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(manifest["migration"], store::LATEST);
+    assert_eq!(manifest["sha256"], hex::encode(Sha256::digest(&ciphertext)));
+    for bytes in [&original, &ciphertext] {
+        assert!(!bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()));
+        assert!(
+            !bytes
+                .windows(cli.key.len())
+                .any(|w| w == cli.key.as_bytes())
+        );
+    }
+    // Validate both the ciphertext hash and the authenticated decryption.
+    let index = ciphertext.len() / 2;
+    ciphertext[index] ^= 1;
+    fs::write(&path, &ciphertext).unwrap();
+    cli.run("backup-verify", archive, &[], false);
+    assert!(cli.replace(archive, safety, false).contains("SHA-256"));
+    manifest["sha256"] = serde_json::json!(hex::encode(Sha256::digest(&ciphertext)));
+    fs::write(&metadata, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    cli.run("backup-verify", archive, &[], false);
+    assert!(
+        cli.replace(archive, safety, false)
+            .contains("Không xác thực")
+    );
+    ciphertext[index] ^= 1;
+    fs::write(&path, ciphertext).unwrap();
+    let mut future: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    future["migration"] = serde_json::json!(store::LATEST + 1);
+    fs::write(&metadata, serde_json::to_vec(&future).unwrap()).unwrap();
+    cli.run("backup-verify", archive, &[], false);
+    cli.replace(archive, safety, false);
+    fs::write(&metadata, original).unwrap();
+    assert!(archives(safety).is_empty());
+    cli.run("backup-verify", archive, &[], true);
+}
+
+// One sequential CLI lifecycle: no idle test-suite guard connection can remain
+// attached while the restore subprocess takes its exclusive database fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() {
+    let cli = Cli {
+        url: std::env::var("V2_API_TEST_URL").unwrap(),
+        key: key(),
+    };
+    let mut db = Fixture::open(&cli.url).await;
+    db.seed().await;
+    let original = db.digest().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("vault");
+    let safety = tmp.path().join("safety");
+    let recovery = tmp.path().join("recovery");
+    for dir in [&vault, &safety, &recovery] {
+        cli.run("backup-init", dir, &[], true);
+    }
+
+    assert!(
+        !cli.command()
+            .arg("backup")
+            .arg(&vault)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(archives(&vault).is_empty());
+    cli.run("backup", &vault, &[], true);
+    let source = only_archive(&vault);
+    cli.run("backup-verify", &source, &[], true);
+    db.check(&original, 1).await;
+
+    // A public object alone disqualifies an otherwise empty destination.
+    db.db
+        .batch_execute("DROP SCHEMA v2 CASCADE; CREATE TABLE public.k10_sentinel (n int)")
+        .await
+        .unwrap();
+    db.close().await;
+    cli.run("restore", &source, &[], false);
+    let empty = Fixture::open(&cli.url).await;
+    assert_eq!(store::version(&empty.db).await.unwrap(), 0);
+    empty
+        .db
+        .batch_execute("DROP TABLE public.k10_sentinel")
+        .await
+        .unwrap();
+    empty.close().await;
+    cli.run("restore", &source, &[], true);
+
+    let restored = Fixture::open(&cli.url).await;
+    restored.check(&original, 0).await;
+    let error = restored
+        .db
+        .batch_execute("DELETE FROM v2.audit_log")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code().unwrap().code(), "42501");
+    // Advance the live database beyond the source, including the next ID.
+    let id:i64 = restored.db.query_one(
+        "INSERT INTO v2.patients(full_name,search_name) VALUES ('Giả lập C','gia lap c') RETURNING id",
+        &[]
+    ).await.unwrap().get(0);
+    assert_eq!(id, 77);
+    let live = restored.digest().await;
+    assert_ne!(live, original);
+    restored.close().await;
+
+    assert!(
+        cli.run("restore", &source, &[], false)
+            .contains("không trống")
+    );
+    cli.run("restore", &source, &["--replace", DB], false);
+    let wrong_name = cli.run(
+        "restore",
+        &source,
+        &[
+            "--replace",
+            "v2_store_test",
+            "--safety-dir",
+            safety.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(wrong_name.contains("--replace phải đúng"));
+    rejected_archives(&cli, &source, &safety);
+    running_service_blocks_replace(&cli, &source, &safety).await;
+    busy_connections_block_replace(&cli, &source, &safety).await;
+    let unusable = tmp.path().join("not-a-directory");
+    fs::write(&unusable, b"synthetic").unwrap();
+    assert!(
+        cli.replace(&source, &unusable, false)
+            .contains("sao lưu tự động thất bại")
+    );
+    assert_eq!(fs::read(&unusable).unwrap(), b"synthetic");
+    let preserved = Fixture::open(&cli.url).await;
+    preserved.check(&live, 0).await;
+    // Force a transactional failure after taking the safety copy: an extra
+    // type prevents dropping the schema after the migration tables are gone.
+    preserved
+        .db
+        .batch_execute("CREATE TYPE v2.k10_sentinel AS ENUM ('synthetic')")
+        .await
+        .unwrap();
+    preserved.close().await;
+
+    let rollback = tmp.path().join("rollback");
+    cli.run("backup-init", &rollback, &[], true);
+    let error = cli.replace(&source, &rollback, false);
+    assert!(error.contains("Đã hoàn tác"));
+    cli.run("backup-verify", &only_archive(&rollback), &[], true);
+    let intact = Fixture::open(&cli.url).await;
+    intact.check(&live, 0).await;
+    intact
+        .db
+        .batch_execute("DROP TYPE v2.k10_sentinel")
+        .await
+        .unwrap();
+    intact.close().await;
+
+    cli.replace(&source, &safety, true);
+    let previous = only_archive(&safety);
+    cli.run("backup-verify", &previous, &[], true);
+    let replaced = Fixture::open(&cli.url).await;
+    replaced.check(&original, 0).await;
+    replaced.close().await;
+
+    // The safety directory contains the exact pre-replacement database,
+    // not a duplicate of the incoming backup. It is itself restorable.
+    cli.replace(&previous, &recovery, true);
+    cli.run("backup-verify", &only_archive(&recovery), &[], true);
+    let recovered = Fixture::open(&cli.url).await;
+    recovered.check(&live, 0).await;
+    recovered.close().await;
+}

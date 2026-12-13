@@ -1,0 +1,548 @@
+//! Versioned logical rows, **not** executable SQL. Only this binary's own
+//! migrations and identifiers are used. Values are bound as PostgreSQL text,
+//! preserving SQL NULL vs JSON null, bytea, exact JSON numbers and arrays.
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::{BufRead, Read, Write};
+use tokio_postgres::Transaction;
+
+type Result<T> = std::result::Result<T, String>;
+const INVALID: &str = "Cấu trúc bản sao, phiên bản, số dòng hoặc bộ đếm ID không hợp lệ.";
+const LAYOUT: &str = "Lược đồ CSDL khác bố cục v2 được hỗ trợ; kiểm tra migration, bảng và cột.";
+const IO: &str = "Không đọc/ghi được luồng sao lưu.";
+const DB: &str = "Không đọc/ghi được dữ liệu sao lưu trong PostgreSQL.";
+const MAX_LINE: u64 = 8 * 1024 * 1024;
+const SETTINGS: &str = "SET LOCAL search_path = pg_catalog;
+    SET LOCAL TIME ZONE 'UTC'; SET LOCAL DateStyle = 'ISO, YMD';
+    SET LOCAL bytea_output = 'hex'; SET LOCAL row_security = off;";
+
+// FK order. ! = GENERATED ALWAYS AS IDENTITY; * = STORED generated
+// column (check its presence but let PostgreSQL recompute its value).
+#[derive(Clone, Copy)]
+struct Table(&'static str, &'static str);
+
+const TABLES: &[Table] = &[
+    Table("schema_migrations", "version:int4"),
+    Table("roles", "code:text title:text"),
+    Table(
+        "users",
+        "!id:int8 username:text display_name:text password_hash:text locked:bool failures:int4 locked_until:timestamptz",
+    ),
+    Table("user_roles", "user_id:int8 role_code:text"),
+    // Always empty in the archive. A restore must not reactivate old sessions.
+    Table(
+        "sessions",
+        "token_hash:bytea user_id:int8 expires_at:timestamptz idle_until:timestamptz",
+    ),
+    Table(
+        "patients",
+        "!id:int8 *code:text full_name:text search_name:text birth_date:date phone:text version:int8 *phone_key:text",
+    ),
+    Table(
+        "allergy_history",
+        "!id:int8 patient_id:int8 actor_id:int8 recorded_at:timestamptz state:text details:text",
+    ),
+    Table(
+        "visits",
+        "!id:int8 patient_id:int8 registered_at:timestamptz *service_date:date status:text queue_number:int8 version:int8 doctor_id:int8",
+    ),
+    Table("queue_counters", "service_date:date last_number:int8"),
+    Table(
+        "request_receipts",
+        "actor_id:int8 operation:text key_hash:bytea payload_mac:bytea receipt:jsonb",
+    ),
+    Table("icd", "code:text name:text search_name:text parent:text"),
+    Table("exam_drafts", "visit_id:int8 version:int8 content:jsonb"),
+    Table(
+        "exam_snapshots",
+        "visit_id:int8 revision:int8 doctor_id:int8 recorded_at:timestamptz reason:text content:jsonb",
+    ),
+    Table(
+        "drugs",
+        "code:text name:text name_key:text strength:text revision:int8 ingredients_verified:bool ingredient_count:int4",
+    ),
+    Table(
+        "drug_ingredients",
+        "drug_code:text position:int4 name:text name_key:text",
+    ),
+    Table("prescriptions", "visit_id:int8 version:int8 items:jsonb"),
+    Table(
+        "audit_log",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb",
+    ),
+];
+
+impl Table {
+    fn fields(self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        self.1
+            .split_ascii_whitespace()
+            .filter(|f| !f.starts_with('*'))
+            .map(|f| {
+                f.trim_start_matches('!')
+                    .split_once(':')
+                    .expect("static schema")
+            })
+    }
+
+    fn sequence(self) -> Option<String> {
+        self.1
+            .starts_with('!')
+            .then(|| format!("{}_id_seq", self.0))
+    }
+
+    fn select(self) -> String {
+        let columns = self
+            .fields()
+            .map(|(name, _)| format!(r#""{name}"::text"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let order = if self.0 == "schema_migrations" {
+            "ORDER BY version"
+        } else {
+            ""
+        };
+        // Limit the encoded row in the server before transferring it to RAM.
+        format!(
+            "SELECT CASE WHEN octet_length(line)<{MAX_LINE} THEN line END
+          FROM (SELECT array_to_json(ARRAY[{columns}])::text AS line
+                FROM v2.{} {order}) AS encoded",
+            self.0
+        )
+    }
+
+    fn insert(self) -> String {
+        let columns = self
+            .fields()
+            .map(|(name, _)| format!(r#""{name}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let values = self
+            .fields()
+            .enumerate()
+            .map(|(i, (_, ty))| format!("($1::text[])[{}]::pg_catalog.{ty}", i + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let preserve = if self.sequence().is_some() {
+            "OVERRIDING SYSTEM VALUE"
+        } else {
+            ""
+        };
+        format!(
+            "INSERT INTO v2.{} ({columns}) {preserve} SELECT {values}",
+            self.0
+        )
+    }
+
+    async fn count(self, tx: &Transaction<'_>) -> Result<i64> {
+        let sql = format!("SELECT count(*) FROM v2.{}", self.0);
+        tx.query_one(&sql, &[])
+            .await
+            .map_err(|_| DB)?
+            .try_get(0)
+            .map_err(|_| DB.into())
+    }
+}
+
+// Refuse to silently omit new tables, generated attributes, custom types or
+// identities. Column-level grants and RLS would not survive a logical rebuild.
+pub(super) async fn check_schema(tx: &Transaction<'_>) -> Result<()> {
+    let relations = tx
+        .query(
+            "SELECT c.relname, c.relkind::text, c.relpersistence='p' AND NOT c.relrowsecurity
+            AND NOT c.relispartition AND NOT c.relhassubclass AS regular,
+            (SELECT string_agg(
+               CASE WHEN a.attacl IS NOT NULL OR t.typnamespace<>'pg_catalog'::regnamespace
+                         OR a.atttypmod<>-1 THEN '?'
+                    WHEN a.attidentity='a' THEN '!' WHEN a.attgenerated='s' THEN '*'
+                    WHEN a.attidentity<>'' OR a.attgenerated<>'' THEN '?' ELSE '' END
+                 || a.attname || ':' || t.typname, ' ' ORDER BY a.attnum)
+             FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid
+             WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped) AS shape
+         FROM pg_catalog.pg_class c WHERE c.relnamespace='v2'::regnamespace AND c.relkind<>'i'",
+            &[],
+        )
+        .await
+        .map_err(|_| LAYOUT)?;
+    let identities = TABLES.iter().filter(|t| t.sequence().is_some()).count();
+    if relations.len() != TABLES.len() + identities {
+        return Err(LAYOUT.into());
+    }
+    for row in relations {
+        let name = row.get::<_, &str>(0);
+        let valid = match row.get::<_, &str>(1) {
+            "r" => TABLES
+                .iter()
+                .any(|t| t.0 == name && Some(t.1) == row.get::<_, Option<&str>>(3)),
+            "S" => TABLES.iter().any(|t| t.sequence().as_deref() == Some(name)),
+            _ => false,
+        };
+        if !valid || !row.get::<_, bool>(2) {
+            return Err(LAYOUT.into());
+        }
+    }
+    // setval restores state, not custom sequence definitions. Reject any
+    // definition or identity ownership that the migrations would change.
+    let matching = tx
+        .query_one(
+            "SELECT count(*) FROM pg_catalog.pg_sequence s
+         JOIN pg_catalog.pg_class seq ON seq.oid=s.seqrelid
+         JOIN pg_catalog.pg_depend d ON d.objid=seq.oid AND d.deptype='i'
+             AND d.classid='pg_catalog.pg_class'::regclass
+             AND d.refclassid='pg_catalog.pg_class'::regclass
+         JOIN pg_catalog.pg_class t ON t.oid=d.refobjid
+         JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=d.refobjsubid
+         WHERE seq.relnamespace='v2'::regnamespace AND t.relnamespace=seq.relnamespace
+           AND seq.relname=t.relname || '_id_seq' AND a.attname='id' AND a.attidentity='a'
+           AND s.seqtypid='int8'::regtype AND s.seqstart=1 AND s.seqincrement=1
+           AND s.seqmin=1 AND s.seqmax=9223372036854775807 AND s.seqcache=1 AND NOT s.seqcycle",
+            &[],
+        )
+        .await
+        .map_err(|_| LAYOUT)?
+        .get::<_, i64>(0);
+    if matching != identities as i64
+        || crate::version(tx).await.map_err(|_| LAYOUT)? != crate::LATEST
+    {
+        return Err(LAYOUT.into());
+    }
+    Ok(())
+}
+
+fn table_list() -> String {
+    TABLES
+        .iter()
+        .map(|t| format!("v2.{}", t.0))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Replace only the migration-owned objects. A single DROP covers the
+/// mutually referencing tables, so RESTRICT still protects outside dependents.
+/// Unknown objects left in v2 also cause the last DROP to fail and roll back.
+pub(super) async fn drop_schema(tx: &Transaction<'_>) -> Result<()> {
+    tx.batch_execute(SETTINGS).await.map_err(|_| DB)?;
+    check_schema(tx).await?;
+    let tables = table_list();
+    tx.batch_execute(&format!(
+        "DROP TABLE {tables} RESTRICT;
+         DROP FUNCTION v2.reject_audit_change(), v2.reject_record_change(),
+                       v2.phone_key(text), v2.clinic_now() RESTRICT;
+         DROP SCHEMA v2 RESTRICT;"
+    ))
+    .await
+    .map_err(|_| "Không thể thay riêng lược đồ v2. Kiểm tra đối tượng phụ thuộc.".to_owned())
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+enum Mark {
+    Header {
+        format: u32,
+        migration: i32,
+    },
+    Table {
+        name: String,
+        shape: String,
+        count: i64,
+    },
+    Sequence {
+        name: String,
+        last: i64,
+        called: bool,
+    },
+    End,
+}
+
+const HEADER: Mark = Mark::Header {
+    format: 1,
+    migration: crate::LATEST,
+};
+
+fn write_mark(out: &mut dyn Write, mark: &Mark) -> Result<()> {
+    serde_json::to_writer(&mut *out, mark).map_err(|_| IO)?;
+    out.write_all(b"\n").map_err(|_| IO.into())
+}
+
+fn read<T: DeserializeOwned>(input: &mut dyn BufRead) -> Result<T> {
+    let mut line = Vec::new();
+    let size = (&mut *input)
+        .take(MAX_LINE + 1)
+        .read_until(b'\n', &mut line)
+        .map_err(|_| IO)?;
+    if size as u64 > MAX_LINE || line.last() != Some(&b'\n') {
+        return Err(INVALID.into());
+    }
+    serde_json::from_slice(&line).map_err(|_| INVALID.into())
+}
+
+fn header(input: &mut dyn BufRead) -> Result<()> {
+    if read::<Mark>(input)? != HEADER {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
+fn end(input: &mut dyn BufRead) -> Result<()> {
+    if read::<Mark>(input)? != Mark::End || !input.fill_buf().map_err(|_| IO)?.is_empty() {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
+struct Rows<'a> {
+    input: &'a mut dyn BufRead,
+    table: Table,
+    count: i64,
+    width: usize,
+    seen: i64,
+    max_id: i64,
+}
+
+impl<'a> Rows<'a> {
+    fn open(input: &'a mut dyn BufRead, table: Table) -> Result<Self> {
+        let Mark::Table { name, shape, count } = read(input)? else {
+            return Err(INVALID.into());
+        };
+        if name != table.0
+            || shape != table.1
+            || count < 0
+            || (name == "sessions" && count != 0)
+            || (name == "schema_migrations" && count != i64::from(crate::LATEST))
+        {
+            return Err(INVALID.into());
+        }
+        Ok(Self {
+            input,
+            table,
+            count,
+            width: table.fields().count(),
+            seen: 0,
+            max_id: 0,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<Vec<Option<String>>>> {
+        if self.seen == self.count {
+            return Ok(None);
+        }
+        let values: Vec<Option<String>> = read(self.input)?;
+        if values.len() != self.width || values.iter().flatten().any(|v| v.contains('\0')) {
+            return Err(INVALID.into());
+        }
+        self.seen += 1;
+        if self.table.1.starts_with('!') || self.table.0 == "schema_migrations" {
+            let id = values[0]
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or(INVALID)?;
+            if self.table.0 == "schema_migrations" && self.seen != id {
+                return Err(INVALID.into());
+            }
+            self.max_id = self.max_id.max(id);
+        }
+        Ok(Some(values))
+    }
+
+    fn finish(self) -> Result<Option<(String, i64, bool)>> {
+        if self.seen != self.count {
+            return Err(INVALID.into());
+        }
+        let Some(seq) = self.table.sequence() else {
+            return Ok(None);
+        };
+        let Mark::Sequence { name, last, called } = read(self.input)? else {
+            return Err(INVALID.into());
+        };
+        if name != seq || last < 1 || last < self.max_id || (!called && last == self.max_id) {
+            return Err(INVALID.into());
+        }
+        Ok(Some((seq, last, called)))
+    }
+}
+
+/// Same bounded structural pass for a standalone verify and before restore.
+/// SQL casts, checks and relational constraints also run inside the target tx.
+pub(super) fn validate(input: &mut dyn BufRead) -> Result<()> {
+    header(input)?;
+    for &table in TABLES {
+        let mut rows = Rows::open(input, table)?;
+        while rows.next()?.is_some() {}
+        rows.finish()?;
+    }
+    end(input)
+}
+
+pub(super) async fn dump(tx: &Transaction<'_>, out: &mut dyn Write) -> Result<()> {
+    tx.batch_execute(SETTINGS).await.map_err(|_| DB)?;
+    // Block table rewrites/TRUNCATE from the start, not normal application writes.
+    tx.batch_execute(&format!("LOCK TABLE {} IN ACCESS SHARE MODE", table_list()))
+        .await
+        .map_err(|_| LAYOUT)?;
+    check_schema(tx).await?;
+    write_mark(out, &HEADER)?;
+    for &table in TABLES {
+        let count = if table.0 == "sessions" {
+            0
+        } else {
+            table.count(tx).await?
+        };
+        write_mark(
+            out,
+            &Mark::Table {
+                name: table.0.into(),
+                shape: table.1.into(),
+                count,
+            },
+        )?;
+        if count > 0 {
+            let portal = tx.bind(&table.select(), &[]).await.map_err(|_| DB)?;
+            let mut seen = 0_i64;
+            loop {
+                let batch = tx.query_portal(&portal, 1).await.map_err(|_| DB)?;
+                let Some(row) = batch.first() else { break };
+                let line = row
+                    .get::<_, Option<&str>>(0)
+                    .ok_or("Một bản ghi vượt giới hạn sao lưu 8 MiB.")?;
+                out.write_all(line.as_bytes()).map_err(|_| IO)?;
+                out.write_all(b"\n").map_err(|_| IO)?;
+                seen += 1;
+            }
+            if seen != count {
+                return Err(INVALID.into());
+            }
+        }
+        if let Some(name) = table.sequence() {
+            let sql = format!("SELECT last_value,is_called FROM v2.{name}");
+            let row = tx.query_one(&sql, &[]).await.map_err(|_| DB)?;
+            write_mark(
+                out,
+                &Mark::Sequence {
+                    name,
+                    last: row.get(0),
+                    called: row.get(1),
+                },
+            )?;
+        }
+    }
+    write_mark(out, &Mark::End)
+}
+
+/// Caller owns the exclusive fence and transaction. Recreate from embedded
+/// migrations, never execute archived SQL, and never disable append-only/FK
+/// enforcement. All setval calls concern the newly created sequences only.
+pub(super) async fn load(tx: &Transaction<'_>, input: &mut dyn BufRead) -> Result<()> {
+    header(input)?;
+    tx.batch_execute(SETTINGS).await.map_err(|_| DB)?;
+    for step in crate::STEPS {
+        tx.batch_execute(step).await.map_err(|_| DB)?;
+    }
+    // 002 supplies seed roles; the backup is authoritative for this table.
+    // schema_migrations itself is populated from the contiguous frame below.
+    tx.batch_execute("DELETE FROM v2.roles")
+        .await
+        .map_err(|_| DB)?;
+    for &table in TABLES {
+        let mut rows = Rows::open(input, table)?;
+        let stmt = tx.prepare(&table.insert()).await.map_err(|_| DB)?;
+        while let Some(values) = rows.next()? {
+            if tx.execute(&stmt, &[&values]).await.map_err(|_| DB)? != 1 {
+                return Err(INVALID.into());
+            }
+        }
+        if table.count(tx).await? != rows.count {
+            return Err(INVALID.into());
+        }
+        if let Some((name, last, called)) = rows.finish()? {
+            let sql = format!("SELECT setval('v2.{name}'::regclass,$1,$2)");
+            tx.query_one(&sql, &[&last, &called])
+                .await
+                .map_err(|_| DB)?;
+        }
+    }
+    end(input)?;
+    tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE")
+        .await
+        .map_err(|_| DB)?;
+    check_schema(tx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> String {
+        let mut bytes = vec![];
+        write_mark(&mut bytes, &HEADER).unwrap();
+        for &table in TABLES {
+            let count = match table.0 {
+                "schema_migrations" => i64::from(crate::LATEST),
+                "users" => 1,
+                _ => 0,
+            };
+            write_mark(
+                &mut bytes,
+                &Mark::Table {
+                    name: table.0.to_owned(),
+                    shape: table.1.to_owned(),
+                    count,
+                },
+            )
+            .unwrap();
+            if table.0 == "schema_migrations" {
+                for version in 1..=crate::LATEST {
+                    writeln!(bytes, r#"["{version}"]"#).unwrap();
+                }
+            } else if table.0 == "users" {
+                writeln!(
+                    bytes,
+                    r#"["7","fake","Giả lập","synthetic","false","0",null]"#
+                )
+                .unwrap();
+            }
+            if let Some(name) = table.sequence() {
+                write_mark(
+                    &mut bytes,
+                    &Mark::Sequence {
+                        name,
+                        last: if table.0 == "users" { 8 } else { 1 },
+                        called: false,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        write_mark(&mut bytes, &Mark::End).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn structure_rejects_incompatible_fields_versions_sessions_and_sequences() {
+        let archive = sample();
+        validate(&mut archive.as_bytes()).unwrap();
+        for (original, replacement) in [
+            ("version:int4", "version:text"),
+            (r#"["1"]"#, r#"["2"]"#),
+            (r#""name":"patients""#, r#""name":"unmanaged""#),
+            (r#""last":8"#, r#""last":7"#),
+            ("users_id_seq", "audit_log_id_seq"),
+            (r#""0",null]"#, r#""0"]"#),
+            (
+                r#"idle_until:timestamptz","count":0"#,
+                r#"idle_until:timestamptz","count":1"#,
+            ),
+        ] {
+            let bad = archive.replacen(original, replacement, 1);
+            assert_ne!(archive, bad);
+            assert!(validate(&mut bad.as_bytes()).is_err(), "{original}");
+        }
+    }
+
+    #[test]
+    fn bounded_reader_rejects_truncation_junk_and_overlong_records() {
+        let archive = sample();
+        assert!(validate(&mut archive.trim_end().as_bytes()).is_err());
+        assert!(validate(&mut format!("{archive}\n").as_bytes()).is_err());
+        let mut excessive = std::io::BufReader::new(std::io::repeat(b' ')).take(MAX_LINE + 2);
+        assert!(validate(&mut excessive).is_err());
+        assert_eq!(excessive.limit(), 1);
+    }
+}
