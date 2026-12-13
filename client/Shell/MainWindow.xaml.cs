@@ -24,6 +24,7 @@ public sealed partial class MainWindow : Window
     private ReceptionPage? receptionPage;
     private QueuePage? queuePage;
     private ExamPage? examPage;
+    private PrescriptionPage? prescriptionPage;
     private bool changingPage;
     private bool allowClose;
     private bool busy;
@@ -164,7 +165,7 @@ public sealed partial class MainWindow : Window
         else
         {
             PageTitle.Text = "Không gian làm việc";
-            PageContent.Content = Placeholder("Vai trò này chưa có màn hình trong phạm vi K7.");
+            PageContent.Content = Placeholder("Vai trò này chưa có màn hình trong phạm vi K9.");
             PrintButton.Visibility = Visibility.Collapsed;
         }
     }
@@ -189,29 +190,39 @@ public sealed partial class MainWindow : Window
         changingPage = true;
         try
         {
-            if (examPage is not null && !await examPage.ConfirmLeaveAsync("Rời phiếu")) return;
+            if (!await ConfirmCurrentLeaveAsync("Rời màn hình")) return;
             if (!closed) ShowPage(target, visitId);
         }
         finally { changingPage = false; }
     }
 
     private Task OpenExamAsync(long visitId) => NavigateAsync(Screen.Exam, visitId);
+    private Task OpenPrescriptionAsync(long visitId) => NavigateAsync(Screen.Prescription, visitId);
+
+    private Task<bool> ConfirmCurrentLeaveAsync(string action) =>
+        prescriptionPage?.ConfirmLeaveAsync(action) ?? examPage?.ConfirmLeaveAsync(action) ?? Task.FromResult(true);
 
     private void ShowPage(Screen selected, long? visitId = null)
     {
         examPage?.Dispose();
         examPage = null;
+        prescriptionPage?.Dispose();
+        prescriptionPage = null;
         screen = selected;
         PageTitle.Text = Label(selected);
         PrintButton.Visibility = Visibility.Visible;
+        PrintButton.Content = selected == Screen.Prescription ? "Xem mẫu · F4" : "In · F4";
         PageContent.Content = selected switch
         {
             Screen.Queue => queuePage ??= new QueuePage(clinic!, dialogs, workspaceLifetime!.Token, OpenExamAsync),
             Screen.Reception => receptionPage ??= new ReceptionPage(clinic!, dialogs, workspaceLifetime!.Token),
             Screen.Exam when visitId is long id => examPage = new ExamPage(clinic!, id, dialogs,
-                () => NavigateAsync(Screen.Exam, closeExam: true), workspaceLifetime!.Token),
+                () => NavigateAsync(Screen.Exam, closeExam: true), workspaceLifetime!.Token, OpenPrescriptionAsync),
             Screen.Exam => new ExamEntryPage(OpenExamAsync, () => NavigateAsync(Screen.Queue)),
-            Screen.Prescription => new ClinicalPlaceholder(Label(selected)),
+            Screen.Prescription when visitId is long id => prescriptionPage = new PrescriptionPage(clinic!, id, dialogs,
+                () => NavigateAsync(Screen.Exam, id), workspaceLifetime!.Token),
+            Screen.Prescription => new ExamEntryPage(OpenPrescriptionAsync, () => NavigateAsync(Screen.Queue),
+                prescription: true),
             _ => null
         };
         UpdateSelection();
@@ -230,14 +241,15 @@ public sealed partial class MainWindow : Window
 
     private async void WindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (allowClose || examPage is null) return;
-        if (!examPage.RequiresCloseGuard && !dialogs.IsOpen && !printing) return;
+        if (allowClose || (examPage is null && prescriptionPage is null)) return;
+        if (examPage?.RequiresCloseGuard != true && prescriptionPage?.RequiresCloseGuard != true &&
+            !dialogs.IsOpen && !printing) return;
         args.Cancel = true;
         if (changingPage || dialogs.IsOpen || printing) return;
         changingPage = true;
         try
         {
-            if (await examPage.ConfirmLeaveAsync("Đóng ứng dụng"))
+            if (await ConfirmCurrentLeaveAsync("Đóng ứng dụng"))
             {
                 allowClose = true;
                 DispatcherQueue.TryEnqueue(Close);
@@ -261,10 +273,10 @@ public sealed partial class MainWindow : Window
     private async void LogoutClicked(object sender, RoutedEventArgs args)
     {
         if (busy || session is null || printing || dialogs.IsOpen || changingPage) return;
-        if (examPage is not null)
+        if (examPage is not null || prescriptionPage is not null)
         {
             changingPage = true;
-            try { if (!await examPage.ConfirmLeaveAsync("Đăng xuất")) return; }
+            try { if (!await ConfirmCurrentLeaveAsync("Đăng xuất")) return; }
             finally { changingPage = false; }
         }
         if (closed || session is null) return;
@@ -307,6 +319,8 @@ public sealed partial class MainWindow : Window
         dialogs.Close();
         examPage?.Dispose();
         examPage = null;
+        prescriptionPage?.Dispose();
+        prescriptionPage = null;
         workspaceLifetime?.Cancel();
         workspaceLifetime?.Dispose();
         workspaceLifetime = null;
@@ -319,17 +333,30 @@ public sealed partial class MainWindow : Window
 
     private async Task PreviewAsync()
     {
-        if (printing || changingPage || dialogs.IsOpen || screen is not Screen active || session?.User is not Identity user ||
+        if (printing || changingPage || dialogs.IsOpen || prescriptionPage?.IsWorking == true || screen is not Screen active || session?.User is not Identity user ||
             !NavigationPolicy.Allows(active, user.Roles)) return;
         printing = true;
         try
         {
-            var document = active switch
+            if (active == Screen.Prescription)
             {
-                Screen.Exam => "Phiếu khám mẫu",
-                Screen.Prescription => "Đơn thuốc mẫu",
-                _ => "Phiếu tiếp đón mẫu"
-            };
+                // F4 on K9 is a close-only preview; neither the order nor a
+                // sample from this screen is passed to ShellPrint.
+                var sample = new StackPanel { Spacing = 8 };
+                sample.Children.Add(new TextBlock { Text = "PHÒNG KHÁM MINH ĐỨC · MẪU ĐƠN",
+                    TextWrapping = TextWrapping.Wrap });
+                sample.Children.Add(new TextBlock { Text = "Họ tên: …\nLượt khám: …\nThuốc · Hoạt chất · Liều · Số lượng",
+                    TextWrapping = TextWrapping.Wrap });
+                sample.Children.Add(new TextBlock { Text = "Bản xem trước trống, không in trong K9.",
+                    TextWrapping = TextWrapping.Wrap });
+                await dialogs.ShowAsync(new ContentDialog
+                {
+                    XamlRoot = Root.XamlRoot, Title = "Xem trước mẫu đơn", Content = sample,
+                    CloseButtonText = "Đóng", DefaultButton = ContentDialogButton.Close
+                });
+                return;
+            }
+            var document = active == Screen.Exam ? "Phiếu khám mẫu" : "Phiếu tiếp đón mẫu";
             var title = "Phòng khám Minh Đức · " + document;
             const string disclaimer = "BẢN GIẢ LẬP · KHÔNG CÓ GIÁ TRỊ SỬ DỤNG";
             var content = new StackPanel { Spacing = 10 };

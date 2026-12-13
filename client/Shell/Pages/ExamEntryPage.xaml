@@ -4,8 +4,8 @@
     <ScrollViewer>
         <Border Style="{StaticResource ExamCard}" MaxWidth="600" HorizontalAlignment="Left" VerticalAlignment="Top">
             <StackPanel Spacing="12">
-                <TextBlock Text="Mở phiếu theo lượt khám" Style="{StaticResource ExamSectionTitle}" />
-                <TextBlock Text="Từ Hàng chờ, chọn Mở phiếu ở lượt đã bắt đầu do bạn phụ trách. Nếu lượt đã hoàn tất, có thể mở lại bằng ID lượt."
+                <TextBlock x:Name="EntryTitle" Text="Mở phiếu theo lượt khám" Style="{StaticResource ExamSectionTitle}" />
+                <TextBlock x:Name="EntryGuide" Text="Từ Hàng chờ, chọn Mở phiếu ở lượt đã bắt đầu do bạn phụ trách. Nếu lượt đã hoàn tất, có thể mở lại bằng ID lượt."
                            TextWrapping="Wrap" />
                 <Button Content="Đến Hàng chờ" Click="QueueClicked" />
                 <TextBox x:Name="VisitId" Header="ID lượt khám (không phải số thứ tự hàng chờ)"
@@ -13,7 +13,7 @@
                 <TextBlock x:Name="EntryError" Text="Nhập ID lượt khám hợp lệ."
                            Foreground="{StaticResource ExamError}" Visibility="Collapsed"
                            AutomationProperties.LiveSetting="Polite" />
-                <Button Content="Mở phiếu" Click="OpenClicked" Background="{StaticResource ClinicAccent}"
+                <Button x:Name="EntryOpen" Content="Mở phiếu" Click="OpenClicked" Background="{StaticResource ClinicAccent}"
                         Foreground="{StaticResource ClinicWhite}" />
             </StackPanel>
         </Border>

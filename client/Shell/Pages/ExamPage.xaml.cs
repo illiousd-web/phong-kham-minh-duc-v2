@@ -21,6 +21,7 @@ public sealed partial class ExamPage : UserControl, IDisposable
     private readonly ExamEditor editor;
     private readonly DialogGate dialogs;
     private readonly Func<Task> close;
+    private readonly Func<long, Task>? openPrescription;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationToken scope;
     private readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
@@ -34,11 +35,12 @@ public sealed partial class ExamPage : UserControl, IDisposable
     private bool navigating;
     private bool disposed;
 
-    public ExamPage(ClinicApi api, long visitId, DialogGate dialogs, Func<Task> close, CancellationToken workspace)
+    public ExamPage(ClinicApi api, long visitId, DialogGate dialogs, Func<Task> close, CancellationToken workspace, Func<long, Task>? openPrescription = null)
     {
         this.api = api;
         this.dialogs = dialogs;
         this.close = close;
+        this.openPrescription = openPrescription;
         lifetime = CancellationTokenSource.CreateLinkedTokenSource(workspace);
         scope = lifetime.Token;
         editor = new ExamEditor(api, visitId);
@@ -190,6 +192,9 @@ public sealed partial class ExamPage : UserControl, IDisposable
         RetryButton.Visibility = Visible(editor.PendingPost);
         RetryButton.IsEnabled = !editor.Busy;
         LoadButton.IsEnabled = CloseButton.IsEnabled = !editor.Busy;
+        PrescriptionButton.Visibility = Visible(loaded && openPrescription is not null);
+        PrescriptionButton.IsEnabled = !editor.Busy && !editor.NeedsReload && !editor.Correcting &&
+            (editor.Completed || editor.Version > 0);
         ConflictNotice.IsOpen = editor.NeedsReload;
         if (!loaded) return;
 
@@ -313,6 +318,12 @@ public sealed partial class ExamPage : UserControl, IDisposable
     {
         await editor.CorrectAsync(scope);
         if (!editor.Correcting && !editor.NeedsReload) FillInputs();
+    }
+
+    private async void PrescriptionClicked(object sender, RoutedEventArgs args)
+    {
+        if (editor.Loaded && PrescriptionButton.IsEnabled && openPrescription is not null)
+            await openPrescription(editor.Visit.Id);
     }
 
     private async void CloseClicked(object sender, RoutedEventArgs args) => await close();

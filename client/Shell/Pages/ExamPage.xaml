@@ -97,6 +97,9 @@
                     <StackPanel Orientation="Horizontal">
                     <Button x:Name="CloseButton" Content="Về danh sách" Click="CloseClicked" Margin="0,0,8,0" />
                     <Button x:Name="LoadButton" Content="Tải lại bản máy chủ" Click="ReloadClicked" Margin="0,0,8,0" />
+                    <Button x:Name="PrescriptionButton" Content="Sang kê đơn" Click="PrescriptionClicked"
+                            Margin="0,0,8,0" Visibility="Collapsed"
+                            AutomationProperties.HelpText="Lượt đang khám cần lưu nháp phiếu trước khi kê đơn." />
                     <Button x:Name="SaveButton" Content="Lưu nháp" Click="SaveClicked" Margin="0,0,8,0" Visibility="Collapsed" />
                     <Button x:Name="RetryButton" Content="Thử gửi lại" Click="RetryClicked" Margin="0,0,8,0" Visibility="Collapsed" />
                     <Button x:Name="FinishButton" Content="Hoàn tất phiếu" Click="FinishClicked" Margin="0,0,8,0" Visibility="Collapsed"

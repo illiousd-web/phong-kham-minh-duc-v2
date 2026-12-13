@@ -10,7 +10,7 @@ public static class NavigationPolicy
     {
         Screen.Reception => roles.Contains("reception"),
         Screen.Queue => roles.Contains("reception") || roles.Contains("doctor") || roles.Contains("nurse") || roles.Contains("manager"),
-        // Prescription is a placeholder in the physician's clinical workflow, not a pharmacy module.
+        // Prescription is in the physician's clinical workflow, not a pharmacy module.
         Screen.Exam or Screen.Prescription => roles.Contains("doctor"),
         _ => false
     };
