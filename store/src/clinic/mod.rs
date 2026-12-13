@@ -5,6 +5,7 @@ pub mod catalogs;
 pub mod cls;
 mod drugs;
 pub mod exam;
+pub mod lab;
 mod patients;
 pub mod prescriptions;
 pub mod sales;
@@ -61,6 +62,7 @@ pub struct Assessment {
 pub enum Creation {
     Settlement(settlement::Command),
     Cls(cls::Command),
+    Lab(lab::Command),
     Sale(sales::Command),
     Stock(stock::Command),
     Prices(billing::PriceBook),
@@ -126,6 +128,7 @@ impl Session<'_> {
         let (op, permission) = match &command {
             Creation::Settlement(c) => c.policy(),
             Creation::Cls(c) => c.policy(),
+            Creation::Lab(c) => c.policy(),
             Creation::Sale(c) => c.policy(),
             Creation::Stock(c) => c.policy(),
             Creation::Prices(_) => ("billing.prices", Permission::BillManage),
@@ -179,6 +182,7 @@ impl Session<'_> {
         let receipt = match command {
             Creation::Settlement(c) => self.change_settlement(c).await?,
             Creation::Cls(c) => self.change_cls(c).await?,
+            Creation::Lab(c) => self.change_lab(c).await?,
             Creation::Sale(c) => self.change_sale(c).await?,
             Creation::Stock(c) => self.change_stock(c).await?,
             Creation::Prices(p) => self.publish_prices(p).await?,

@@ -39,6 +39,8 @@ pub enum Error {
     StockUnverified,
     StockReversed,
     ExamLocked,
+    LabSelfApprove,
+    LabNotPerformed,
     BillReason,
     BillTransaction,
     TransferDuplicate,
@@ -285,6 +287,8 @@ pub struct User {
 pub enum Permission {
     CatalogRead,
     ClsRead,
+    LabEntry,
+    LabApprove,
     ProfileManage,
     Session,
     Admin,
@@ -311,6 +315,8 @@ impl Permission {
     pub fn allows(self, roles: &[String]) -> bool {
         let has = |r: &str| roles.iter().any(|s| s == r);
         match self {
+            Self::LabEntry => has("doctor") || has("lab_tech"),
+            Self::LabApprove => has("doctor"),
             Self::ClsRead => Self::BillRead.allows(roles) || has("doctor"),
             Self::CatalogRead => {
                 has("admin")
@@ -381,6 +387,8 @@ impl<'a> Session<'a> {
         if matches!(
             permission,
             Permission::Reception
+                | Permission::LabEntry
+                | Permission::LabApprove
                 | Permission::TransferVisit
                 | Permission::BillManage
                 | Permission::BillRead
@@ -435,6 +443,7 @@ impl<'a> Session<'a> {
                     | Permission::StockWrite
                     | Permission::StockApprove => "stock.denied",
                     Permission::Admin => "admin.denied",
+                    Permission::LabEntry | Permission::LabApprove => "lab.denied",
                     Permission::ClsRead => "cls.denied",
                     Permission::CatalogRead => "catalog.denied",
                     Permission::ProfileManage => "profile.denied",

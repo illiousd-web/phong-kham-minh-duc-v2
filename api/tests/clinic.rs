@@ -726,6 +726,8 @@ mod inventory;
 mod catalogs;
 #[path = "clinic/cls.rs"]
 mod cls;
+#[path = "clinic/lab.rs"]
+mod lab;
 
 #[path = "clinic/drug_sales.rs"]
 mod drug_sales;

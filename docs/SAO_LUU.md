@@ -57,4 +57,6 @@ lại, máy chủ kiểm số tiền thu với mức giảm được duyệt sau
 bảng, trước khi commit. Không tắt kiểm tra để ép nạp dữ liệu cũ. Bản sao
 của schema trước phải khôi phục bằng đúng phiên bản tương thích.
 
+**Diễn tập với K19 (schema 19):** đối chiếu các phiên bản danh mục, khoảng tham chiếu, lần nhập/duyệt/điều chỉnh và các bộ đếm ID sau khôi phục. Dùng dữ liệu GIẢ để diễn tập. Khoảng thật trong bản sao lưu mã hóa là dữ liệu vận hành, không đưa vào Git.
+
 Dữ liệu bản rõ đi qua bộ nhớ vào/ra bộ mã hóa, không tạo dump rõ trên đĩa. Nếu SHA-256 lệch: cách ly tệp nghi lỗi, không sửa checksum để ép dùng; thử bản khác đã kiểm. Nếu SHA đúng nhưng giải mã/xác thực sai: kiểm đúng khóa trong kho tách biệt và đúng bản, không ghi khóa ra log; hủy thao tác nếu không xác nhận được. Tiến trình bị ngắt có thể để lại thư mục tạm **chỉ chứa dữ liệu mã hóa**, không được nhận là bản chính thức.

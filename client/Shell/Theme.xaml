@@ -68,6 +68,8 @@
         <Setter Property="FontSize" Value="{StaticResource ClinicBodySize}" />
         <Setter Property="CornerRadius" Value="{StaticResource ControlCornerRadius}" />
     </Style>
+    <SolidColorBrush x:Key="LabCriticalInk" Color="#B42318" />
+    <SolidColorBrush x:Key="LabCriticalFill" Color="#FFF0EF" />
     <SolidColorBrush x:Key="ExamError" Color="#8B3521" />
     <Style x:Key="ExamCard" TargetType="Border">
         <Setter Property="Padding" Value="14" />

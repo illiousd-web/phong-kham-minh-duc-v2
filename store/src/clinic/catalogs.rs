@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod input;
+mod lab;
 pub use input::MAX_BYTES;
 
 #[derive(Deserialize)]
@@ -93,6 +94,9 @@ impl Session<'_> {
         self.tx
             .query_one("SELECT pg_advisory_xact_lock(20261212,17)", &[])
             .await?;
+        if command == "import-lab" {
+            return self.import_lab(source_doc, effective, bytes, dry_run).await;
+        }
         let mut parents: HashMap<String, Vec<(String, String)>> = HashMap::new();
         if command == "import-dvhc" {
             for row in self

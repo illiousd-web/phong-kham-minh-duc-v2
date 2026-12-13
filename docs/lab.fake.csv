@@ -1,0 +1,7 @@
+service_code,code,name,unit,value_type,decimals,display_order,active,sex,min_age_days,max_age_days,low,high,critical_low,critical_high
+0000001,FAKE_A,Chỉ số GIẢ A,GIẢ-A,number,2,1,true,,,,810000,820000,800000,830000
+0000001,FAKE_A,Chỉ số GIẢ A,GIẢ-A,number,2,1,true,Nam,0,999,811111,822222,801111,833333
+0000001,FAKE_A,Chỉ số GIẢ A,GIẢ-A,number,2,1,true,Nam,1000,,812345,823456,802345,834567
+0000001,FAKE_B,Nhận xét GIẢ,GIẢ-B,text,,2,true,,,,,,,
+0000001,FAKE_C,Chưa có khoảng GIẢ,GIẢ-C,number,0,3,true,,,,,,,
+0000001,FAKE_D,Ngừng dùng GIẢ,GIẢ-D,number,0,4,false,,,,,,,

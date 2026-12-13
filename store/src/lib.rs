@@ -26,6 +26,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/016.sql"),
     include_str!("../migrations/017.sql"),
     include_str!("../migrations/018.sql"),
+    include_str!("../migrations/019.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -254,7 +255,7 @@ mod tests {
         let existing = "SELECT jsonb_build_array(
             (SELECT jsonb_agg(to_jsonb(v) ORDER BY id) FROM v2.visits v),
             (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM v2.patients p),
-            (SELECT jsonb_agg(to_jsonb(c) ORDER BY action,id) FROM v2.audit_log c))";
+            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id' ORDER BY action,id) FROM v2.audit_log c))";
         let before: serde_json::Value = a.query_one(existing, &[]).await.unwrap().get(0);
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
         assert_eq!(version(&a).await.unwrap(), LATEST);
@@ -269,7 +270,9 @@ mod tests {
             a.query_one(
                 "SELECT NOT EXISTS (SELECT FROM v2.cls_orders)
            AND NOT EXISTS (SELECT FROM v2.cls_payments)
-           AND NOT EXISTS (SELECT FROM v2.cls_performed)",
+           AND NOT EXISTS (SELECT FROM v2.cls_performed)
+           AND NOT EXISTS (SELECT FROM v2.lab_result_versions)
+           AND NOT EXISTS (SELECT FROM v2.lab_imports)",
                 &[]
             )
             .await
@@ -363,6 +366,52 @@ mod tests {
             LATEST as usize
         );
         crate::clinic::settlement::report::projection_test(&mut a).await;
+    }
+
+    #[tokio::test]
+    async fn k19_upgrade_keeps_performed_k18_orders() {
+        let url = std::env::var("V2_STORE_TEST_URL").unwrap();
+        assert_eq!(
+            url.parse::<Config>().unwrap().get_dbname(),
+            Some("v2_store_test")
+        );
+        let mut db = connect(&url).await.unwrap();
+        db.query_one("SELECT pg_advisory_lock(20261212,4)", &[])
+            .await
+            .unwrap();
+        db.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
+            .await
+            .unwrap();
+        apply(&mut db, &STEPS[..18]).await.unwrap();
+        let sample = "mau-gia-K19-deny-production".to_string();
+        crate::auth::bootstrap(&mut db, "k19_migration_fake", sample)
+            .await
+            .unwrap();
+        db.batch_execute("
+            INSERT INTO v2.patients(full_name,search_name) VALUES ('Người GIẢ K19','nguoi gia k19');
+            INSERT INTO v2.visits(patient_id,status,queue_number,doctor_id) VALUES(1,'in_progress',1,1);
+            INSERT INTO v2.price_books(version,created_by) VALUES(1,1);
+            INSERT INTO v2.service_prices(version,code,name,price) VALUES(1,'CLS_9900019','Giá GIẢ',190);
+            INSERT INTO v2.cls_orders(visit_id,code,name,price_version,price_key,total,actor_id)
+               VALUES(1,'9900019','Chỉ định GIẢ',1,'CLS_9900019',190,1);
+            INSERT INTO v2.cls_performed(order_id,actor_id) VALUES(1,1);")
+            .await.unwrap();
+        assert_eq!(version(&db).await.unwrap(), 18);
+        let query = "SELECT jsonb_build_array(to_jsonb(o),to_jsonb(f)) FROM v2.cls_orders o
+                     JOIN v2.cls_performed f ON f.order_id=o.id";
+        let before: serde_json::Value = db.query_one(query, &[]).await.unwrap().get(0);
+        migrate(&mut db).await.unwrap();
+        assert_eq!(version(&db).await.unwrap(), 19);
+        assert_eq!(
+            db.query_one(query, &[])
+                .await
+                .unwrap()
+                .get::<_, serde_json::Value>(0),
+            before
+        );
+        assert!(db.query_one("SELECT EXISTS(SELECT FROM v2.roles WHERE code='lab_tech')
+            AND NOT EXISTS(SELECT FROM v2.lab_imports) AND NOT EXISTS(SELECT FROM v2.lab_result_versions)",&[])
+            .await.unwrap().get::<_,bool>(0));
     }
 
     // Continue the occupied synthetic database fixture from the exact K16 boundary.
