@@ -1,6 +1,8 @@
-//! K3 operations run inside the authenticated session transaction.
+//! Clinical operations run inside the authenticated session transaction.
+mod drugs;
 pub mod exam;
 mod patients;
+pub mod prescriptions;
 mod visits;
 
 use crate::auth::{Error, Permission, Result, Session};

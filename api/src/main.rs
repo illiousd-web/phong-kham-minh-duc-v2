@@ -16,9 +16,14 @@ fn bind(value: Result<String, env::VarError>) -> Result<SocketAddr, &'static str
     Ok(addr)
 }
 
+enum Catalog {
+    Icd,
+    Drugs,
+}
+
 enum Command {
     Serve(SocketAddr, Option<tls::Tls>),
-    Import,
+    Import(Catalog),
     Bootstrap,
     Migrate,
 }
@@ -26,7 +31,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    const USAGE: &str = "Dùng import-icd, tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
+    const USAGE: &str = "Dùng import-icd, import-drugs, tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
     let command = match args.first().map(String::as_str) {
         Some("tls-ca") if args.len() == 2 => return Ok(tls::issue::ca(args[1].as_ref())?),
         Some("tls-csr") if args.len() >= 3 => {
@@ -52,14 +57,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Command::Serve(addr, tls::load(addr.ip())?)
         }
         Some("bootstrap-admin") => Command::Bootstrap,
-        Some("import-icd") if args.len() == 2 => Command::Import,
+        Some("import-icd") if args.len() == 2 => Command::Import(Catalog::Icd),
+        Some("import-drugs") if args.len() == 2 => Command::Import(Catalog::Drugs),
         Some("migrate") => Command::Migrate,
         _ => return Err(USAGE.into()),
     };
     let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
     let mut client = store::connect(&url).await?;
     match command {
-        Command::Import => {
+        Command::Import(catalog) => {
             use store::auth::{Permission, Session};
             if store::version(&client).await.map_err(|e| e.message())? != store::LATEST {
                 return Err("Cần chạy migrate trước".into());
@@ -69,14 +75,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let session = Session::begin(&mut client, token.trim(), Permission::Admin)
                 .await
                 .map_err(|_| "Cần phiên quản trị hợp lệ")?;
-            session
-                .import_icd(&bytes)
-                .await
-                .map_err(|_| "Không nhập được ICD. Kiểm tra CSV, mã trùng và mã cha")?;
+            match catalog {
+                Catalog::Icd => session
+                    .import_icd(&bytes)
+                    .await
+                    .map_err(|_| "Không nhập được ICD. Kiểm tra CSV, mã trùng và mã cha")?,
+                Catalog::Drugs => session.import_drugs(&bytes).await?,
+            }
             session
                 .commit()
                 .await
-                .map_err(|_| "Không lưu được danh mục ICD")?;
+                .map_err(|_| "Không lưu được danh mục")?;
         }
         Command::Bootstrap => {
             use std::io::{self, IsTerminal};

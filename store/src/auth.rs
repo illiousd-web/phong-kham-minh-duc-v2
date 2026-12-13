@@ -27,6 +27,17 @@ pub enum Error {
     KeyRequired,
     KeyConflict,
     AllergyDetails,
+    RxExamRequired,
+    RxLine {
+        line: usize,
+        field: &'static str,
+        code: &'static str,
+    },
+    RxOverrideReason,
+    RxAllergy {
+        outcome: &'static str,
+        warning: serde_json::Value,
+    },
     Conflict,
     Login,
     NotImplemented,

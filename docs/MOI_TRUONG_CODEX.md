@@ -53,4 +53,4 @@ gitleaks dir --redact=100 .
 
 Để quét đủ lịch sử, dùng bản sao đầy đủ mọi nhánh và tag. Nếu lệnh rev-parse trả true, chạy `git fetch --unshallow --tags origin '+refs/heads/*:refs/remotes/origin/*'` trước khi quét. Lệnh git của Gitleaks quét các commit đã tải, lệnh dir kiểm tra cả tệp chưa commit.
 
-Để chạy API thủ công, tạo riêng CSDL thử rỗng tên minhduc_v2, đặt V2_DATABASE_URL trỏ tới đó và V2_BIND=127.0.0.1:3100. Chạy `cargo run --locked -p api -- migrate` rồi `cargo run --locked -p api`. Từ terminal khác, `curl -fsS http://127.0.0.1:3100/api/v2/health` phải trả HTTP 200, database_ok bằng true và migration_version bằng 6. Xem [K1](XAC_THUC.md) để khởi tạo quản trị viên.
+Để chạy API thủ công, tạo riêng CSDL thử rỗng tên minhduc_v2, đặt V2_DATABASE_URL trỏ tới đó và V2_BIND=127.0.0.1:3100. Chạy `cargo run --locked -p api -- migrate` rồi `cargo run --locked -p api`. Từ terminal khác, `curl -fsS http://127.0.0.1:3100/api/v2/health` phải trả HTTP 200, database_ok bằng true và migration_version bằng 9. Xem [K1](XAC_THUC.md) để khởi tạo quản trị viên.

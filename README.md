@@ -1,6 +1,6 @@
 # Phòng khám Minh Đức V2
 
-**Đang xây dựng, chưa dùng thật.** Chỉ dùng dữ liệu giả. Hiện có kiểu tiền, migration PostgreSQL, API kiểm tra sức khỏe và [xác thực, phân quyền, kiểm toán K1](docs/XAC_THUC.md). [HTTPS nội bộ K2](docs/HTTPS_NOI_BO.md) hỗ trợ TLS 1.2 và 1.3. [K3](docs/BENH_NHAN.md) bổ sung API bệnh nhân, dị ứng, tiếp đón và hàng chờ. [K4](docs/PHIEU_KHAM.md) bổ sung phiếu khám thử nghiệm. [K5](docs/WINUI_K5.md) bổ sung khung máy trạm WinUI 3. [K6](docs/WINUI_K6.md) nối Tiếp đón và Hàng chờ với API. [K7](docs/WINUI_K7.md) nối Phiếu khám với API hiện có.
+**Đang xây dựng, chưa dùng thật.** Chỉ dùng dữ liệu giả. Hiện có kiểu tiền, migration PostgreSQL, API kiểm tra sức khỏe và [xác thực, phân quyền, kiểm toán K1](docs/XAC_THUC.md). [HTTPS nội bộ K2](docs/HTTPS_NOI_BO.md) hỗ trợ TLS 1.2 và 1.3. [K3](docs/BENH_NHAN.md) bổ sung API bệnh nhân, dị ứng, tiếp đón và hàng chờ. [K4](docs/PHIEU_KHAM.md) bổ sung phiếu khám thử nghiệm. [K5](docs/WINUI_K5.md) bổ sung khung máy trạm WinUI 3. [K6](docs/WINUI_K6.md) nối Tiếp đón và Hàng chờ với API. [K7](docs/WINUI_K7.md) nối Phiếu khám với API hiện có. [K8](docs/KE_DON_K8.md) bổ sung API kê đơn thử nghiệm.
 
 Để chạy thử, làm theo [hướng dẫn môi trường Codex](docs/MOI_TRUONG_CODEX.md) từ thư mục chứa Cargo.toml. Đọc [quy tắc an toàn repo công khai](docs/AN_TOAN_REPO_PUBLIC.md) trước khi đưa bất kỳ tệp nào lên GitHub.
 
