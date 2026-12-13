@@ -21,6 +21,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/012.sql"),
     include_str!("../migrations/013.sql"),
     include_str!("../migrations/014.sql"),
+    include_str!("../migrations/015.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -152,6 +153,10 @@ mod tests {
         );
         let mut a = connect(&url).await.unwrap();
         let mut b = connect(&url).await.unwrap();
+        // Serialize schema-recreating tests against the K16 lock fixture.
+        a.query_one("SELECT pg_advisory_lock(20261212,4)", &[])
+            .await
+            .unwrap();
         a.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
             .await
             .unwrap();
@@ -328,5 +333,6 @@ mod tests {
                 .len(),
             LATEST as usize
         );
+        crate::clinic::settlement::report::projection_test(&mut a).await;
     }
 }

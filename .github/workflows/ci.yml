@@ -14,6 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
@@ -94,7 +95,7 @@ jobs:
           ./deploy/windows/tests/Test-ReadOnly.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: minhduc-k15-windows-x64-unsigned
+          name: minhduc-k16-windows-x64-unsigned
           path: ${{ runner.temp }}/md-packages/
           if-no-files-found: error
           compression-level: 0
@@ -106,6 +107,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Gitleaks 8.24.3

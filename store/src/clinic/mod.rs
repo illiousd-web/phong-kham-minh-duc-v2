@@ -5,6 +5,7 @@ pub mod exam;
 mod patients;
 pub mod prescriptions;
 pub mod sales;
+pub mod settlement;
 pub mod stock;
 mod visits;
 
@@ -55,6 +56,7 @@ pub struct Assessment {
 
 #[derive(Serialize)]
 pub enum Creation {
+    Settlement(settlement::Command),
     Sale(sales::Command),
     Stock(stock::Command),
     Prices(billing::PriceBook),
@@ -86,6 +88,17 @@ fn page(mut items: Vec<Value>, limit: i64, cursor: &str) -> Value {
 }
 
 impl Session<'_> {
+    // K16 lock order: actor, shared ledger fence, then visit, lot, receipt
+    // or transfer locks. Peer tills may proceed in parallel. Do not take
+    // the shared lock and upgrade it for a close (two simultaneous closes
+    // would deadlock); settlement operations start with the exclusive gate.
+    async fn enter_ledger(&self) -> Result<()> {
+        self.tx
+            .query_one("SELECT pg_advisory_xact_lock_shared(20261212,16)", &[])
+            .await?;
+        Ok(())
+    }
+
     fn require(&self, permission: Permission) -> Result<()> {
         permission
             .allows(&self.user.roles)
@@ -107,6 +120,7 @@ impl Session<'_> {
 
     pub async fn create_record(&self, key: &str, command: Creation) -> Result<Value> {
         let (op, permission) = match &command {
+            Creation::Settlement(c) => c.policy(),
             Creation::Sale(c) => c.policy(),
             Creation::Stock(c) => c.policy(),
             Creation::Prices(_) => ("billing.prices", Permission::BillManage),
@@ -147,7 +161,14 @@ impl Session<'_> {
             }
             return Ok(row.get(1));
         }
+        if matches!(
+            command,
+            Creation::Sale(_) | Creation::Stock(_) | Creation::Bill(_) | Creation::Finish(_)
+        ) {
+            self.enter_ledger().await?;
+        }
         let receipt = match command {
+            Creation::Settlement(c) => self.change_settlement(c).await?,
             Creation::Sale(c) => self.change_sale(c).await?,
             Creation::Stock(c) => self.change_stock(c).await?,
             Creation::Prices(p) => self.publish_prices(p).await?,

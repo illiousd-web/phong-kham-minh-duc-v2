@@ -225,6 +225,9 @@ impl Session<'_> {
             "completed" => VisitAction::QueueFinish,
             _ => return Err(Error::WrongTransition),
         };
+        if matches!(action, VisitAction::QueueFinish) {
+            self.enter_ledger().await?;
+        }
         let row = self.checked_visit(id, Some(version), action).await?;
         if matches!(action, VisitAction::QueueFinish)
             && self

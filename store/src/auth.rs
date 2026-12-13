@@ -11,6 +11,14 @@ use tokio_postgres::{Client, Transaction, error::SqlState};
 pub enum Error {
     Invalid,
     Field(&'static str),
+    SettlementClosed,
+    SettlementNotEnded,
+    SettlementCheck,
+    SettlementState,
+    SettlementDay,
+    SettlementReason,
+    SettlementAmount(&'static str),
+    SettlementReference(&'static str),
     SaleRxLocked,
     SaleLine {
         drug_code: String,
@@ -72,6 +80,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl From<tokio_postgres::Error> for Error {
     fn from(e: tokio_postgres::Error) -> Self {
         match e.code() {
+            Some(code) if code.code() == "MD016" => Self::SettlementClosed,
+            Some(code) if code.code() == "MD017" => Self::SettlementCheck,
             Some(&SqlState::UNIQUE_VIOLATION) => Self::Conflict,
             Some(&SqlState::CHECK_VIOLATION | &SqlState::FOREIGN_KEY_VIOLATION) => Self::Invalid,
             _ => Self::Unavailable,
