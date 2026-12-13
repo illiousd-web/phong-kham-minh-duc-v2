@@ -2,6 +2,8 @@ mod tls;
 use std::{
     env,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
+    time::Duration,
 };
 
 fn bind(value: Result<String, env::VarError>) -> Result<SocketAddr, &'static str> {
@@ -31,7 +33,14 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    const USAGE: &str = "Dùng import-icd, import-drugs, tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
+    // Backup commands are handled before listener/TLS configuration.
+    if matches!(
+        args.first().map(String::as_str),
+        Some("backup" | "backup-init" | "backup-verify" | "restore")
+    ) {
+        return backup_cli(&args).await;
+    }
+    const USAGE: &str = "Dùng backup, backup-init, backup-verify, restore, import-icd, import-drugs, tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
     let command = match args.first().map(String::as_str) {
         Some("tls-ca") if args.len() == 2 => return Ok(tls::issue::ca(args[1].as_ref())?),
         Some("tls-csr") if args.len() >= 3 => {
@@ -123,17 +132,98 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     store::LATEST
                 ).into());
             }
-            drop(client);
-            if let Some(tls) = tls {
-                axum_server::bind_rustls(addr, tls.config)
-                    .serve(api::https_router(url, tls.expires).into_make_service())
+            // Retain a dedicated PG session for the entire service lifetime,
+            // including when the HTTP listener is idle. Never serve without it.
+            let service = async {
+                if let Some(tls) = tls {
+                    axum_server::bind_rustls(addr, tls.config)
+                        .serve(api::https_router(url, tls.expires).into_make_service())
+                        .await
+                        .map_err(|_| "Không mở được máy chủ HTTPS. Kiểm tra IP và cổng V2_BIND")?;
+                } else {
+                    let listener = tokio::net::TcpListener::bind(addr)
+                        .await
+                        .map_err(|_| "Không mở được cổng HTTP cục bộ.")?;
+                    axum::serve(listener, api::router(url))
+                        .await
+                        .map_err(|_| "Máy chủ HTTP đã dừng.")?;
+                }
+                Ok::<(), &'static str>(())
+            };
+            let lease = async {
+                let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
+                loop {
+                    heartbeat.tick().await;
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        client.query_one("SELECT 1", &[]),
+                    )
                     .await
-                    .map_err(|_| "Không mở được máy chủ HTTPS. Kiểm tra IP và cổng V2_BIND")?;
-            } else {
-                let listener = tokio::net::TcpListener::bind(addr).await?;
-                axum::serve(listener, api::router(url)).await?;
+                    {
+                        Ok(Ok(_)) => {}
+                        _ => {
+                            return Err(
+                                "Mất kết nối giữ chỗ PostgreSQL; máy chủ đã dừng để tránh chạy trong bảo trì.",
+                            );
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                result = service => result?,
+                result = lease => result?,
             }
         }
+    }
+    Ok(())
+}
+
+async fn backup_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use store::backup;
+    match args {
+        [command, dir] if command == "backup-init" => {
+            backup::init_dir(Path::new(dir))?;
+            println!("Đã tạo hoặc kiểm tra thư mục sao lưu riêng.");
+        }
+        [command, archive] if command == "backup-verify" => {
+            backup::verify(Path::new(archive))?;
+            println!("Đã kiểm SHA-256, xác thực mã hóa và định dạng CSDL tương thích.");
+        }
+        [command, dir] if command == "backup" => {
+            let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
+            let path = backup::backup(&url, Path::new(dir)).await?;
+            println!("Đã sao lưu và kiểm chứng: {}", path.display());
+        }
+        [command, archive, rest @ ..] if command == "restore" => {
+            let replace =
+                match rest {
+                    [] => None,
+                    [flag, db, safety_flag, dir]
+                        if flag == "--replace" && safety_flag == "--safety-dir" =>
+                    {
+                        Some(backup::Replace {
+                            db_name: db,
+                            safety_dir: Path::new(dir),
+                        })
+                    }
+                    _ => return Err(
+                        "Dùng restore <bản> [--replace <tên-CSDL> --safety-dir <thư-mục-riêng>]."
+                            .into(),
+                    ),
+                };
+            let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
+            let restored = backup::restore(&url, Path::new(archive), replace).await?;
+            println!(
+                "Đã khôi phục và kiểm chứng phiên bản, bảng và số dòng; cho phép kết nối lại."
+            );
+            if let Some(path) = restored.safety_backup {
+                println!("Bản sao trước ghi đè: {}", path.display());
+            }
+        }
+        _ => return Err(
+            "Dùng backup-init <thư-mục>, backup <thư-mục>, backup-verify <bản> hoặc restore <bản>."
+                .into(),
+        ),
     }
     Ok(())
 }
