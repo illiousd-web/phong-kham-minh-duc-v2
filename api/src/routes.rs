@@ -198,9 +198,16 @@ fn failure(e: Error) -> Response {
             "Lưu nháp phiếu khám trước khi kê đơn",
         ),
         RxLine { code, .. } => (
-            StatusCode::BAD_REQUEST,
+            if code == "RX_INGREDIENTS_MISSING" {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            },
             code,
             match code {
+                "RX_INGREDIENTS_MISSING" => {
+                    "Danh mục thiếu hoặc chưa xác minh hoạt chất. Cần sửa danh mục trước khi lưu"
+                }
                 "RX_DRUG_NOT_FOUND" => "Thuốc không có trong danh mục",
                 "RX_DUPLICATE_DRUG" => "Không được lặp thuốc trong cùng một đơn",
                 _ => "Nhập liều dùng và số lượng hợp lệ cho dòng thuốc",
@@ -216,6 +223,9 @@ fn failure(e: Error) -> Response {
             outcome,
             match outcome {
                 "RX_ALLERGY_UNKNOWN" => "Dị ứng chưa xác định. Chưa lưu đơn thuốc",
+                "RX_ALLERGY_REVIEW_REQUIRED" => {
+                    "Cần đối chiếu ghi nhận dị ứng với đơn và xác nhận trước khi lưu"
+                }
                 "RX_ALLERGY_MATCH" => {
                     "Đơn có thuốc hoặc hoạt chất trùng thông tin dị ứng. Chưa lưu đơn"
                 }
@@ -313,6 +323,7 @@ fn failure(e: Error) -> Response {
             body["review_items"] = warning["review_items"].clone();
             body["blocking_lines"] = warning["blocking_lines"].clone();
             body["confirmation_token"] = warning["confirmation_token"].clone();
+            body["review_confirmation_token"] = warning["review_confirmation_token"].clone();
         }
         MissingTransferReason => body["field"] = json!("reason"),
         ActiveVisit(visit) => body["active_visit"] = visit,
@@ -407,6 +418,14 @@ async fn dispatch(
         return Err(Error::Unauthorized);
     }
     let mut client = store::connect(url).await.map_err(|_| Error::Unavailable)?;
+    // Only prescription writes need a fresh statement snapshot after waiting
+    // on patient/catalog locks. This connection is per request; no other
+    // Examine routes or authentication behavior are changed.
+    if op == PrescriptionSave {
+        client
+            .batch_execute("SET default_transaction_isolation TO 'read committed'")
+            .await?;
+    }
     let session = Session::begin(&mut client, token, permission).await?;
     let result = perform(&session, op, &uri, &headers, &body).await?;
     session.commit().await?;

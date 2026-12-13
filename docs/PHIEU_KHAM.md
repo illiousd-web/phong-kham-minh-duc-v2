@@ -1,6 +1,6 @@
 # K4 — API phiếu khám thử nghiệm
 
-Chỉ dùng dữ liệu giả. Xem [câu hỏi mở](CAU_HOI_MO.md). Chạy `cargo run --locked -p api -- migrate` để lên phiên bản 7. Dùng phiên K1 và HTTPS K2.
+Chỉ dùng dữ liệu giả. Xem [câu hỏi mở](CAU_HOI_MO.md). Chạy `cargo run --locked -p api -- migrate` để lên phiên bản 9. Dùng phiên K1 và HTTPS K2.
 
 ## Danh mục
 

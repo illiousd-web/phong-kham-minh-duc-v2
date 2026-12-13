@@ -1,59 +1,63 @@
 # K8 — API kê đơn thử nghiệm
 
-Chỉ dùng dữ liệu giả. Gói này không làm WinUI, không làm in đơn thật/cấp phát/kiểm tra tương tác thuốc/liều lâm sàng và không thay đổi phiếu K4/K7. Chạy `cargo run --locked -p api -- migrate` trước; health đọc schema 7. Xem [HTTPS](HTTPS_NOI_BO.md), [xác thực](XAC_THUC.md) và [phiếu khám](PHIEU_KHAM.md).
+Chỉ dùng dữ liệu giả. K8 không làm WinUI, không in đơn thật/cấp phát/kiểm tra tương tác hoặc liều lâm sàng, không thay đổi luồng phiếu K4/K7. Chạy `cargo run --locked -p api -- migrate` trước; health đọc schema 9. Xem [HTTPS](HTTPS_NOI_BO.md), [xác thực](XAC_THUC.md) và [phiếu khám](PHIEU_KHAM.md).
 
-## Danh mục thử
+## Danh mục và từng hoạt chất (C1)
 
-`docs/drugs.fake.csv` **không phải danh mục thuốc thật** và không có dữ liệu bệnh nhân. Dùng lệnh dưới với phiên quản trị nhập tại lời nhắc ẩn (không truyền token trên dòng lệnh):
+`docs/drugs.fake.csv` **không phải danh mục thuốc thật** và không có dữ liệu bệnh nhân. Chạy lệnh dưới, nhập token phiên quản trị ở lời nhắc ẩn:
 
 ```text
 cargo run --locked -p api -- import-drugs docs/drugs.fake.csv
 ```
 
-CSV UTF-8 (có thể có BOM), mỗi bản ghi trên một dòng vật lý. Tiêu đề bắt buộc `code,name,ingredient,strength`. Mã dài 1–64 ký tự ASCII in hoa/số, cho phép dấu chấm và gạch nối sau ký tự đầu. Tên, hoạt chất và hàm lượng là chữ hiển thị gốc, mỗi trường 1–300 ký tự và có chữ hoặc số sau chuẩn hóa, không phải dữ liệu liều lâm sàng. Một giá trị hoạt chất đúng theo danh mục, không cấu trúc nhiều chất hay suy luận họ thuốc trong K8. Khóa tên/hoạt chất chuẩn hóa giới hạn 1.024 byte. Sai định dạng, trùng mã hoặc trùng khóa tên trong file hay đụng tên của mã khác trong CSDL đều hủy cả lần nhập. Nạp lại cùng mã và dữ liệu không nhân đôi, không tăng revision. Khi nội dung hiển thị đổi, revision tăng. Không tự gộp, tự đổi mã, hoặc xóa thuốc vắng trong file. Hai mã khác nhau có thể có cùng hoạt chất; không tự đánh đồng là cùng thuốc.
+CSV UTF-8 (có thể có BOM), mỗi bản ghi một dòng. Giữ tiêu đề `code,name,ingredient,strength`. Mã ASCII in hoa/số, 1–64 ký tự, cho phép chấm/gạch nối sau ký tự đầu. Ô `ingredient` là **danh sách tên riêng**, phân cách bằng dấu chấm phẩy ASCII (`Chất Mẫu Một;Chất Mẫu Hai`); một tên vẫn là danh sách một phần tử. Không dùng dấu cộng, phẩy, slash, gạch đứng, dấu & hoặc chấm phẩy Unicode làm dấu ngăn ngầm. Thiếu thành phần hoặc có hoạt chất trùng khóa trong cùng thuốc hủy toàn lô. Tên thuốc, ô hoạt chất và hàm lượng đều tối đa 300 ký tự; tên hiển thị giữ nguyên nội dung từng thành phần. Khóa tên/hoạt chất chuẩn hóa tối đa 1.024 byte. Lô sai format, mã trùng hoặc trùng khóa tên với mã khác hủy nguyên tử. Không tự gộp mã thuốc; hai thuốc khác có thể chứa cùng hoạt chất.
 
-Một hàm `domain::drugs::drug_key` dùng khi nạp, tìm và đối chiếu: chuẩn hóa Unicode, bỏ dấu (cả đ/Đ), hạ chữ, bỏ ký tự vô hình/định dạng và gộp khoảng trắng Unicode. Tên gốc để hiển thị không bị ghi đè bằng khóa. Khi so dị ứng, K8 tìm **chuỗi từ đầy đủ** của tên thuốc hoặc hoạt chất trong chi tiết dị ứng đã chuẩn hóa. Dấu câu ngăn từ; không đối chiếu một phần của từ, không diễn giải lời phủ định, đồng nghĩa, tên thương mại bên ngoài danh mục hay họ thuốc. Dị ứng K3 còn là văn bản, không phải mã chất chuẩn hóa; đối chiếu này chỉ là chốt bảo vệ, không chứng minh an toàn lâm sàng.
+Migration 008 giữ nguyên một dòng lịch sử cho mỗi giá trị hoạt chất v7 và đánh dấu chưa xác minh vì v7 không bảo đảm trường chữ tự do là một hoạt chất đơn. Cần nạp lại CSV theo từng hoạt chất trước khi kê những thuốc này. Không tự tách hay đoán nghĩa dữ liệu cũ. Nhập lại danh mục đã xác minh, cùng mã và cùng nội dung, không nhân đôi hoặc tăng revision. Đổi tên/hoạt chất/thứ tự/hàm lượng hoặc xác minh lại legacy làm tăng revision.
+
+`domain::drugs::drug_key` là khóa chung khi nạp, tìm và so dị ứng: NFKD, bỏ dấu kể cả đ/Đ, hạ chữ, bỏ ký tự vô hình/định dạng và gọn khoảng trắng. Bộ so khớp tìm chuỗi từ đầy đủ của tên thuốc **hoặc từng hoạt chất** trong chi tiết dị ứng. Không suy luận đồng nghĩa, tên thương mại bên ngoài danh mục, họ thuốc hoặc lời phủ định.
 
 ## Tuyến và dữ liệu
 
-Tiền tố `/api/v2/`. Cần HTTPS, `Authorization: Bearer <token>`; phản hồi `Cache-Control: no-store`. Dùng JSON, giữ giới hạn 8 KiB. Không ghi token, nội dung bệnh nhân hoặc lý do vào log HTTP.
+Mọi tuyến dưới tiền tố `/api/v2/`, dùng HTTPS, bearer phiên, phản hồi `Cache-Control: no-store`. Không log token, hồ sơ bệnh nhân hoặc lý do. Giữ giới hạn JSON 8 KiB.
 
-| Phương thức | Điều kiện | Đầu vào và kết quả |
-|---|---|---|
-| GET `drugs` | Bác sĩ | `q` tìm một phần mã/tên/hoạt chất đã chuẩn hóa; `after` lấy trang sau. Trả `items` tối đa 50, mỗi mục có `code,name,ingredient,strength,revision`; `next` là mã mốc hoặc null. |
-| GET `prescriptions` | Bác sĩ là chủ lượt hiện tại | `?visit_id=…`; trả đơn hiện lưu, hoặc 404 nếu chưa có. Dữ liệu đơn đã lưu vẫn đọc được sau hoàn tất, không tự sửa theo danh mục mới. |
-| PATCH `prescriptions` | Bác sĩ là chủ lượt, lượt `in_progress`, có nháp phiếu K4 | Gửi `visit_id,version,items`, tùy chọn `confirmation_token,override_reason`; thay toàn bộ đơn. `version=0` tạo; sửa dùng version vừa đọc. |
+| Phương thức | Điều kiện và contract |
+|---|---|
+| GET `drugs` | Bác sĩ; `q` tìm mã/tên/**hoạt chất bất kỳ**, `after` theo mã mốc. Kết quả `{items,next}`, tối đa 50; mỗi mục `code,name,ingredients,strength,revision,ingredients_verified`. Không cho chọn thuốc thiếu hoặc chưa xác minh hoạt chất để lưu đơn. |
+| GET `prescriptions` | Bác sĩ là chủ lượt hiện tại, `?visit_id=…`; đọc được sau hoàn tất. Chưa có đơn trả 404. Đơn lưu trước schema 8 vẫn có danh sách một phần tử chuyển từ dữ liệu lịch sử khi đọc, không sửa audit. |
+| PATCH `prescriptions` | Bác sĩ là chủ của lượt **đang khám** và đã có nháp K4. Gửi `visit_id,version,items`, tùy chọn đúng một trong `confirmation_token` (lưu vượt) hoặc `review_confirmation_token` (đã đối chiếu). `override_reason` chỉ đi cùng lưu vượt. |
 
-Phiếu K4 được định danh bằng `visit_id` ở cả nháp và ảnh chụp. Đơn có một khóa chính là ID đó (FK đến lượt); bệnh nhân suy ra từ lượt. Không nhận ID bệnh nhân/phiếu khác trong thân JSON, và không nhận tên thuốc/hoạt chất cũng như dữ liệu cảnh báo dị ứng do client tự khai. Hoàn tất lượt khóa sửa đơn; điều chỉnh phiếu K4 không có trường đơn thuốc và không mở đường đổi đơn đã khóa.
-
-Ví dụ thân JSON **chỉ kiểm thử với danh mục giả**:
+Phiếu K4 dùng `visit_id` xuyên suốt nháp và ảnh chụp, cũng là khóa đơn; bệnh nhân suy ra từ lượt. Không nhận ID bệnh nhân/phiếu khác hoặc hoạt chất tự khai từ client. Hoàn tất lượt khóa sửa đơn; điều chỉnh K4 không có trường đơn và không mở quyền sửa đơn đã khóa.
 
 ```json
-{"visit_id":1,"version":0,"items":[{"drug_code":"FAKE01","dosage":"Hướng dẫn giả lập A","quantity":1}]}
+{"visit_id":1,"version":0,"items":[{"drug_code":"FAKE04","dosage":"Hướng dẫn giả lập A","quantity":1}]}
 ```
 
-Danh sách không rỗng. Chọn mã có trong danh mục; không lặp cùng thuốc. Liều dùng là trường chữ bắt buộc, không chứa NUL, tối đa 500 ký tự (giới hạn kỹ thuật). Số lượng là số nguyên 1–99 như bản Dots; không có kiểm tra ngưỡng liều lâm sàng. Phản hồi thành công `{visit_id,version,items}`; từng dòng giữ `drug_code,name,ingredient,strength,dosage,quantity,catalog_revision` tại thời điểm lưu.
+PATCH thay toàn bộ đơn. Version 0 tạo, sửa dùng version vừa đọc. Danh sách không rỗng; mã có trong danh mục và không lặp cùng thuốc; liều là chữ bắt buộc, không chứa NUL, tối đa 500 ký tự; số lượng nguyên 1–99 như Dots. Thành công trả `{visit_id,version,items}`. Dòng đã lưu là ảnh chụp `drug_code,name,ingredients,strength,dosage,quantity,catalog_revision` chứ không tra lại tên sau này.
 
-## Dị ứng, lỗi và xác nhận
+## Cổng dị ứng và xác nhận (C2)
 
-- `unknown` (kể cả thiếu lịch sử) hoặc bản `present` chỉ chứa ký tự vô hình/dấu câu (không còn từ nào sau chuẩn hóa) chặn toàn đơn và trả từng số dòng. `present` chặn các dòng có tên hoặc hoạt chất trùng. `none` hoặc `present` không khớp thì lưu bình thường. Không ghi một phần và không coi `unknown` là không dị ứng.
-- Sau khi nhận cảnh báo, hiển thị `allergy` (ID, trạng thái gốc, chi tiết), `blocking_lines` (số dòng từ 1, mã, tên và hoạt chất) và `review_items` (toàn bộ dòng, gồm liều, số lượng và revision danh mục). Dùng mã lỗi để phân biệt chốt chặn, không suy từ trạng thái gốc khi bản đánh giá không đọc được. Chỉ gửi lại `confirmation_token` khi người dùng xác nhận rõ và nhập `override_reason` (1–500 ký tự có nội dung). Không tự gửi lại xác nhận.
-- HMAC SHA‑256 phía máy chủ buộc mã xác nhận vào bác sĩ, lượt (cả version lượt), bệnh nhân, version đơn, ID/trạng thái/chi tiết bản dị ứng hiện hành và toàn bộ dòng theo thứ tự, gồm liều, số lượng và revision danh mục. Đổi nội dung, đổi lịch sử dị ứng, bàn giao lượt, bản đơn mới hoặc đổi danh mục làm mã cũ không dùng được để lưu nội dung mới. Khởi động lại máy chủ cũng vô hiệu hóa mã chờ. Một lần lưu thành công tăng version, không thể phát lại mã để ghi thêm.
-- Với `RX_CONFIRMATION_STALE`, client phải hiển thị lại đánh giá. Chỉ có mã mới nếu vẫn bị chặn; nếu hiện không bị chặn thì gửi lại không kèm mã/lý do. Không chuyển lý do đã nhập sang lần xác nhận mới một cách tự động.
+- `none`: lưu bình thường, không gửi xác nhận. `unknown` (hoặc thiếu lịch sử/chi tiết không còn từ đọc được sau chuẩn hóa): chặn toàn đơn. Nếu trùng bất kỳ tên thuốc/hoạt chất nào: chặn các dòng liên quan và trả `blocking_lines[].matched_ingredients` (tên hiển thị thực), `matched_name` và số dòng từ 1. Lưu vượt hai trường hợp này cần **`confirmation_token` + `override_reason`**.
+- `present` và không có trùng tự động: vẫn **chặn để bác sĩ đối chiếu nội dung dị ứng tự do**. Client hiển thị bản `allergy` và toàn bộ `review_items`; chỉ sau thao tác xác nhận rõ ràng mới gửi lại **`review_confirmation_token`**, không gửi lý do lưu vượt. Không dùng cờ boolean, không dùng token của luồng khác, không tự động xác nhận. Bỏ token cục bộ ngay khi người dùng sửa nội dung.
+- HMAC SHA‑256 ràng buộc mục đích (đối chiếu/lưu vượt), bác sĩ, lượt và version lượt, bệnh nhân, version đơn, ID/trạng thái/chi tiết dị ứng, toàn bộ dòng theo thứ tự gồm **từng hoạt chất**, liều, số lượng và revision danh mục. Thay đổi dữ liệu làm mã cũ không dùng được. Tải lại đánh giá khi nhận mã mới; không tự gửi lại lý do/mã. Khởi động lại máy chủ cũng vô hiệu mã chờ.
 
-| HTTP | Mã | Ý nghĩa |
-|---|---|---|
-| 403 | `khong_phai_chu_luot` | Bác sĩ không phải chủ lượt; mọi tuyến đơn. Vai trò không phải bác sĩ trả `FORBIDDEN`. |
-| 404 | `RECORD_NOT_FOUND` | Không có lượt hoặc chưa có đơn được lưu. |
-| 409 | `EXAM_LOCKED`, `RX_EXAM_REQUIRED` | Lượt không cho ghi hoặc cần lưu nháp phiếu trước. |
-| 409 | `STALE_VERSION` | Đơn đã đổi; đọc lại, không tự ghi đè. |
-| 409 | `RX_ALLERGY_UNKNOWN`, `RX_ALLERGY_MATCH` | Cổng dị ứng chặn; trả `allergy_state,allergy,blocking_lines,review_items,confirmation_token`. |
-| 409 | `RX_CONFIRMATION_STALE` | Mã cũ/không hợp lệ; đánh giá mới như trên. |
-| 422 | `RX_OVERRIDE_REASON` | Đã có xác nhận đúng nhưng thiếu/null/rỗng lý do sau chuẩn hóa. |
-| 400 | `RX_DRUG_NOT_FOUND`, `RX_DUPLICATE_DRUG`, `RX_LINE_INVALID` | Sai dòng thuốc/liều/số lượng; trả `line` và `field`. Trường bắt buộc bị bỏ hoặc sai kiểu JSON trả lỗi input hiện có. |
+| HTTP | Mã và hướng xử lý |
+|---|---|
+| 403 | `khong_phai_chu_luot` với bác sĩ không phải chủ, cả đọc/ghi. Vai trò không phải bác sĩ trả `FORBIDDEN`. |
+| 404 | `RECORD_NOT_FOUND`: không có lượt hoặc chưa có đơn lưu. |
+| 409 | `EXAM_LOCKED`, `RX_EXAM_REQUIRED`: lượt không cho ghi hoặc cần có nháp. `STALE_VERSION`: đơn đã đổi, đọc lại thay vì ghi đè. |
+| 409 | `RX_INGREDIENTS_MISSING`: thiếu, không đủ hoặc chưa xác minh hoạt chất; trả `line`, `field`; không cấp mã lưu vượt, sửa danh mục trước. |
+| 409 | `RX_ALLERGY_UNKNOWN`, `RX_ALLERGY_MATCH`: cảnh báo lưu vượt; dùng `confirmation_token`. |
+| 409 | `RX_ALLERGY_REVIEW_REQUIRED`: bác sĩ phải đối chiếu ghi nhận với đơn; dùng `review_confirmation_token`. Không được coi là “không dị ứng”. |
+| 409 | `RX_CONFIRMATION_STALE`: mã cũ/sai loại; trả đánh giá mới với đúng loại mã nếu vẫn cần xác nhận. Khi hết chặn, cả hai mã là null. |
+| 422 | `RX_OVERRIDE_REASON`: mã lưu vượt đúng nhưng lý do thiếu/null/rỗng sau chuẩn hóa. |
+| 400 | `RX_DRUG_NOT_FOUND`, `RX_DUPLICATE_DRUG`, `RX_LINE_INVALID` có `line,field`; lỗi cấu trúc JSON, cả hai mã hoặc lý do dùng sai luồng trả lỗi input hiện có. |
 
-## Giao dịch và audit
+Các cảnh báo dị ứng trả `allergy_state,allergy,blocking_lines,review_items,confirmation_token,review_confirmation_token` chỉ sau khi đã kiểm chủ lượt. `blocking_lines` rỗng ở luồng đã đối chiếu; `review_items` vẫn có toàn bộ dòng.
 
-Kiểm tra quyền dùng `authorize_visit`. Giao dịch READ COMMITTED giữ khóa lượt đến commit, kiểm version đơn và sự tồn tại của nháp. Khóa dòng bệnh nhân xung đột với mọi lần K3 ghi lịch sử dị ứng, đọc lịch sử sau khi có khóa để dùng ảnh chụp mới. Khóa chia sẻ bảng danh mục xung đột khi nhập; đánh giá từ một trạng thái danh mục giữ đến commit. Cập nhật đơn và audit cùng giao dịch, lỗi audit cũng hủy ghi đơn. Lần lưu lại luôn đánh giá dị ứng hiện tại, không coi quyết định ghi trước đó là quyền lưu vượt lâu dài.
+## Giao dịch, audit và phạm vi auth
 
-Audit bất biến ghi bác sĩ, thời điểm và ID lượt/phiếu/đơn (cùng ID nghiệp vụ). `rx.override` lưu version đơn, loại chặn, dòng thuốc liên quan tại thời điểm đó, ảnh chụp dị ứng và lý do; không lưu mã xác nhận. `rx.save` và `rx.view` không ghi nội dung bệnh nhân/đơn. Coi audit vượt là thông tin nhạy cảm, chỉ truy cập trong phạm vi quản trị được phép. Không xuất nhật ký này lên repo công khai.
+Kiểm chủ lượt dùng `authorize_visit`. PATCH đơn chạy READ COMMITTED trên kết nối riêng để đọc dữ liệu mới sau khi chờ khóa; đường lưu nội bộ từ chối isolation khác. Giữ khóa lượt, khóa dòng bệnh nhân (xung đột với ghi dị ứng K3), và khóa chia sẻ hai bảng danh mục/hoạt chất (xung đột nhập) đến commit. Kiểm version, chốt dị ứng, ghi đơn và audit cùng một giao dịch. Hai yêu cầu cùng version không thể cùng thắng.
+
+`rx.override` ghi kiểu chặn, bản dị ứng, lý do và dòng thuốc gây chặn cùng version đơn. `rx.review` ghi riêng trong `rx_review`: `NO_AUTOMATIC_MATCH`, ảnh chụp dị ứng, toàn bộ dòng đã đối chiếu và version đơn; không ghi mã xác nhận. Cả hai giữ người, thời điểm và ID lượt/phiếu/đơn. Audit append-only, nhạy cảm, không công khai. `rx.save`/`rx.view` không ghi nội dung hồ sơ.
+
+So với base, `auth.rs` chỉ thêm kiểu lỗi dùng chung: `RxExamRequired` (thiếu nháp), `RxLine` (mã/trường/dòng, gồm thiếu hoạt chất), `RxOverrideReason` (422), `RxAllergy` (cảnh báo có cấu trúc). Đã rút phần mở rộng READ COMMITTED cho toàn nhóm Examine; không đổi vai trò, kiểm Bearer, khóa tài khoản, hạn phiên hoặc kiểm thu hồi.

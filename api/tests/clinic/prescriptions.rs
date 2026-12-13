@@ -7,6 +7,9 @@ use store::{
     clinic::Creation,
 };
 
+#[path = "prescription_review.rs"]
+mod review;
+
 const CATALOG: &[u8] = include_bytes!("../../../docs/drugs.fake.csv");
 const RX: &str = "prescriptions";
 const READ: &str = "prescriptions?visit_id=1";
@@ -45,11 +48,23 @@ async fn catalog_search_reimport_and_batch_rejection() {
     assert_eq!(shared["items"].as_array().unwrap().len(), 2);
     assert_eq!(shared["items"][0]["code"], "FAKE01");
     assert_eq!(shared["items"][1]["code"], "FAKE03");
+    for query in ["chat+mau+mot", "CHAT+MAU+H%E2%80%8BAI"] {
+        let result = a.get(&owner, &format!("drugs?q={query}")).await;
+        assert_eq!(result["items"].as_array().unwrap().len(), 1);
+        assert_eq!(result["items"][0]["code"], "FAKE04");
+        assert_eq!(
+            result["items"][0]["ingredients"],
+            json!(["Chất Mẫu Một", "Chất Mẫu Hai"])
+        );
+    }
     for bad in [
         "ERR02,Thiếu cột",
         "ERR01,Tên mẫu khác,X,Y",
         "ERR02,Thử\u{2060}   MẪU,X,Y", // same batch, normalized name collision
         "ERR02,THU\u{200b}OC gia DO,X,Y", // existing catalog entry
+        "ERR02,Phối hợp,Chất X;Ch\u{2060}at x,Y",
+        "ERR02,Phối hợp,Chất X;\u{200b},Y",
+        "ERR02,Phối hợp,,Y",
     ] {
         let csv = format!("code,name,ingredient,strength\nERR01,Thu mau,X,Y\n{bad}\n");
         let s = Session::begin(&mut a.db, &admin, Permission::Admin)
@@ -136,7 +151,15 @@ async fn not_owner(a: &App, actor: &str) {
     ] {
         let denied = a.send(actor, method, path, "", data, 403).await;
         assert_eq!(denied["code"], "khong_phai_chu_luot");
-        assert!(denied.get("items").is_none() && denied.get("confirmation_token").is_none());
+        for field in [
+            "items",
+            "allergy",
+            "review_items",
+            "confirmation_token",
+            "review_confirmation_token",
+        ] {
+            assert!(denied.get(field).is_none());
+        }
     }
 }
 
@@ -165,6 +188,13 @@ async fn only_current_owner_can_prescribe_for_the_exact_exam() {
     );
     draft(&a, &owner, 1).await;
     not_owner(&a, &other).await;
+    for (method, path, data) in [
+        ("GET", "drugs", Value::Null),
+        ("GET", READ, Value::Null),
+        ("PATCH", RX, rx.clone()),
+    ] {
+        a.send("", method, path, "", data, 401).await;
+    }
     for role in [
         "manager",
         "reception",
@@ -176,8 +206,14 @@ async fn only_current_owner_can_prescribe_for_the_exact_exam() {
         "ksk",
     ] {
         let denied = a.actor(role).await;
-        a.send(&denied, "GET", READ, "", Value::Null, 403).await;
-        a.send(&denied, "PATCH", RX, "", rx.clone(), 403).await;
+        for (method, path, data) in [
+            ("GET", "drugs", Value::Null),
+            ("GET", READ, Value::Null),
+            ("PATCH", RX, rx.clone()),
+        ] {
+            let error = a.send(&denied, method, path, "", data, 403).await;
+            assert_eq!(error["code"], "FORBIDDEN");
+        }
     }
     for field in ["patient_id", "exam_id"] {
         let mut mixed = rx.clone();
@@ -221,7 +257,7 @@ async fn only_current_owner_can_prescribe_for_the_exact_exam() {
 #[tokio::test]
 async fn validate_all_items_before_saving_and_preserve_last_good_version() {
     let (a, owner) = fixture().await;
-    assess(&a, &owner, 1, "present", Some("Chất giả khác")).await;
+    assess(&a, &owner, 1, "none", None).await;
     let saved = a
         .send(&owner, "PATCH", RX, "", order(0, &["FAKE01"]), 200)
         .await;
@@ -263,10 +299,25 @@ fn confirm(mut order: Value, gate: &Value) -> Value {
     order
 }
 
+fn reviewed(mut order: Value, gate: &Value) -> Value {
+    assert!(gate["review_confirmation_token"].is_string());
+    assert!(gate["confirmation_token"].is_null());
+    order["review_confirmation_token"] = gate["review_confirmation_token"].clone();
+    order
+}
+
+async fn require_review(a: &App, owner: &str, rx: &Value) -> Value {
+    let gate = a.send(owner, "PATCH", RX, "", rx.clone(), 409).await;
+    assert_eq!(gate["code"], "RX_ALLERGY_REVIEW_REQUIRED");
+    assert_eq!(gate["allergy_state"], "present");
+    assert_eq!(gate["blocking_lines"], json!([]));
+    gate
+}
+
 async fn unchanged(a: &App) {
     a.check(
         "SELECT NOT EXISTS (SELECT FROM v2.prescriptions)
-        AND NOT EXISTS (SELECT FROM v2.audit_log WHERE action IN ('rx.save','rx.override'))",
+        AND NOT EXISTS (SELECT FROM v2.audit_log WHERE action IN ('rx.save','rx.override','rx.review'))",
     )
     .await;
 }
@@ -516,18 +567,22 @@ async fn concurrent_drug_replacement_wins_over_an_old_confirmation() {
         .session(a.get(&owner, "session").await["id"].as_i64().unwrap())
         .await;
     assess(&a, &owner, 1, "present", Some("Thuốc Giả Đỏ")).await;
-    a.send(&owner, "PATCH", RX, "", order(0, &["FAKE02"]), 200)
+    let initial = order(0, &["FAKE02"]);
+    let review = require_review(&a, &owner, &initial).await;
+    a.send(&owner, "PATCH", RX, "", reviewed(initial, &review), 200)
         .await;
     let rx = order(1, &["FAKE01"]);
     let gate = a.send(&owner, "PATCH", RX, "", rx.clone(), 409).await;
     assert_eq!(gate["code"], "RX_ALLERGY_MATCH");
 
+    let updated = order(1, &["FAKE03"]);
+    let review = require_review(&a, &second, &updated).await;
     let (mut db, pid) = writer().await;
     let s = Session::begin(&mut db, &second, Permission::Examine)
         .await
         .unwrap();
     let replacement = s
-        .save_prescription(serde_json::from_value(order(1, &["FAKE03"])).unwrap())
+        .save_prescription(serde_json::from_value(reviewed(updated, &review)).unwrap())
         .await
         .unwrap();
     let (stale, ()) = tokio::join!(
@@ -609,12 +664,15 @@ async fn concurrent_catalog_edit_invalidates_pending_override() {
         }
     );
     assert_eq!(stale["code"], "RX_CONFIRMATION_STALE");
-    assert_eq!(stale["blocking_lines"][0]["ingredient"], "Chất mẫu mới");
+    assert_eq!(
+        stale["review_items"][0]["ingredients"],
+        json!(["Chất mẫu mới"])
+    );
     unchanged(&a).await;
     let saved = a
         .send(&owner, "PATCH", RX, "", confirm(rx, &stale), 200)
         .await;
-    assert_eq!(saved["items"][0]["ingredient"], "Chất mẫu mới");
+    assert_eq!(saved["items"][0]["ingredients"], json!(["Chất mẫu mới"]));
     assert_eq!(saved["items"][0]["catalog_revision"], 2);
     a.check(
         "SELECT count(*)=1 FROM v2.audit_log WHERE action='rx.override'

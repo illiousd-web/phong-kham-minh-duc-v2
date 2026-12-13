@@ -309,11 +309,10 @@ impl<'a> Session<'a> {
         let digest = Sha256::digest(token.as_bytes()).to_vec();
         let tx = client.transaction().await?;
         // Re-read with a fresh snapshot after waiting for identity review
-        // or for the receiving doctor's lock during a handoff, or after
-        // serializing a prescription with an allergy update.
+        // or for the receiving doctor's lock during a handoff.
         if matches!(
             permission,
-            Permission::Reception | Permission::TransferVisit | Permission::Examine
+            Permission::Reception | Permission::TransferVisit
         ) {
             tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .await?;

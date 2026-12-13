@@ -8,12 +8,19 @@ struct Drug {
     code: String,
     name: String,
     name_key: String,
-    ingredient: String,
-    ingredient_key: String,
+    ingredients: Vec<(String, String)>,
     strength: String,
 }
 
 type Import<T> = std::result::Result<T, String>;
+
+// The synthetic format recognizes one separator only. Do not interpret
+// compound names or guess whether punctuation means a mixture.
+pub(super) fn valid_ingredient_key(key: &str) -> bool {
+    key.len() <= 1024
+        && key.chars().any(char::is_alphanumeric)
+        && !key.contains(['+', ';', ',', '/', '|', '&'])
+}
 
 // The csv reader is intentionally permissive about stray/unclosed quotes.
 // Our file format has one record per line; require balanced, escaped quotes.
@@ -92,7 +99,23 @@ fn parse(bytes: &[u8]) -> Import<Vec<Drug>> {
             Ok(k)
         };
         let name_key = key(&name, "name")?;
-        let ingredient_key = key(&ingredient, "ingredient")?;
+        // Keep the original 300-character CSV cell bound. With separators
+        // and at least one character per part this gives at most 150 parts.
+        if ingredient.chars().count() > 300 {
+            return Err(error("ingredient quá 300 ký tự"));
+        }
+        let mut ingredients = Vec::new();
+        let mut seen = HashSet::new();
+        for part in ingredient.split(';') {
+            let part_key = key(part, "ingredient")?;
+            if !valid_ingredient_key(&part_key) {
+                return Err(error("dùng dấu chấm phẩy ASCII (;) để tách hoạt chất"));
+            }
+            if !seen.insert(part_key.clone()) {
+                return Err(error("trùng khóa hoạt chất trong cùng thuốc"));
+            }
+            ingredients.push((part.to_owned(), part_key));
+        }
         key(&strength, "strength")?;
         if !codes.insert(code.clone()) {
             return Err(error("trùng mã"));
@@ -104,8 +127,7 @@ fn parse(bytes: &[u8]) -> Import<Vec<Drug>> {
             code,
             name,
             name_key,
-            ingredient,
-            ingredient_key,
+            ingredients,
             strength,
         });
     }
@@ -122,7 +144,7 @@ impl Session<'_> {
         let drugs = parse(bytes)?;
         let db_error = "Không nhập được danh mục thuốc vào CSDL";
         self.tx
-            .batch_execute("LOCK TABLE v2.drugs IN SHARE ROW EXCLUSIVE MODE")
+            .batch_execute("LOCK TABLE v2.drugs, v2.drug_ingredients IN SHARE ROW EXCLUSIVE MODE")
             .await
             .map_err(|_| db_error)?;
 
@@ -145,33 +167,62 @@ impl Session<'_> {
                 "CSV thuốc dòng {line}: trùng khóa tên thuốc với mã khác trong danh mục"
             ));
         }
-        let stmt = self
+        // Compare both ordered arrays, including the original spelling.
+        // A change to any parent or child field advances the revision once.
+        let upsert = self.tx.prepare(
+            "INSERT INTO v2.drugs AS d (code,name,name_key,strength,ingredient_count,ingredients_verified)
+             VALUES ($1,$2,$3,$4,cardinality($5::text[]),true)
+             ON CONFLICT (code) DO UPDATE SET name=excluded.name,name_key=excluded.name_key,
+               strength=excluded.strength,revision=d.revision+1,
+               ingredient_count=excluded.ingredient_count,ingredients_verified=true
+             WHERE NOT d.ingredients_verified
+                OR (d.name,d.name_key,d.strength,d.ingredient_count)
+                   IS DISTINCT FROM (excluded.name,excluded.name_key,excluded.strength,excluded.ingredient_count)
+                OR ARRAY(SELECT i.name FROM v2.drug_ingredients i
+                         WHERE i.drug_code=$1 ORDER BY i.position) <> $5
+                OR ARRAY(SELECT i.name_key FROM v2.drug_ingredients i
+                         WHERE i.drug_code=$1 ORDER BY i.position) <> $6::text[]
+                OR EXISTS (SELECT FROM v2.drug_ingredients i
+                           WHERE i.drug_code=$1 AND i.position>d.ingredient_count)"
+        ).await.map_err(|_| db_error)?;
+        let insert_parts = self
             .tx
             .prepare(
-                "INSERT INTO v2.drugs AS d (code,name,name_key,ingredient,ingredient_key,strength)
-             VALUES ($1,$2,$3,$4,$5,$6)
-             ON CONFLICT (code) DO UPDATE SET name=excluded.name,name_key=excluded.name_key,
-               ingredient=excluded.ingredient,ingredient_key=excluded.ingredient_key,
-               strength=excluded.strength,revision=d.revision+1
-             WHERE (d.name,d.name_key,d.ingredient,d.ingredient_key,d.strength)
-               IS DISTINCT FROM (excluded.name,excluded.name_key,excluded.ingredient,
-                                 excluded.ingredient_key,excluded.strength)",
+                "INSERT INTO v2.drug_ingredients(drug_code,position,name,name_key)
+             SELECT $1,p.n::integer,p.name,p.name_key
+             FROM unnest($2::text[],$3::text[]) WITH ORDINALITY p(name,name_key,n)",
             )
             .await
             .map_err(|_| db_error)?;
         for d in drugs {
-            self.tx
+            let (parts, part_keys): (Vec<_>, Vec<_>) = d.ingredients.into_iter().unzip();
+            let changed = self
+                .tx
                 .execute(
-                    &stmt,
+                    &upsert,
                     &[
                         &d.code,
                         &d.name,
                         &d.name_key,
-                        &d.ingredient,
-                        &d.ingredient_key,
                         &d.strength,
+                        &parts,
+                        &part_keys,
                     ],
                 )
+                .await
+                .map_err(|_| db_error)?;
+            if changed == 0 {
+                continue;
+            }
+            self.tx
+                .execute(
+                    "DELETE FROM v2.drug_ingredients WHERE drug_code=$1",
+                    &[&d.code],
+                )
+                .await
+                .map_err(|_| db_error)?;
+            self.tx
+                .execute(&insert_parts, &[&d.code, &parts, &part_keys])
                 .await
                 .map_err(|_| db_error)?;
         }
@@ -187,20 +238,41 @@ impl Session<'_> {
         if after.contains('\0') {
             return Err(Error::Invalid);
         }
+        // Filter with EXISTS rather than a filtering join: a match on a
+        // single ingredient must still return every part in original order.
         let rows = self.tx.query(
-            "SELECT code,name,ingredient,strength,revision FROM v2.drugs
-             WHERE code>$1 AND (strpos(code,$2)>0 OR strpos(name_key,$3)>0 OR strpos(ingredient_key,$3)>0)
-             ORDER BY code LIMIT 51",
+            "SELECT d.code,d.name,d.strength,d.revision,
+                    ARRAY(SELECT i.name FROM v2.drug_ingredients i
+                          WHERE i.drug_code=d.code ORDER BY i.position) AS ingredients,
+                    ARRAY(SELECT i.name_key FROM v2.drug_ingredients i
+                          WHERE i.drug_code=d.code ORDER BY i.position) AS ingredient_keys,
+                    d.ingredients_verified AND d.ingredient_count=(
+                        SELECT count(*) FROM v2.drug_ingredients i WHERE i.drug_code=d.code)
+                    AND NOT EXISTS (SELECT FROM v2.drug_ingredients i
+                                    WHERE i.drug_code=d.code AND i.position>d.ingredient_count) AS verified
+             FROM v2.drugs d
+             WHERE d.code>$1 AND (strpos(d.code,$2)>0 OR strpos(d.name_key,$3)>0
+                   OR EXISTS (SELECT FROM v2.drug_ingredients i
+                              WHERE i.drug_code=d.code AND strpos(i.name_key,$3)>0))
+             ORDER BY d.code LIMIT 51",
             &[&after, &q.to_ascii_uppercase(), &q]).await?;
         let items = rows
             .iter()
             .map(|row| {
+                let parts = row.get::<_, Vec<String>>("ingredients");
+                let keys = row.get::<_, Vec<String>>("ingredient_keys");
+                let verified = row.get::<_, bool>("verified")
+                    && parts
+                        .iter()
+                        .zip(&keys)
+                        .all(|(part, key)| valid_ingredient_key(key) && drug_key(part) == *key);
                 json!({
-                    "code": row.get::<_, &str>(0),
-                    "name": row.get::<_, &str>(1),
-                    "ingredient": row.get::<_, &str>(2),
-                    "strength": row.get::<_, &str>(3),
-                    "revision": row.get::<_, i64>(4)
+                    "code": row.get::<_, &str>("code"),
+                    "name": row.get::<_, &str>("name"),
+                    "ingredients": parts,
+                    "ingredients_verified": verified,
+                    "strength": row.get::<_, &str>("strength"),
+                    "revision": row.get::<_, i64>("revision")
                 })
             })
             .collect();
@@ -217,14 +289,50 @@ mod tests {
     #[test]
     fn demo_and_quoted_csv_keep_display_fields() {
         let drugs = parse(include_bytes!("../../../docs/drugs.fake.csv")).unwrap();
-        assert_eq!(drugs.len(), 3);
-        assert_eq!(drugs[0].ingredient_key, drugs[2].ingredient_key);
+        assert_eq!(drugs.len(), 4);
+        assert_eq!(drugs[0].ingredients, drugs[2].ingredients);
+        assert_eq!(
+            drugs[3].ingredients,
+            [
+                ("Chất Mẫu Một".to_owned(), "chat mau mot".to_owned()),
+                ("Chất Mẫu Hai".to_owned(), "chat mau hai".to_owned())
+            ]
+        );
         let csv = format!("\u{feff}{HEADER}A,\"  Đỏ, \"\"Mẫu\"\"  \",Hoạ\u{200d}t chất,Mẫu\r\n");
         let d = parse(csv.as_bytes()).unwrap().pop().unwrap();
         assert_eq!(d.name, "  Đỏ, \"Mẫu\"  ");
         assert_eq!(d.name_key, "do, \"mau\"");
-        assert_eq!(d.ingredient, "Hoạ\u{200d}t chất");
-        assert_eq!(d.ingredient_key, "hoat chat");
+        assert_eq!(d.ingredients[0].0, "Hoạ\u{200d}t chất");
+        assert_eq!(d.ingredients[0].1, "hoat chat");
+    }
+
+    #[test]
+    fn validates_every_component_after_normalization() {
+        for bad in [
+            ";X",
+            "X;",
+            "X;;Y",
+            "X; ",
+            "X;\u{2060}",
+            "X;!",
+            "X;Y;X",
+            "Đỏ;D\u{200d}O",
+            "A+B",
+            "A＋B",
+            "A；B",
+            "A/B",
+            "A|B",
+            "A&B",
+            "\"A,B\"",
+        ] {
+            let csv = format!("{HEADER}A,Tên,{bad},Mức\n");
+            assert!(
+                parse(csv.as_bytes()).is_err_and(|e| e.contains("dòng 2")),
+                "{bad:?}"
+            );
+        }
+        let csv = format!("{HEADER}A,Tên,{};B,Mức\n", "A".repeat(299));
+        assert!(parse(csv.as_bytes()).is_err());
     }
 
     #[test]

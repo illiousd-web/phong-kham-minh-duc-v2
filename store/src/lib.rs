@@ -12,6 +12,8 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/005.sql"),
     include_str!("../migrations/006.sql"),
     include_str!("../migrations/007.sql"),
+    include_str!("../migrations/008.sql"),
+    include_str!("../migrations/009.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -178,7 +180,37 @@ mod tests {
         )
         .await
         .unwrap();
+        // A v7 ingredient was free text, even for compounds. Backfill the
+        // exact legacy value but never treat it as a verified ingredient list.
+        apply(&mut a, &STEPS[..7]).await.unwrap();
+        a.batch_execute(
+            "INSERT INTO v2.drugs(code,name,name_key,ingredient,ingredient_key,strength,revision)
+             VALUES ('OLD1','Mẫu Một','mau mot','Mẫu A','mau a','Mức giả',3),
+                    ('OLD2','Mẫu Hai','mau hai','Đỏ + Xanh','do + xanh','Mức giả',4);",
+        )
+        .await
+        .unwrap();
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
+        let rows = a
+            .query(
+                "SELECT d.code,i.name,i.name_key,d.revision FROM v2.drugs d
+             JOIN v2.drug_ingredients i ON i.drug_code=d.code
+             WHERE NOT d.ingredients_verified AND d.ingredient_count=1 AND i.position=1
+             ORDER BY d.code",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, (code, name, key, rev)) in rows.iter().zip([
+            ("OLD1", "Mẫu A", "mau a", 3),
+            ("OLD2", "Đỏ + Xanh", "do + xanh", 4),
+        ]) {
+            assert_eq!(row.get::<_, &str>(0), code);
+            assert_eq!(row.get::<_, &str>(1), name);
+            assert_eq!(row.get::<_, &str>(2), key);
+            assert_eq!(row.get::<_, i64>(3), rev);
+        }
         assert_eq!(
             a.query_one("SELECT doctor_id FROM v2.visits WHERE patient_id=1", &[])
                 .await

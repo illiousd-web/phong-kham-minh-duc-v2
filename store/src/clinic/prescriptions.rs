@@ -5,6 +5,7 @@ use std::{collections::HashSet, sync::OnceLock};
 
 const RX_UNKNOWN: &str = "RX_ALLERGY_UNKNOWN";
 const RX_MATCH: &str = "RX_ALLERGY_MATCH";
+const RX_REVIEW: &str = "RX_ALLERGY_REVIEW_REQUIRED";
 const RX_STALE: &str = "RX_CONFIRMATION_STALE";
 
 #[derive(Deserialize)]
@@ -14,6 +15,7 @@ pub struct SavePrescription {
     version: i64,
     items: Vec<RequestedLine>,
     confirmation_token: Option<String>,
+    review_confirmation_token: Option<String>,
     override_reason: Option<String>,
 }
 
@@ -29,7 +31,7 @@ struct RequestedLine {
 struct SnapshotLine {
     drug_code: String,
     name: String,
-    ingredient: String,
+    ingredients: Vec<String>,
     strength: String,
     dosage: String,
     quantity: i64,
@@ -41,7 +43,8 @@ struct BlockingLine<'a> {
     line: usize,
     drug_code: &'a str,
     name: &'a str,
-    ingredient: &'a str,
+    matched_name: bool,
+    matched_ingredients: Vec<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -72,7 +75,7 @@ fn confirmation_mac(input: &Confirmation<'_>) -> Result<Hmac<Sha256>> {
     }
     let mut mac = Hmac::<Sha256>::new_from_slice(KEY.get().ok_or(Error::Unavailable)?)
         .map_err(|_| Error::Unavailable)?;
-    mac.update(b"minhduc-rx-confirmation-v1\0");
+    mac.update(b"minhduc-rx-confirmation-v2\0");
     mac.update(&serde_json::to_vec(input).map_err(|_| Error::Invalid)?);
     Ok(mac)
 }
@@ -102,6 +105,13 @@ fn field_error(line: usize, field: &'static str) -> Error {
     }
 }
 
+enum Audit {
+    View,
+    Save,
+    Override(Value),
+    Review(Value),
+}
+
 impl Session<'_> {
     pub async fn read_prescription(&self, id: i64) -> Result<Value> {
         self.checked_visit(id, None, VisitAction::RxRead).await?;
@@ -113,15 +123,41 @@ impl Session<'_> {
             )
             .await?
             .ok_or(Error::MissingRecord)?;
-        self.audit_prescription("rx.view", id, None).await?;
-        Ok(
-            json!({"visit_id":id,"version":row.get::<_,i64>("version"),"items":row.get::<_,Value>("items")}),
-        )
+        let mut items: Value = row.get("items");
+        // Preserve immutable historical data at rest; adapt the v7 result shape.
+        if let Some(lines) = items.as_array_mut() {
+            for line in lines {
+                if let Some(line) = line.as_object_mut()
+                    && let Some(ingredient) = line.remove("ingredient")
+                {
+                    line.entry("ingredients")
+                        .or_insert_with(|| json!([ingredient]));
+                }
+            }
+        }
+        self.audit_prescription(id, Audit::View).await?;
+        Ok(json!({"visit_id":id,"version":row.get::<_,i64>("version"),"items":items}))
     }
 
     pub async fn save_prescription(&self, request: SavePrescription) -> Result<Value> {
         let id = request.visit_id;
         let visit = self.checked_visit(id, None, VisitAction::RxSave).await?;
+        // API opts in only for this route. Fail closed for any future caller
+        // using a fixed transaction snapshot across the lock boundaries.
+        if !self
+            .tx
+            .query_one(
+                "SELECT current_setting('transaction_isolation') = 'read committed'",
+                &[],
+            )
+            .await?
+            .get::<_, bool>(0)
+        {
+            return Err(Error::Unavailable);
+        }
+        if request.confirmation_token.is_some() && request.review_confirmation_token.is_some() {
+            return Err(Error::Field("review_confirmation_token"));
+        }
         let patient: i64 = visit.get("patient_id");
         let visit_version: i64 = visit.get("version");
         let version = self
@@ -171,11 +207,10 @@ impl Session<'_> {
         let unknown =
             allergy.state == "unknown" || (allergy.state == "present" && detail_words.is_empty());
 
-        // Import obtains SHARE ROW EXCLUSIVE. The table is small and intended
-        // for offline managed imports; SHARE allows parallel prescription saves
-        // while providing one consistent catalog revision set for this transaction.
+        // Lock in import order. SHARE conflicts with catalog writes and keeps
+        // parent rows and every component consistent through the save.
         self.tx
-            .batch_execute("LOCK TABLE v2.drugs IN SHARE MODE")
+            .batch_execute("LOCK TABLE v2.drugs, v2.drug_ingredients IN SHARE MODE")
             .await?;
         for (index, item) in request.items.iter().enumerate() {
             if item.drug_code.contains('\0') {
@@ -188,7 +223,11 @@ impl Session<'_> {
             .map(|item| item.drug_code.as_str())
             .collect();
         let entries = self.tx.query(
-            "SELECT code,name,name_key,ingredient,ingredient_key,strength,revision FROM v2.drugs WHERE code=ANY($1)",
+            "SELECT d.code,d.name,d.name_key,d.strength,d.revision,d.ingredients_verified,d.ingredient_count,
+                ARRAY(SELECT i.name FROM v2.drug_ingredients i WHERE i.drug_code=d.code ORDER BY i.position) AS ingredients,
+                ARRAY(SELECT i.name_key FROM v2.drug_ingredients i WHERE i.drug_code=d.code ORDER BY i.position) AS ingredient_keys,
+                ARRAY(SELECT i.position FROM v2.drug_ingredients i WHERE i.drug_code=d.code ORDER BY i.position) AS positions
+             FROM v2.drugs d WHERE d.code=ANY($1)",
             &[&codes],
         ).await?;
         let by_code: std::collections::HashMap<_, _> = entries
@@ -206,12 +245,28 @@ impl Session<'_> {
                 code: "RX_DRUG_NOT_FOUND",
             })?;
             let name: String = drug.get("name");
-            let ingredient: String = drug.get("ingredient");
             let name_key: &str = drug.get("name_key");
-            let ingredient_key: &str = drug.get("ingredient_key");
-            if drug_key(&name) != name_key || drug_key(&ingredient) != ingredient_key {
-                // Never interpret a stale derived catalog key as a non-match.
+            if drug_key(&name) != name_key {
                 return Err(Error::Unavailable);
+            }
+            let ingredients: Vec<String> = drug.get("ingredients");
+            let keys: Vec<String> = drug.get("ingredient_keys");
+            let expected: i32 = drug.get("ingredient_count");
+            let positions: Vec<i32> = drug.get("positions");
+            if !drug.get::<_, bool>("ingredients_verified")
+                || ingredients.is_empty()
+                || usize::try_from(expected).ok() != Some(ingredients.len())
+                || !positions.into_iter().eq(1..=expected)
+                || ingredients.len() != keys.len()
+                || ingredients.iter().zip(&keys).any(|(name, key)| {
+                    !super::drugs::valid_ingredient_key(key) || drug_key(name) != *key
+                })
+            {
+                return Err(Error::RxLine {
+                    line,
+                    field: "drug_code",
+                    code: "RX_INGREDIENTS_MISSING",
+                });
             }
             if !seen.insert(name_key) {
                 return Err(Error::RxLine {
@@ -230,17 +285,23 @@ impl Session<'_> {
             {
                 return Err(field_error(line, "dosage"));
             }
-            if unknown
-                || (allergy.state == "present"
-                    && (phrase_in(&detail_words, name_key)
-                        || phrase_in(&detail_words, ingredient_key)))
-            {
-                blocked.push(index);
+            let matched_name =
+                !unknown && allergy.state == "present" && phrase_in(&detail_words, name_key);
+            let matched: Vec<_> = if !unknown && allergy.state == "present" {
+                keys.iter()
+                    .enumerate()
+                    .filter_map(|(i, key)| phrase_in(&detail_words, key).then_some(i))
+                    .collect()
+            } else {
+                vec![]
+            };
+            if unknown || matched_name || !matched.is_empty() {
+                blocked.push((index, matched_name, matched));
             }
             lines.push(SnapshotLine {
                 drug_code: item.drug_code,
                 name,
-                ingredient,
+                ingredients,
                 strength: drug.get("strength"),
                 dosage: item.dosage,
                 quantity: item.quantity,
@@ -249,25 +310,34 @@ impl Session<'_> {
         }
         let blocking_lines: Vec<_> = blocked
             .iter()
-            .map(|&i| BlockingLine {
-                line: i + 1,
-                drug_code: &lines[i].drug_code,
-                name: &lines[i].name,
-                ingredient: &lines[i].ingredient,
+            .map(|(i, matched_name, matched)| {
+                let row = &lines[*i];
+                BlockingLine {
+                    line: i + 1,
+                    drug_code: &row.drug_code,
+                    name: &row.name,
+                    matched_name: *matched_name,
+                    matched_ingredients: matched
+                        .iter()
+                        .map(|&j| row.ingredients[j].as_str())
+                        .collect(),
+                }
             })
             .collect();
-
-        let next = version.checked_add(1).ok_or(Error::Unavailable)?;
-        let override_audit = if blocking_lines.is_empty() {
-            if request.confirmation_token.is_some() {
-                return Err(warning(RX_STALE, &allergy, &blocking_lines, &lines, None));
-            }
-            if request.override_reason.is_some() {
-                return Err(Error::Field("override_reason"));
-            }
-            None
+        let gate = if unknown {
+            Some(RX_UNKNOWN)
+        } else if !blocked.is_empty() {
+            Some(RX_MATCH)
+        } else if allergy.state == "present" {
+            Some(RX_REVIEW)
         } else {
-            let outcome = if unknown { RX_UNKNOWN } else { RX_MATCH };
+            None
+        };
+        let provided_any =
+            request.confirmation_token.is_some() || request.review_confirmation_token.is_some();
+        let next = version.checked_add(1).ok_or(Error::Unavailable)?;
+        let audit = if let Some(outcome) = gate {
+            let manual = outcome == RX_REVIEW;
             let mac = confirmation_mac(&Confirmation {
                 actor: self.user.id,
                 visit: id,
@@ -278,41 +348,65 @@ impl Session<'_> {
                 items: &lines,
                 block_code: outcome,
             })?;
-            let token = hex::encode(mac.clone().finalize().into_bytes());
-            let Some(provided) = request.confirmation_token else {
+            let new_token = || hex::encode(mac.clone().finalize().into_bytes());
+            let provided = if manual {
+                request.review_confirmation_token.as_deref()
+            } else {
+                request.confirmation_token.as_deref()
+            };
+            if !provided.is_some_and(|token| {
+                token.len() == 64
+                    && hex::decode(token)
+                        .is_ok_and(|bytes| mac.clone().verify_slice(&bytes).is_ok())
+            }) {
                 return Err(warning(
-                    outcome,
+                    if provided_any { RX_STALE } else { outcome },
                     &allergy,
                     &blocking_lines,
                     &lines,
-                    Some(token),
+                    Some(new_token()),
+                    manual,
                 ));
-            };
-            if provided.len() != 64
-                || !hex::decode(&provided).is_ok_and(|bytes| mac.verify_slice(&bytes).is_ok())
-            {
+            }
+            if manual {
+                if request.override_reason.is_some() {
+                    return Err(Error::Field("override_reason"));
+                }
+                Audit::Review(json!({
+                    "result":"NO_AUTOMATIC_MATCH","allergy":allergy,
+                    "prescription_version":next,"review_items":lines,
+                }))
+            } else {
+                let reason = request
+                    .override_reason
+                    .as_deref()
+                    .map(clean)
+                    .filter(|s| !drug_key(s).is_empty())
+                    .ok_or(Error::RxOverrideReason)?;
+                if reason.contains('\0') || reason.chars().count() > 500 {
+                    return Err(Error::Field("override_reason"));
+                }
+                let confirmed_lines: Vec<_> = blocked.iter().map(|(i, _, _)| &lines[*i]).collect();
+                Audit::Override(
+                    json!({"block_code":outcome,"blocking_lines":blocking_lines,"allergy":allergy,
+                     "reason":reason,"prescription_version":next,"confirmed_lines":confirmed_lines}),
+                )
+            }
+        } else {
+            if provided_any {
                 return Err(warning(
                     RX_STALE,
                     &allergy,
                     &blocking_lines,
                     &lines,
-                    Some(token),
+                    None,
+                    false,
                 ));
             }
-            let reason = request
-                .override_reason
-                .as_deref()
-                .map(clean)
-                .filter(|s| !drug_key(s).is_empty())
-                .ok_or(Error::RxOverrideReason)?;
-            if reason.contains('\0') || reason.chars().count() > 500 {
+            if request.override_reason.is_some() {
                 return Err(Error::Field("override_reason"));
             }
-            let confirmed_lines: Vec<_> = blocked.iter().map(|&i| &lines[i]).collect();
-            Some(
-                json!({"block_code":outcome,"blocking_lines":blocking_lines,"allergy":allergy,"reason":reason,
-                        "prescription_version":next,"confirmed_lines":confirmed_lines}),
-            )
+            Audit::Save
         };
         let items = serde_json::to_value(lines).map_err(|_| Error::Invalid)?;
         let updated = if version == 0 {
@@ -329,23 +423,22 @@ impl Session<'_> {
         if updated != 1 {
             return Err(Error::Stale);
         }
-        let action = if override_audit.is_some() {
-            "rx.override"
-        } else {
-            "rx.save"
-        };
-        self.audit_prescription(action, id, override_audit).await?;
+        self.audit_prescription(id, audit).await?;
         Ok(json!({"visit_id":id,"version":next,"items":items}))
     }
 
-    async fn audit_prescription(&self, action: &str, id: i64, detail: Option<Value>) -> Result<()> {
-        self.tx
-            .execute(
-                "INSERT INTO v2.audit_log(actor_id,action,visit_id,prescription_id,rx_override)
-             VALUES ($1,$2,$3,$3,$4)",
-                &[&self.user.id, &action, &id, &detail],
-            )
-            .await?;
+    async fn audit_prescription(&self, id: i64, detail: Audit) -> Result<()> {
+        let (action, override_detail, review) = match detail {
+            Audit::View => ("rx.view", None, None),
+            Audit::Save => ("rx.save", None, None),
+            Audit::Override(detail) => ("rx.override", Some(detail), None),
+            Audit::Review(detail) => ("rx.review", None, Some(detail)),
+        };
+        self.tx.execute(
+            "INSERT INTO v2.audit_log(actor_id,action,visit_id,prescription_id,rx_override,rx_review)
+             VALUES ($1,$2,$3,$3,$4,$5)",
+            &[&self.user.id,&action,&id,&override_detail,&review],
+        ).await?;
         Ok(())
     }
 }
@@ -356,10 +449,13 @@ fn warning(
     lines: &[BlockingLine<'_>],
     review_items: &[SnapshotLine],
     token: Option<String>,
+    manual: bool,
 ) -> Error {
     Error::RxAllergy {
         outcome,
         warning: json!({"allergy_state":allergy.state,"allergy":allergy,"blocking_lines":lines,
-                        "review_items":review_items,"confirmation_token":token}),
+                        "review_items":review_items,
+                        "confirmation_token":if manual {None} else {token.as_deref()},
+                        "review_confirmation_token":if manual {token.as_deref()} else {None}}),
     }
 }

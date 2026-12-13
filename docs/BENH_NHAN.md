@@ -1,6 +1,6 @@
 # K3 — Bệnh nhân, tiếp đón và hàng chờ
 
-API máy chủ đang phát triển. Chỉ dùng dữ liệu giả. Chạy `cargo run --locked -p api -- migrate` trước khi khởi động máy chủ. Health phải trả `migration_version` bằng 7. Xem [xác thực](XAC_THUC.md) và [HTTPS trong LAN](HTTPS_NOI_BO.md).
+API máy chủ đang phát triển. Chỉ dùng dữ liệu giả. Chạy `cargo run --locked -p api -- migrate` trước khi khởi động máy chủ. Health phải trả `migration_version` bằng 9. Xem [xác thực](XAC_THUC.md) và [HTTPS trong LAN](HTTPS_NOI_BO.md).
 
 ## Hợp đồng và quyền
 
