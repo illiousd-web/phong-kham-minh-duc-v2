@@ -63,12 +63,18 @@ impl Session<'_> {
     pub async fn administrative(&self, id: i64) -> Result<Value> {
         self.require(Permission::AdministrativeRead)?;
         if !Permission::Reception.allows(&self.user.roles) {
-            // Pin the doctor's assignment while reading. No access by patient
-            // ID alone, including requests made after a transfer.
-            self.tx.query_opt(
-                "SELECT id FROM v2.visits WHERE patient_id=$1 AND doctor_id=$2 LIMIT 1 FOR SHARE",
-                &[&id,&self.user.id],
-            ).await?.ok_or(Error::Forbidden)?;
+            // Hold the current assignment while reading. A visit that has
+            // ended or moved to another doctor does not authorize this read.
+            self.tx
+                .query_opt(
+                    "SELECT id FROM v2.visits
+                 WHERE patient_id=$1 AND doctor_id=$2
+                   AND status IN ('registered','waiting','in_progress')
+                 LIMIT 1 FOR SHARE",
+                    &[&id, &self.user.id],
+                )
+                .await?
+                .ok_or(Error::Forbidden)?;
         }
         let row = self
             .tx

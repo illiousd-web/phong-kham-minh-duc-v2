@@ -50,7 +50,7 @@ Dùng HTTPS và phiên K1. Quản lý, quản trị, lễ tân, bác sĩ, thủ 
 
 | Tuyến trong `/api/v2` | Quyền và hành vi |
 | --- | --- |
-| `GET patients/administrative?id=<id>` | Lễ tân đọc; bác sĩ chỉ đọc bệnh nhân thuộc lượt được giao/sở hữu theo quyền hiện có. |
+| `GET patients/administrative?id=<id>` | Lễ tân đọc; bác sĩ chỉ đọc khi chính mình phụ trách lượt của bệnh nhân ở trạng thái `registered`, `waiting` hoặc `in_progress`. Chỉ có lượt cũ đã hoàn tất/hủy, lượt chưa được giao hoặc lượt của bác sĩ khác: HTTP 403 `FORBIDDEN`. |
 | `PATCH patients/administrative` | Lễ tân sửa; gửi `{id,version,patient:{...}}` với phiên bản hồ sơ và các trường đã thay đổi trong `patient`. Bỏ trường thì giữ nguyên, gửi `null` thì xóa. Lịch sử cũ → mới nằm trong hồ sơ bảo vệ của bệnh nhân, không đưa giá trị vào log vận hành. |
 | `GET/PATCH clinic-profile` | Quản lý đọc/sửa một hồ sơ phòng khám. GET trả phiên bản mới nhất (0 nếu chưa khai); PATCH cần `expected_version` và lý do; tên bắt buộc khi lập lần đầu và không được xóa. Các trường còn lại: địa chỉ, SĐT, số giấy phép, người chịu trách nhiệm, đường dẫn logo tương đối trong thư mục logo phía máy chủ. Chưa đọc tệp logo hay đổi mẫu in. |
 | `GET practitioners`, `GET/PATCH users/practitioner` | Quản lý liệt kê tài khoản có vai trò bác sĩ, xem theo `user_id` và lưu phiên bản chỉ ghi thêm: họ tên in, chức danh, số CCHH, phạm vi, ngày cấp ISO và nơi cấp. Không thay đổi vai trò/quyền của tài khoản. |

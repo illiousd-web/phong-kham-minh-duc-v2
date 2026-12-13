@@ -308,3 +308,100 @@ async fn k17_only_active_choices_correct_parent_and_snapshot_after_reload() {
     assert!(p["occupation"].is_null() && p["occupation_code"].is_null());
     assert_eq!(p["commune"], "Xã giả B1");
 }
+
+#[tokio::test]
+async fn k17_doctor_cannot_read_administrative_profile_after_own_visit_completes() {
+    let a = App::start().await;
+    let desk = a.actor("reception").await;
+    let doctor = a.actor("doctor").await;
+    add(&a, &desk, "lượt đã hoàn tất").await;
+    a.db.execute(
+        "INSERT INTO v2.icd(code,name,search_name) VALUES ('FAKE01','Chẩn đoán giả','chan doan gia')",
+        &[],
+    ).await.unwrap();
+    let visit = a.post(&desk, "visits", json!({"patient_id":1})).await;
+    let id = visit["id"].as_i64().unwrap();
+    a.post(&desk, "queue", json!({"visit_id":id,"version":1}))
+        .await;
+    a.send(
+        &doctor,
+        "PATCH",
+        "queue",
+        "",
+        json!({"visit_id":id,"version":2,"status":"in_progress"}),
+        200,
+    )
+    .await;
+    assert_eq!(a.get(&doctor, FIRST).await["id"], 1);
+    a.send(
+        &doctor, "PATCH", "exams", "",
+        json!({"visit_id":id,"version":0,"content":{"primary":"FAKE01","clinical":"Mô tả giả","conclusion":"Kết luận giả"}}),
+        200,
+    ).await;
+    a.post(
+        &doctor,
+        "exams/finish",
+        json!({"visit_id":id,"visit_version":3,"version":1}),
+    )
+    .await;
+    let doctor_id = a.get(&doctor, "session").await["id"].as_i64().unwrap();
+    let row =
+        a.db.query_one(
+            "SELECT count(*)=1 AND bool_and(status='completed' AND doctor_id=$1)
+         FROM v2.visits WHERE patient_id=1",
+            &[&doctor_id],
+        )
+        .await
+        .unwrap();
+    assert!(
+        row.get::<_, bool>(0),
+        "only the doctor's completed visit exists"
+    );
+    let forbidden = a.send(&doctor, "GET", FIRST, "", Value::Null, 403).await;
+    assert_eq!(forbidden["code"], "FORBIDDEN");
+    assert_eq!(a.get(&desk, FIRST).await["id"], 1);
+}
+
+#[tokio::test]
+async fn k17_only_own_active_visit_allows_doctor_to_read_administrative_profile() {
+    let a = App::start().await;
+    let desk = a.actor("reception").await;
+    let doctor = a.actor("doctor").await;
+    let other = a.actor("doctor").await;
+    add(&a, &desk, "lượt hiện hành").await;
+    let result = a.get(&desk, FIRST).await;
+    let doctor_id = a.get(&doctor, "session").await["id"].as_i64().unwrap();
+    let visit = a.post(&desk, "visits", json!({"patient_id":1})).await;
+    let id = visit["id"].as_i64().unwrap();
+    // K17 does not add a route to assign doctors before starting an exam.
+    // Seed each state explicitly so registered/waiting are checked as well.
+    for (status, queue_number) in [
+        ("registered", None),
+        ("waiting", Some(1_i64)),
+        ("in_progress", Some(1_i64)),
+    ] {
+        a.db.execute(
+            "UPDATE v2.visits SET status=$1,queue_number=$2,doctor_id=$3 WHERE id=$4",
+            &[&status, &queue_number, &doctor_id, &id],
+        )
+        .await
+        .unwrap();
+        assert_eq!(a.get(&doctor, FIRST).await, result, "owns {status} visit");
+        let forbidden = a.send(&other, "GET", FIRST, "", Value::Null, 403).await;
+        assert_eq!(
+            forbidden["code"], "FORBIDDEN",
+            "does not own {status} visit"
+        );
+    }
+    a.db.execute(
+        "UPDATE v2.visits SET status='cancelled' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        a.send(&doctor, "GET", FIRST, "", Value::Null, 403).await["code"],
+        "FORBIDDEN",
+        "cancelled visit does not authorize its former owner"
+    );
+}
