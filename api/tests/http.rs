@@ -51,8 +51,12 @@ async fn postgres_health() {
     );
 
     for (n, code, message) in [
-        (4, "MIGRATION_HISTORY_INVALID", "Lịch sử migration"),
-        (3, "DATABASE_NEWER", "CSDL mới hơn"),
+        (
+            store::LATEST + 2,
+            "MIGRATION_HISTORY_INVALID",
+            "Lịch sử migration",
+        ),
+        (store::LATEST + 1, "DATABASE_NEWER", "CSDL mới hơn"),
     ] {
         c.execute("INSERT INTO v2.schema_migrations VALUES ($1)", &[&n])
             .await
@@ -80,7 +84,7 @@ async fn postgres_health() {
             .unwrap();
         assert_eq!(
             rows.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(),
-            [1, 2, n]
+            (1..=store::LATEST).chain([n]).collect::<Vec<_>>()
         );
         c.execute("DELETE FROM v2.schema_migrations WHERE version=$1", &[&n])
             .await
@@ -89,7 +93,11 @@ async fn postgres_health() {
         assert_eq!(error["database_ok"], true);
         assert_eq!(
             error["migration_version"],
-            if n == 3 { json!(3) } else { Value::Null }
+            if n == store::LATEST + 1 {
+                json!(n)
+            } else {
+                Value::Null
+            }
         );
     }
     assert_eq!(request(addr, "GET /api/v2/health", 200).await.1, body);

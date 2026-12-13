@@ -1,0 +1,146 @@
+//! K3 operations run inside the authenticated session transaction.
+mod patients;
+mod visits;
+
+use crate::auth::{Error, Permission, Result, Session};
+use domain::clinic::Allergy;
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Patient {
+    full_name: String,
+    birth_date: Option<String>,
+    phone: Option<String>,
+    // Confirmation authorizes the write, not part of its idempotent business payload.
+    #[serde(skip_serializing)]
+    confirm_duplicates: Option<String>,
+}
+
+// Missing PATCH fields are preserved. An explicit null clears an optional field.
+fn supplied<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatientChanges {
+    #[serde(default, deserialize_with = "supplied")]
+    full_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "supplied")]
+    birth_date: Option<Option<String>>,
+    #[serde(default, deserialize_with = "supplied")]
+    phone: Option<Option<String>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assessment {
+    patient_id: i64,
+    version: i64,
+    state: Allergy,
+    details: Option<String>,
+}
+
+#[derive(Serialize)]
+pub enum Creation {
+    Patient(Patient),
+    Assessment(Assessment),
+    Visit(i64),
+    Enqueue { visit_id: i64, version: i64 },
+}
+
+fn page_size(limit: Option<i64>) -> Result<i64> {
+    let n = limit.unwrap_or(25);
+    if !(1..=100).contains(&n) {
+        return Err(Error::Invalid);
+    }
+    Ok(n)
+}
+
+fn page(mut items: Vec<Value>, limit: i64, cursor: &str) -> Value {
+    let next = if items.len() > limit as usize {
+        items.pop();
+        items[limit as usize - 1][cursor].clone()
+    } else {
+        Value::Null
+    };
+    json!({"items":items, "next":next})
+}
+
+impl Session<'_> {
+    fn require(&self, permission: Permission) -> Result<()> {
+        permission
+            .allows(&self.user.roles)
+            .then_some(())
+            .ok_or(Error::Forbidden)
+    }
+
+    async fn log_clinic(
+        &self,
+        action: &str,
+        patient: Option<i64>,
+        visit: Option<i64>,
+    ) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO v2.audit_log(actor_id,action,patient_id,visit_id) VALUES ($1,$2,$3,$4)",
+            &[&self.user.id,&action,&patient,&visit]).await?;
+        Ok(())
+    }
+
+    pub async fn create_record(&self, key: &str, command: Creation) -> Result<Value> {
+        let (op, permission) = match command {
+            Creation::Patient(_) => ("patients", Permission::Reception),
+            Creation::Assessment(_) => ("patients/allergies", Permission::Clinical),
+            Creation::Visit(_) => ("visits", Permission::Reception),
+            Creation::Enqueue { .. } => ("queue", Permission::Reception),
+        };
+        self.require(permission)?;
+        if !(32..=64).contains(&key.len()) || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::KeyRequired);
+        }
+        let key_hash = Sha256::digest(key.as_bytes());
+        // Stable field order from the typed command. No raw body, key or
+        // clinical data in the receipt. The random client key is never stored.
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).map_err(|_| Error::Invalid)?;
+        mac.update(&serde_json::to_vec(&command).map_err(|_| Error::Invalid)?);
+
+        // Session::begin holds FOR UPDATE on this actor until commit, including
+        // across distinct logins. The PK is a second guard against duplicates.
+        if let Some(row) = self
+            .tx
+            .query_opt(
+                "SELECT payload_mac,receipt FROM v2.request_receipts
+             WHERE actor_id=$1 AND operation=$2 AND key_hash=$3",
+                &[&self.user.id, &op, &&key_hash[..]],
+            )
+            .await?
+        {
+            mac.verify_slice(row.get(0))
+                .map_err(|_| Error::KeyConflict)?;
+            return Ok(row.get(1));
+        }
+        let receipt = match command {
+            Creation::Patient(p) => self.new_patient(p, &key_hash).await?,
+            Creation::Assessment(a) => self.assess(a).await?,
+            Creation::Visit(id) => self.register(id).await?,
+            Creation::Enqueue { visit_id, version } => {
+                self.move_visit(visit_id, version, "waiting", None).await?
+            }
+        };
+        let digest = mac.finalize().into_bytes();
+        self.tx
+            .execute(
+                "INSERT INTO v2.request_receipts(actor_id,operation,key_hash,payload_mac,receipt)
+             VALUES ($1,$2,$3,$4,$5)",
+                &[&self.user.id, &op, &&key_hash[..], &&digest[..], &receipt],
+            )
+            .await?;
+        Ok(receipt)
+    }
+}

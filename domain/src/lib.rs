@@ -1,4 +1,5 @@
 //! Đồng Việt Nam nguyên. Không định nghĩa phép chia hay làm tròn.
+pub mod clinic;
 use std::{fmt, str::FromStr};
 
 /// ```compile_fail,E0616

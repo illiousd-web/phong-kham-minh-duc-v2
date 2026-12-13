@@ -10,6 +10,20 @@ use tokio_postgres::{Client, Transaction, error::SqlState};
 #[derive(Debug, PartialEq)]
 pub enum Error {
     Invalid,
+    MissingRecord,
+    Stale,
+    ActiveVisit(serde_json::Value),
+    DuplicatePatients {
+        candidates: Vec<serde_json::Value>,
+        confirmation: Option<String>,
+    },
+    CancelReason,
+    CancelDoctorOnly,
+    CancelReceptionOnly,
+    WrongTransition,
+    KeyRequired,
+    KeyConflict,
+    AllergyDetails,
     Conflict,
     Login,
     NotImplemented,
@@ -221,11 +235,21 @@ pub enum Permission {
     Admin,
     Debt,
     Discount,
+    ClinicRead,
+    Reception,
+    Clinical,
+    Examine,
+    CancelVisit,
 }
 impl Permission {
     pub fn allows(self, roles: &[String]) -> bool {
         let has = |r: &str| roles.iter().any(|s| s == r);
         match self {
+            Self::ClinicRead => has("reception") || has("doctor") || has("nurse"),
+            Self::Reception => has("reception"),
+            Self::Clinical => has("doctor") || has("nurse"),
+            Self::CancelVisit => has("reception") || has("doctor"),
+            Self::Examine => has("doctor"),
             Self::Session => true,
             Self::Admin => has("admin"),
             Self::Debt => !has("reception") && (has("cashier") || has("manager")),
@@ -235,8 +259,8 @@ impl Permission {
 }
 
 pub struct Session<'a> {
-    tx: Transaction<'a>,
-    user: User,
+    pub(crate) tx: Transaction<'a>,
+    pub(crate) user: User,
     digest: Vec<u8>,
 }
 
@@ -264,6 +288,11 @@ impl<'a> Session<'a> {
         }
         let digest = Sha256::digest(token.as_bytes()).to_vec();
         let tx = client.transaction().await?;
+        // Duplicate detection needs a fresh snapshot after advisory-lock waits.
+        if permission == Permission::Reception {
+            tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .await?;
+        }
         // Serialize admin writes before acquiring actor and target locks in either order.
         if permission == Permission::Admin {
             tx.query_one("SELECT pg_advisory_xact_lock(20261212,3)", &[])
@@ -305,6 +334,11 @@ impl<'a> Session<'a> {
                     Permission::Debt => "debt.denied",
                     Permission::Discount => "discount.denied",
                     Permission::Session => "session.denied",
+                    Permission::ClinicRead => "clinic.denied",
+                    Permission::Reception => "reception.denied",
+                    Permission::Clinical => "allergy.denied",
+                    Permission::CancelVisit => "cancel.denied",
+                    Permission::Examine => "examination.denied",
                 },
                 Some(id),
             )
