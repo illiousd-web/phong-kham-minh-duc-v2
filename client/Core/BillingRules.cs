@@ -99,10 +99,16 @@ public static class BillingRules
     {
         if (method == "cash") return null;
         if (method != "transfer") throw new BillingError("Chọn phương thức thanh toán.");
-        var code = ClinicRules.Clean(value);
-        if (!Visible(code, 100))
-            throw new BillingError("Chuyển khoản cần mã giao dịch từ 1 đến 100 ký tự.");
-        return code;
+        // Keep the bank's exact text. Only the server derives a uniqueness key.
+        var runes = value.EnumerateRunes();
+        if (runes.Count() is < 1 or > 100 || runes.Any(r =>
+            Rune.GetUnicodeCategory(r) is UnicodeCategory.Control or UnicodeCategory.LineSeparator
+                or UnicodeCategory.ParagraphSeparator ||
+            Rune.GetUnicodeCategory(r) == UnicodeCategory.Format &&
+                r.Value is not (0x00AD or 0x200B or 0x200C or 0x200D or 0x2060 or 0xFEFF)) ||
+            !value.Normalize(NormalizationForm.FormKD).EnumerateRunes().Any(Rune.IsLetterOrDigit))
+            throw new BillingError("Nhập mã chuyển khoản có chữ hoặc số, tối đa 100 ký tự, không dùng ký tự điều khiển.");
+        return value;
     }
 
     public static void ValidatePrices(ServicePrice[] items)

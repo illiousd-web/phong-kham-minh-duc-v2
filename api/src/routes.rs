@@ -11,6 +11,21 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Endpoint {
+    SalePrices,
+    SaleOrders,
+    SaleReceipts,
+    SaleReturns,
+    SaleDisposals,
+    SalePreview,
+    SalePublish,
+    SalePay,
+    SaleDiscount,
+    SaleRequest,
+    SaleApprove,
+    SaleReject,
+    SaleCancel,
+    SalePrint,
+    SaleDispose,
     Health,
     Login,
     Logout,
@@ -76,6 +91,21 @@ impl Endpoint {
     fn access(self) -> Access {
         use Permission::*;
         match self {
+            SalePrices => Access::Required(StockAvailable),
+            SaleOrders => Access::Required(BillRead),
+            SaleReceipts => Access::Required(BillRead),
+            SaleReturns => Access::Required(BillRead),
+            SaleDisposals => Access::Required(StockRead),
+            SalePreview => Access::Required(BillRead),
+            SalePublish => Access::Required(BillManage),
+            SalePay => Access::Required(Reception),
+            SaleDiscount => Access::Required(BillManage),
+            SaleRequest => Access::Required(Reception),
+            SaleApprove => Access::Required(BillManage),
+            SaleReject => Access::Required(BillManage),
+            SaleCancel => Access::Required(BillManage),
+            SalePrint => Access::Required(Reception),
+            SaleDispose => Access::Required(StockWrite),
             Health | Login => Access::Public,
             Available => Access::Required(StockAvailable),
             Lots | Alerts | Ledger | Requests => Access::Required(StockRead),
@@ -105,6 +135,21 @@ impl Endpoint {
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (MethodFilter::GET, "drug-sales/prices", SalePrices),
+    (MethodFilter::GET, "drug-sales/orders", SaleOrders),
+    (MethodFilter::GET, "drug-sales/receipts", SaleReceipts),
+    (MethodFilter::GET, "drug-sales/returns", SaleReturns),
+    (MethodFilter::GET, "drug-sales/disposals", SaleDisposals),
+    (MethodFilter::POST, "drug-sales/preview", SalePreview),
+    (MethodFilter::POST, "drug-sales/prices", SalePublish),
+    (MethodFilter::POST, "drug-sales/pay", SalePay),
+    (MethodFilter::POST, "drug-sales/discount", SaleDiscount),
+    (MethodFilter::POST, "drug-sales/request", SaleRequest),
+    (MethodFilter::POST, "drug-sales/approve", SaleApprove),
+    (MethodFilter::POST, "drug-sales/reject", SaleReject),
+    (MethodFilter::POST, "drug-sales/cancel", SaleCancel),
+    (MethodFilter::POST, "drug-sales/print", SalePrint),
+    (MethodFilter::POST, "drug-sales/dispose", SaleDispose),
     (MethodFilter::GET, "stock/available", Available),
     (MethodFilter::GET, "stock/lots", Lots),
     (MethodFilter::GET, "stock/alerts", Alerts),
@@ -204,7 +249,14 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
     for &(method, path, op) in ROUTES {
         // At most 30 service names of 80 Unicode characters; JSON serializers
         // can escape a non-BMP character as two six-byte surrogate sequences.
-        let max_bytes = if op == PublishPrices { 32 * 1024 } else { 8192 };
+        let max_bytes = if matches!(
+            op,
+            PublishPrices | SalePublish | SalePreview | SalePay | SaleDiscount | SaleRequest
+        ) {
+            32 * 1024
+        } else {
+            8192
+        };
         router = router.route(
             &format!("/api/v2/{path}"),
             on(
@@ -231,6 +283,30 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
 fn failure(e: Error) -> Response {
     use Error::*;
     let (status, code, message) = match e {
+        SaleRxLocked => (
+            StatusCode::CONFLICT,
+            "SALE_RX_LOCKED",
+            "Chỉ bán thuốc theo đơn có phiếu khám đã hoàn tất",
+        ),
+        SaleLine { code, .. } => (
+            if matches!(
+                code,
+                "STOCK_SHORTAGE" | "STOCK_UNVERIFIED" | "SALE_PRICE_MISSING"
+            ) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            },
+            code,
+            match code {
+                "STOCK_SHORTAGE" => "Không đủ tồn khả dụng",
+                "STOCK_UNVERIFIED" => "Thuốc trong kho không khớp phiên bản thuốc đã kê",
+                "SALE_PRICE_MISSING" => "Chưa có giá bán cho thuốc này",
+                "SALE_QUANTITY" => "Số lượng phải dương, không vượt số còn được mua hoặc trả",
+                "SALE_PRICE_INVALID" => "Kiểm tra đơn giá và thành tiền của thuốc",
+                _ => "Dòng thuốc không đúng đơn, phiếu gốc hoặc bị lặp",
+            },
+        ),
         StockInvalid(_) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "STOCK_INVALID",
@@ -276,10 +352,15 @@ fn failure(e: Error) -> Response {
             "BILL_REASON_REQUIRED",
             "Cần nhập lý do từ 1 đến 500 ký tự",
         ),
+        TransferDuplicate => (
+            StatusCode::CONFLICT,
+            "TRANSFER_CODE_DUPLICATE",
+            "Mã giao dịch đã được sử dụng. Hãy kiểm tra lại trước khi thu hoặc hoàn tiền.",
+        ),
         BillTransaction => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "BILL_TRANSACTION_REQUIRED",
-            "Chuyển khoản phải có mã giao dịch từ 1 đến 100 ký tự; tiền mặt không có mã",
+            "Chuyển khoản cần mã 1–100 ký tự có chữ hoặc số, không chứa ký tự điều khiển; tiền mặt không có mã",
         ),
         BillAmount => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -455,8 +536,14 @@ fn failure(e: Error) -> Response {
     };
     let mut body = json!({"code":code,"status":status.as_u16(),"message":message});
     match e {
+        SaleLine {
+            drug_code, field, ..
+        } => {
+            body["drug_code"] = json!(drug_code);
+            body["field"] = json!(field);
+        }
         BillReason => body["field"] = json!("reason"),
-        BillTransaction => body["field"] = json!("transaction_code"),
+        BillTransaction | TransferDuplicate => body["field"] = json!("transaction_code"),
         BillAmount | BillFullAmount => body["field"] = json!("amount"),
         StockShortage => body["field"] = json!("quantity"),
         StockStale => body["field"] = json!("version"),
@@ -709,7 +796,7 @@ async fn perform(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<Value> {
-    use store::clinic::{Creation, stock};
+    use store::clinic::{Creation, sales, stock};
     match op {
         Health | Login => return Err(Error::Forbidden),
         Current => return Ok(profile(session.current().await?)),
@@ -845,6 +932,84 @@ async fn perform(
                 )
                 .await;
         }
+        SalePrices => return session.drug_prices().await,
+        SaleOrders => return session.sale_orders(query(uri)?).await,
+        SaleReceipts => return session.sale_receipts(query(uri)?).await,
+        SaleReturns => return session.sale_returns(query(uri)?).await,
+        SaleDisposals => return session.disposals().await,
+        SalePreview => return session.preview_sale(parse(body)?).await,
+        SalePublish => {
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Sale(sales::Command::Prices(parse(body)?)),
+                )
+                .await;
+        }
+        SalePay => {
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Sale(sales::Command::Pay(parse(body)?)),
+                )
+                .await;
+        }
+        SaleDiscount => {
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Sale(sales::Command::Discount(parse(body)?)),
+                )
+                .await;
+        }
+        SaleRequest => {
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Sale(sales::Command::Request(parse(body)?)),
+                )
+                .await;
+        }
+        SaleApprove => {
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Sale(sales::Command::Approve(parse(body)?)),
+                )
+                .await;
+        }
+        SaleReject => {
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Sale(sales::Command::Reject(parse(body)?)),
+                )
+                .await;
+        }
+        SaleCancel => {
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Sale(sales::Command::Cancel(parse(body)?)),
+                )
+                .await;
+        }
+        SalePrint => {
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Sale(sales::Command::Print(parse(body)?)),
+                )
+                .await;
+        }
+        SaleDispose => {
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Sale(sales::Command::Dispose(parse(body)?)),
+                )
+                .await;
+        }
         Available => return session.available(query(uri)?).await,
         Lots | Alerts => return session.lots(query(uri)?, op == Alerts).await,
         Ledger => return session.ledger(query(uri)?).await,
@@ -900,6 +1065,23 @@ fn every_route_has_an_explicit_policy() {
             "icd" | "drugs" | "prescriptions" | "exams" | "exams/finish" | "exams/corrections" => {
                 Access::Required(Permission::Examine)
             }
+            "drug-sales/prices" if method == MethodFilter::GET => {
+                Access::Required(Permission::StockAvailable)
+            }
+            "drug-sales/orders" => Access::Required(Permission::BillRead),
+            "drug-sales/receipts" => Access::Required(Permission::BillRead),
+            "drug-sales/returns" => Access::Required(Permission::BillRead),
+            "drug-sales/disposals" => Access::Required(Permission::StockRead),
+            "drug-sales/preview" => Access::Required(Permission::BillRead),
+            "drug-sales/prices" => Access::Required(Permission::BillManage),
+            "drug-sales/pay" => Access::Required(Permission::Reception),
+            "drug-sales/discount" => Access::Required(Permission::BillManage),
+            "drug-sales/request" => Access::Required(Permission::Reception),
+            "drug-sales/approve" => Access::Required(Permission::BillManage),
+            "drug-sales/reject" => Access::Required(Permission::BillManage),
+            "drug-sales/cancel" => Access::Required(Permission::BillManage),
+            "drug-sales/print" => Access::Required(Permission::Reception),
+            "drug-sales/dispose" => Access::Required(Permission::StockWrite),
             "stock/available" => Access::Required(Permission::StockAvailable),
             "stock/lots" | "stock/alerts" | "stock/ledger" | "stock/requests" => {
                 Access::Required(Permission::StockRead)
@@ -938,7 +1120,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 56);
+    assert_eq!(keys.len(), 71);
 }
 
 #[tokio::test]

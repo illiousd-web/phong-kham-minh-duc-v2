@@ -11,6 +11,12 @@ use tokio_postgres::{Client, Transaction, error::SqlState};
 pub enum Error {
     Invalid,
     Field(&'static str),
+    SaleRxLocked,
+    SaleLine {
+        drug_code: String,
+        field: &'static str,
+        code: &'static str,
+    },
     StockInvalid(&'static str),
     StockShortage,
     StockStale,
@@ -21,6 +27,7 @@ pub enum Error {
     ExamLocked,
     BillReason,
     BillTransaction,
+    TransferDuplicate,
     BillAmount,
     BillFullAmount,
     BillService,

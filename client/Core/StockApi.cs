@@ -135,7 +135,7 @@ public sealed class StockDesk(ClinicApi api, StockConfirm confirm)
         {
             "dispose" when original is null && quantity is > 0 && quantity <= lot.Balance => lot.Balance - quantity.Value,
             "adjust" when original is null && quantity is >= 0 && quantity != lot.Balance => quantity.Value,
-            "reverse" when quantity is null && original is not null && original.Kind != "reverse" &&
+            "reverse" when quantity is null && original is { SaleId: null } && original.Kind != "reverse" &&
                 original.LotId == lot.LotId && original.DrugCode == lot.DrugCode && original.Delta != 0
                 => checked(lot.Balance - original.Delta),
             _ => throw new StockError("Kiểm tra số lượng, tồn lô và loại đề nghị.", "quantity")

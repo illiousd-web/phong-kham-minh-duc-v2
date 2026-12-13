@@ -4,6 +4,7 @@ mod drugs;
 pub mod exam;
 mod patients;
 pub mod prescriptions;
+pub mod sales;
 pub mod stock;
 mod visits;
 
@@ -54,6 +55,7 @@ pub struct Assessment {
 
 #[derive(Serialize)]
 pub enum Creation {
+    Sale(sales::Command),
     Stock(stock::Command),
     Prices(billing::PriceBook),
     Bill(billing::Command),
@@ -105,6 +107,7 @@ impl Session<'_> {
 
     pub async fn create_record(&self, key: &str, command: Creation) -> Result<Value> {
         let (op, permission) = match &command {
+            Creation::Sale(c) => c.policy(),
             Creation::Stock(c) => c.policy(),
             Creation::Prices(_) => ("billing.prices", Permission::BillManage),
             Creation::Bill(c) => c.action.policy(),
@@ -139,12 +142,13 @@ impl Session<'_> {
             mac.verify_slice(row.get(0))
                 .map_err(|_| Error::KeyConflict)?;
             // Never release another unmarked original, even on an exact replay.
-            if op == "billing.print" {
+            if matches!(op, "billing.print" | "sale.print") {
                 return Err(Error::BillPrintReplay);
             }
             return Ok(row.get(1));
         }
         let receipt = match command {
+            Creation::Sale(c) => self.change_sale(c).await?,
             Creation::Stock(c) => self.change_stock(c).await?,
             Creation::Prices(p) => self.publish_prices(p).await?,
             Creation::Bill(c) => self.change_bill(c).await?,
@@ -158,7 +162,9 @@ impl Session<'_> {
         let digest = mac.finalize().into_bytes();
         // Do not duplicate the printed patient snapshot or transfer reference
         // into the idempotency table. Print replays are rejected above.
-        let saved = if op == "billing.print" {
+        let saved = if op == "sale.print" {
+            json!({"sale_id":receipt["sale_id"],"print_count":receipt["print_count"]})
+        } else if op == "billing.print" {
             json!({"visit_id":receipt["visit_id"],"print_count":receipt["print_count"]})
         } else {
             receipt.clone()

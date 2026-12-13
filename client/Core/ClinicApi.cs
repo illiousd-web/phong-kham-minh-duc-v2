@@ -33,6 +33,7 @@ public sealed class ApiProblem
     public string? ConfirmationToken { get; init; }
     public Visit? ActiveVisit { get; init; }
     public int? Line { get; init; }
+    public string? DrugCode { get; init; }
     public Allergy? Allergy { get; init; }
     public string? ReviewConfirmationToken { get; init; }
     [JsonInclude] internal RxSnapshot[]? ReviewItems { get; init; }

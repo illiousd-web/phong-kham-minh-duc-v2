@@ -114,7 +114,9 @@ async fn health(State(url): State<Arc<str>>, expires: Option<i64>) -> Response {
             let (code, version) = match error {
                 Newer(n) => ("DATABASE_NEWER", Some(n)),
                 InvalidHistory => ("MIGRATION_HISTORY_INVALID", None),
-                Database => return ApiError::Database(true, tls).into_response(),
+                Database | TransferCodes(_) => {
+                    return ApiError::Database(true, tls).into_response();
+                }
             };
             (
                 StatusCode::SERVICE_UNAVAILABLE,
