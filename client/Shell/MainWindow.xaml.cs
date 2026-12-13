@@ -25,6 +25,7 @@ public sealed partial class MainWindow : Window
     private QueuePage? queuePage;
     private ExamPage? examPage;
     private PrescriptionPage? prescriptionPage;
+    private AccountPage? accountPage;
     private bool changingPage;
     private bool allowClose;
     private bool busy;
@@ -127,6 +128,7 @@ public sealed partial class MainWindow : Window
     private void ShowLoginError(string message)
     {
         if (closed) return;
+        LoginError.Severity = InfoBarSeverity.Error;
         LoginError.Message = message;
         LoginError.IsOpen = true;
     }
@@ -137,6 +139,7 @@ public sealed partial class MainWindow : Window
         clinic = new ClinicApi(session!);
         rebuilding = true;
         Navigation.MenuItems.Clear();
+        Navigation.FooterMenuItems.Clear();
         foreach (var candidate in Enum.GetValues<Screen>())
         {
             if (!NavigationPolicy.Allows(candidate, user.Roles)) continue;
@@ -149,7 +152,8 @@ public sealed partial class MainWindow : Window
                 FontSize = (double)Application.Current.Resources["ClinicBodySize"]
             };
             if (candidate == Screen.Reception) AutomationProperties.SetAcceleratorKey(item, "F2");
-            Navigation.MenuItems.Add(item);
+            if (candidate == Screen.MyPassword) Navigation.FooterMenuItems.Add(item);
+            else Navigation.MenuItems.Add(item);
         }
         IdentityLabel.Text = user.DisplayName;
         LoginView.Visibility = Visibility.Collapsed;
@@ -164,9 +168,7 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            PageTitle.Text = "Không gian làm việc";
-            PageContent.Content = Placeholder("Vai trò này chưa có màn hình trong phạm vi K9.");
-            PrintButton.Visibility = Visibility.Collapsed;
+            ShowPage(Screen.MyPassword);
         }
     }
 
@@ -186,7 +188,7 @@ public sealed partial class MainWindow : Window
     {
         if (closed || changingPage || printing || dialogs.IsOpen ||
             session?.User is not Identity user || !NavigationPolicy.Allows(target, user.Roles)) return;
-        if (screen == target && visitId is null && !closeExam) return;
+        if (accountPage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
         changingPage = true;
         try
         {
@@ -208,9 +210,12 @@ public sealed partial class MainWindow : Window
         examPage = null;
         prescriptionPage?.Dispose();
         prescriptionPage = null;
+        accountPage?.Dispose();
+        accountPage = null;
         screen = selected;
         PageTitle.Text = Label(selected);
-        PrintButton.Visibility = Visibility.Visible;
+        PrintButton.Visibility = NavigationPolicy.CanPrint(selected, session!.User!.Roles)
+            ? Visibility.Visible : Visibility.Collapsed;
         PrintButton.Content = selected == Screen.Prescription ? "Xem mẫu · F4" : "In · F4";
         PageContent.Content = selected switch
         {
@@ -223,6 +228,8 @@ public sealed partial class MainWindow : Window
                 () => NavigateAsync(Screen.Exam, id), workspaceLifetime!.Token),
             Screen.Prescription => new ExamEntryPage(OpenPrescriptionAsync, () => NavigateAsync(Screen.Queue),
                 prescription: true),
+            Screen.Accounts or Screen.MyPassword => accountPage = new AccountPage(clinic!, dialogs,
+                selected == Screen.MyPassword, workspaceLifetime!.Token, ReturnToLogin),
             _ => null
         };
         UpdateSelection();
@@ -234,6 +241,7 @@ public sealed partial class MainWindow : Window
         try
         {
             Navigation.SelectedItem = Navigation.MenuItems.OfType<NavigationViewItem>()
+                .Concat(Navigation.FooterMenuItems.OfType<NavigationViewItem>())
                 .FirstOrDefault(item => item.Tag as string == screen?.ToString());
         }
         finally { rebuilding = false; }
@@ -258,21 +266,9 @@ public sealed partial class MainWindow : Window
         finally { changingPage = false; }
     }
 
-    private static Border Placeholder(string text)
-    {
-        var resources = Application.Current.Resources;
-        return new Border
-        {
-            Padding = new Thickness(16), VerticalAlignment = VerticalAlignment.Top,
-            BorderBrush = (Brush)resources["ClinicLine"], BorderThickness = new Thickness(1),
-            Background = (Brush)resources["ClinicWhite"], CornerRadius = (CornerRadius)resources["ClinicCardRadius"],
-            Child = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap }
-        };
-    }
-
     private async void LogoutClicked(object sender, RoutedEventArgs args)
     {
-        if (busy || session is null || printing || dialogs.IsOpen || changingPage) return;
+        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true) return;
         if (examPage is not null || prescriptionPage is not null)
         {
             changingPage = true;
@@ -287,18 +283,7 @@ public sealed partial class MainWindow : Window
         LoginView.IsEnabled = false;
         // SignOutAsync clears the in-memory state synchronously before its first await.
         var signOut = current.SignOutAsync(lifetime.Token);
-        rebuilding = true;
-        screen = null;
-        Navigation.SelectedItem = null;
-        Navigation.MenuItems.Clear();
-        PageContent.Content = null;
-        IdentityLabel.Text = string.Empty;
-        Navigation.Visibility = Visibility.Collapsed;
-        LoginView.Visibility = Visibility.Visible;
-        LoginError.IsOpen = false;
-        StatusText.Text = "Chưa đăng nhập · Kết nối HTTPS";
-        StatusDot.Fill = (Brush)Application.Current.Resources["ClinicQuiet"];
-        rebuilding = false;
+        ResetWorkspaceView();
         try { await signOut; }
         catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
         { ShowLoginError("Đã đăng xuất trên máy này. Chưa xác nhận hủy phiên trên máy chủ."); }
@@ -306,12 +291,38 @@ public sealed partial class MainWindow : Window
         {
             current.Dispose();
             busy = false;
-            if (!closed)
-            {
-                Password.Password = string.Empty;
-                LoginView.IsEnabled = true;
-            }
+            if (!closed) LoginView.IsEnabled = true;
         }
+    }
+
+    private void ReturnToLogin(string message)
+    {
+        if (closed) return;
+        ReleaseWorkspace();
+        session?.Dispose();
+        session = null;
+        ResetWorkspaceView();
+        LoginError.Severity = InfoBarSeverity.Informational;
+        LoginError.Message = message;
+        LoginError.IsOpen = true;
+    }
+
+    private void ResetWorkspaceView()
+    {
+        rebuilding = true;
+        screen = null;
+        Navigation.SelectedItem = null;
+        Navigation.MenuItems.Clear();
+        Navigation.FooterMenuItems.Clear();
+        PageContent.Content = null;
+        IdentityLabel.Text = string.Empty;
+        Navigation.Visibility = Visibility.Collapsed;
+        LoginView.Visibility = Visibility.Visible;
+        LoginError.IsOpen = false;
+        StatusText.Text = "Chưa đăng nhập · Kết nối HTTPS";
+        StatusDot.Fill = (Brush)Application.Current.Resources["ClinicQuiet"];
+        Password.Password = string.Empty;
+        rebuilding = false;
     }
 
     private void ReleaseWorkspace()
@@ -321,6 +332,8 @@ public sealed partial class MainWindow : Window
         examPage = null;
         prescriptionPage?.Dispose();
         prescriptionPage = null;
+        accountPage?.Dispose();
+        accountPage = null;
         workspaceLifetime?.Cancel();
         workspaceLifetime?.Dispose();
         workspaceLifetime = null;
@@ -334,7 +347,7 @@ public sealed partial class MainWindow : Window
     private async Task PreviewAsync()
     {
         if (printing || changingPage || dialogs.IsOpen || prescriptionPage?.IsWorking == true || screen is not Screen active || session?.User is not Identity user ||
-            !NavigationPolicy.Allows(active, user.Roles)) return;
+            !NavigationPolicy.CanPrint(active, user.Roles)) return;
         printing = true;
         try
         {
@@ -388,6 +401,7 @@ public sealed partial class MainWindow : Window
     private static string Label(Screen value) => value switch
     {
         Screen.Reception => "Tiếp đón", Screen.Queue => "Hàng chờ",
-        Screen.Exam => "Phiếu khám", Screen.Prescription => "Kê đơn", _ => ""
+        Screen.Exam => "Phiếu khám", Screen.Prescription => "Kê đơn",
+        Screen.Accounts => "Quản trị tài khoản", Screen.MyPassword => "Đổi mật khẩu", _ => ""
     };
 }
