@@ -30,6 +30,8 @@ pub(super) fn create(dir: &Path) -> Result<PathBuf> {
     let parent = outside(dir.parent().ok_or("Cần thư mục TLS mới ngoài repo")?)?;
     let path = parent.join(dir.file_name().ok_or("Tên thư mục TLS không hợp lệ")?);
     let mut builder = fs::DirBuilder::new();
+    // Require an existing, checked parent on both Windows and Unix.
+    builder.recursive(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
