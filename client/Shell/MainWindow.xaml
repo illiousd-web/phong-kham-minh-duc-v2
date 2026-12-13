@@ -1,0 +1,87 @@
+<Window x:Class="MinhDuc.Shell.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Phòng khám Minh Đức">
+    <Grid x:Name="Root" Background="{StaticResource ClinicCanvas}" RequestedTheme="Light">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="50" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <Border Background="{StaticResource ClinicHeader}" BorderBrush="{StaticResource ClinicLine}"
+                BorderThickness="0,0,0,1" Padding="17,0,0,0">
+            <Grid x:Name="TitleBar" Height="49">
+                <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+                    <Image Source="ms-appx:///Assets/MinhDuc.svg" Width="29" Height="29" />
+                    <TextBlock Text="MINH DUC" Foreground="{StaticResource ClinicWordmark}" FontWeight="Bold"
+                               FontSize="{StaticResource WordmarkBarSize}" VerticalAlignment="Center" />
+                    <TextBlock Text="Không gian làm việc" Margin="8,0,0,0" VerticalAlignment="Center"
+                               Foreground="{StaticResource ClinicQuiet}" FontSize="{StaticResource ClinicSmallSize}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+        <ScrollViewer x:Name="LoginView" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <Border Padding="32" Margin="24" MaxWidth="510" CornerRadius="{StaticResource ClinicCardRadius}"
+                    Background="{StaticResource ClinicWhite}" BorderBrush="{StaticResource ClinicLine}" BorderThickness="1"
+                    HorizontalAlignment="Stretch" VerticalAlignment="Center">
+                <StackPanel Spacing="14">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Image Source="ms-appx:///Assets/MinhDuc.svg" Width="43" Height="43" />
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="MINH DUC" FontWeight="Bold" FontSize="{StaticResource WordmarkLoginSize}"
+                                       Foreground="{StaticResource ClinicWordmark}" />
+                            <TextBlock Text="PHÒNG KHÁM MINH ĐỨC" Foreground="{StaticResource ClinicQuiet}"
+                                       FontSize="{StaticResource ClinicSmallSize}" />
+                        </StackPanel>
+                    </StackPanel>
+                    <TextBlock Text="Đăng nhập" FontSize="{StaticResource ClinicLoginTitleSize}" FontWeight="SemiBold" />
+                    <TextBlock Text="Kết nối máy chủ nội bộ qua HTTPS." Foreground="{StaticResource ClinicLabel}" />
+                    <TextBox x:Name="Address" Header="Địa chỉ máy chủ" PlaceholderText="https://may-chu.internal:8443"
+                             IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" />
+                    <TextBox x:Name="Username" Header="Tên đăng nhập" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" />
+                    <PasswordBox x:Name="Password" Header="Mật khẩu" PasswordRevealMode="Hidden" />
+                    <InfoBar x:Name="LoginError" IsOpen="False" IsClosable="False" Severity="Error" />
+                    <Button x:Name="LoginButton" Content="Đăng nhập" Click="LoginClicked"
+                            HorizontalAlignment="Stretch" Background="{StaticResource ClinicAccent}"
+                            Foreground="{StaticResource ClinicWhite}" />
+                </StackPanel>
+            </Border>
+        </ScrollViewer>
+        <NavigationView x:Name="Navigation" Grid.Row="1" Visibility="Collapsed" Background="{StaticResource ClinicRail}"
+                        PaneDisplayMode="Left" OpenPaneLength="226" IsSettingsVisible="False"
+                        IsBackButtonVisible="Collapsed" IsPaneToggleButtonVisible="False"
+                        SelectionChanged="SelectionChanged">
+            <NavigationView.PaneFooter>
+                <Button Content="Đăng xuất" Margin="12,0,0,12" Click="LogoutClicked" />
+            </NavigationView.PaneFooter>
+            <Grid Background="{StaticResource ClinicCanvas}" Padding="24,18">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid Margin="0,0,0,14">
+                    <StackPanel Spacing="4">
+                        <TextBlock x:Name="PageTitle" FontSize="{StaticResource ClinicTitleSize}" FontWeight="SemiBold"
+                                   AutomationProperties.HeadingLevel="Level1" />
+                        <TextBlock x:Name="IdentityLabel" Foreground="{StaticResource ClinicQuiet}" />
+                    </StackPanel>
+                    <Button x:Name="PrintButton" Content="In  ·  F4" Click="PrintClicked" HorizontalAlignment="Right"
+                            VerticalAlignment="Center" AutomationProperties.AcceleratorKey="F4" />
+                </Grid>
+                <ContentControl x:Name="PageContent" Grid.Row="1" HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch" />
+            </Grid>
+        </NavigationView>
+        <Grid Grid.Row="2" Height="{StaticResource StatusHeight}" Background="{StaticResource ClinicStatus}" BorderBrush="{StaticResource ClinicLine}"
+              BorderThickness="0,1,0,0" Padding="17,0">
+            <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="{StaticResource ClinicQuiet}" />
+                <TextBlock x:Name="StatusText" Text="Chưa đăng nhập · Chỉ dùng dữ liệu thử"
+                           Foreground="{StaticResource ClinicStatusInk}" FontSize="{StaticResource ClinicStatusSize}"
+                           AutomationProperties.LiveSetting="Polite" />
+            </StackPanel>
+            <TextBlock Text="Minh Đức UI  ·  K5" HorizontalAlignment="Right" VerticalAlignment="Center"
+                       Foreground="{StaticResource ClinicStatusInk}" FontSize="{StaticResource ClinicStatusSize}" />
+        </Grid>
+    </Grid>
+</Window>
