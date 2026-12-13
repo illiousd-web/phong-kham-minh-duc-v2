@@ -171,7 +171,21 @@ impl Session<'_> {
             .filter(|r| valid_reason(r))
             .ok_or(Error::Field("reason"))?;
         let previous: Option<i64> = row.get("doctor_id");
-        if previous == Some(doctor) || self.tx.query_opt(
+        if previous == Some(doctor) {
+            return Err(Error::Field("doctor_id"));
+        }
+        // Admin changes and login lockout take FOR UPDATE on this user.
+        // KEY SHARE does not block ordinary actor sessions that already wait
+        // on this visit, or concurrent handoffs to an active recipient.
+        self.tx
+            .query_opt(
+                "SELECT id FROM v2.users WHERE id=$1 FOR KEY SHARE",
+                &[&doctor],
+            )
+            .await?
+            .ok_or(Error::Field("doctor_id"))?;
+        // A separate statement sees the committed roles after any lock wait.
+        if self.tx.query_opt(
             "SELECT 1 FROM v2.users u JOIN v2.user_roles r ON r.user_id=u.id
              WHERE u.id=$1 AND NOT u.locked AND (u.locked_until IS NULL OR u.locked_until<=clock_timestamp())
                AND r.role_code='doctor'",

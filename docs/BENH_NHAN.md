@@ -1,6 +1,6 @@
 # K3 — Bệnh nhân, tiếp đón và hàng chờ
 
-API máy chủ đang phát triển. Chỉ dùng dữ liệu giả. Chạy `cargo run --locked -p api -- migrate` trước khi khởi động máy chủ. Health phải trả `migration_version` bằng 5. Xem [xác thực](XAC_THUC.md) và [HTTPS trong LAN](HTTPS_NOI_BO.md).
+API máy chủ đang phát triển. Chỉ dùng dữ liệu giả. Chạy `cargo run --locked -p api -- migrate` trước khi khởi động máy chủ. Health phải trả `migration_version` bằng 6. Xem [xác thực](XAC_THUC.md) và [HTTPS trong LAN](HTTPS_NOI_BO.md).
 
 ## Hợp đồng và quyền
 
@@ -16,7 +16,8 @@ Tất cả đường dẫn dưới đây có tiền tố `/api/v2/`, cần `Auth
 | POST patients/allergies | Bác sĩ, điều dưỡng | `patient_id`, `version` bệnh nhân, `state` và `details` khi có dị ứng |
 | POST visits | Lễ tân | `patient_id` |
 | GET visits | Lễ tân, bác sĩ, điều dưỡng | `?id=1` |
-| PATCH visits | Lễ tân hoặc bác sĩ theo trạng thái | `visit_id`, `version`, `status` bằng `cancelled`, `reason` theo bảng bên dưới |
+| PATCH visits | Chủ lượt, quản lý hoặc lễ tân theo trạng thái | `visit_id`, `version`, `status` bằng `cancelled`, `reason` theo bảng bên dưới |
+| POST visits/transfer | Chủ lượt hoặc quản lý | `visit_id`, `version`, `doctor_id` người nhận, `reason` bắt buộc |
 | POST queue | Lễ tân | `visit_id`, `version` lượt |
 | GET queue | Lễ tân, bác sĩ, điều dưỡng | `?date=2026-12-13&status=waiting&after=0&limit=25`, tất cả tham số đều tùy chọn |
 | PATCH queue | Bác sĩ | `visit_id`, `version`, `status` bằng `in_progress` hoặc `completed` |

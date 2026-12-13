@@ -57,6 +57,6 @@ CI Linux và Windows tạo cụm PostgreSQL tạm. Kiểm 10.000 bộ ba số ng
 
 Money giữ riêng trường số đồng. Dùng `Money::from_dong`, `Money::zero` hoặc đọc chuỗi chuẩn, lấy bản sao giá trị bằng `dong()`.
 
-Khi đã có bảng phiên bản, lịch sử phải có đủ 1..N, mỗi số đúng một lần. Bảng rỗng, thiếu hoặc trùng phiên bản là lỗi. Trước khi mở cổng và trong khóa migration, ứng dụng từ chối lịch sử sai hoặc CSDL mới hơn mã, không tự sửa hay hạ phiên bản. Máy chủ chỉ mở cổng khi phiên bản CSDL bằng LATEST. Khi chưa có bảng, phiên bản là 0. Hiện LATEST = 1 nên 0 cũng là trường hợp duy nhất thấp hơn LATEST. Nếu thiếu migration, máy chủ dừng và báo hai phiên bản, không tự cập nhật. Từ thư mục v2 chạy `cargo run --locked -p api -- migrate` rồi khởi động lại.
+Khi đã có bảng phiên bản, lịch sử phải có đủ 1..N, mỗi số đúng một lần. Bảng rỗng, thiếu hoặc trùng phiên bản là lỗi. Trước khi mở cổng và trong khóa migration, ứng dụng từ chối lịch sử sai hoặc CSDL mới hơn mã, không tự sửa hay hạ phiên bản. Máy chủ chỉ mở cổng khi phiên bản CSDL bằng LATEST. Khi chưa có bảng, phiên bản là 0. Nếu phiên bản hợp lệ nhưng còn thấp hơn LATEST, máy chủ dừng và báo hai phiên bản, không tự cập nhật. Từ thư mục gốc kho V2 chạy `cargo run --locked -p api -- migrate` rồi khởi động lại.
 
 Nếu CSDL thay đổi trong khi máy chủ đang chạy, health kiểm lại và trả 503 với MIGRATION_HISTORY_INVALID (phiên bản null) hoặc DATABASE_NEWER (kèm phiên bản CSDL). Nếu phát hiện ngay khi khởi động thì tiến trình dừng trước khi mở cổng, chỉ có thông báo tiếng Việt ở stderr.

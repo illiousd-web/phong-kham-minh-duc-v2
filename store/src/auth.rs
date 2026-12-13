@@ -292,8 +292,12 @@ impl<'a> Session<'a> {
         }
         let digest = Sha256::digest(token.as_bytes()).to_vec();
         let tx = client.transaction().await?;
-        // Duplicate detection needs a fresh snapshot after advisory-lock waits.
-        if permission == Permission::Reception {
+        // Re-read with a fresh snapshot after waiting for identity review
+        // or for the receiving doctor's lock during a handoff.
+        if matches!(
+            permission,
+            Permission::Reception | Permission::TransferVisit
+        ) {
             tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .await?;
         }

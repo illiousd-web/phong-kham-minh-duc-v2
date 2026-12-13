@@ -246,6 +246,19 @@ async fn visit_and_exam_role_matrix() {
         409,
     )
     .await;
+    for (actor, reason) in [(&d, None), (&manager, Some("  "))] {
+        let response = a
+            .send(
+                actor,
+                "POST",
+                "visits/transfer",
+                "",
+                transfer(handoff, 4, other_id, reason),
+                400,
+            )
+            .await;
+        assert_eq!(response["field"], "reason");
+    }
     let moved = a
         .post(
             &d,
@@ -341,4 +354,79 @@ async fn visit_and_exam_role_matrix() {
         200,
     )
     .await;
+}
+
+#[tokio::test]
+async fn transfer_rechecks_recipient_after_role_change() {
+    use std::time::Duration;
+
+    let a = App::start().await;
+    let manager = a.actor("manager").await;
+    let reception = a.actor("reception").await;
+    let doctor = a.actor("doctor").await;
+    let doctor_id = a.get(&doctor, "session").await["id"].as_i64().unwrap();
+    let id = waiting(&a, &reception, "đồng thời bàn giao").await;
+
+    let mut account_db = store::connect(&std::env::var("V2_API_TEST_URL").unwrap())
+        .await
+        .unwrap();
+    let account = account_db.transaction().await.unwrap();
+    let locker: i32 = account
+        .query_one(
+            "SELECT pg_backend_pid() FROM v2.users WHERE id=$1 FOR UPDATE",
+            &[&doctor_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    account
+        .execute(
+            "DELETE FROM v2.user_roles WHERE user_id=$1 AND role_code='doctor'",
+            &[&doctor_id],
+        )
+        .await
+        .unwrap();
+    let router = a.router.clone();
+    let handoff = tokio::spawn(async move {
+        call(
+            &router,
+            &manager,
+            "POST",
+            "visits/transfer",
+            "",
+            transfer(id, 2, doctor_id, Some("Bàn giao mẫu")),
+        )
+        .await
+    });
+    let wait = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let blocked: bool =
+                a.db.query_one(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity s
+                    WHERE $1 = ANY(pg_blocking_pids(s.pid)))",
+                    &[&locker],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if blocked || handoff.is_finished() {
+                break blocked;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    account.commit().await.unwrap();
+    assert!(wait.unwrap(), "handoff must wait for the recipient lock");
+    let (status, error) = tokio::time::timeout(Duration::from_secs(10), handoff)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, 400);
+    assert_eq!(error["field"], "doctor_id");
+    let visit = a.get(&reception, &format!("visits?id={id}")).await;
+    assert_eq!(visit["version"], 2);
+    assert!(visit["doctor_id"].is_null());
+    a.check("SELECT NOT EXISTS (SELECT FROM v2.audit_log WHERE action='queue.transfer')")
+        .await;
 }
