@@ -24,11 +24,11 @@ fn key() -> String {
     hex::encode(buf)
 }
 
-// Keep the driver handle so restore can start after a real disconnect instead
-// of racing a background task still holding the test database open.
+// A finished client task does not imply the PostgreSQL backend has exited.
 struct Fixture {
     db: Client,
     driver: JoinHandle<Result<(), tokio_postgres::Error>>,
+    config: Config,
 }
 
 impl Fixture {
@@ -51,12 +51,37 @@ impl Fixture {
         db.batch_execute("SET TIME ZONE 'UTC'; SET bytea_output='hex'")
             .await
             .unwrap();
-        Self { db, driver }
+        Self { db, driver, config }
     }
 
-    async fn close(self) {
+    async fn close(mut self) {
         drop(self.db);
         self.driver.await.unwrap().unwrap();
+        // On Windows in particular, the server can still be cleaning up this
+        // connection and the per-request clients. Observe from a *different*
+        // database; never terminate a session or retry the restore command.
+        let (observer, connection) = self.config.dbname("postgres").connect(NoTls).await.unwrap();
+        let driver = tokio::spawn(connection);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                poll.tick().await;
+                let row = observer.query_one(
+                    "SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_stat_activity WHERE datid=d.oid)
+                        AND NOT EXISTS (SELECT FROM pg_catalog.pg_locks WHERE locktype='object'
+                            AND classid='pg_catalog.pg_database'::regclass AND objid=d.oid)
+                     FROM pg_catalog.pg_database d WHERE d.datname=$1",
+                    &[&DB],
+                ).await.unwrap();
+                if row.get::<_, bool>(0) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("PostgreSQL did not finish disconnecting the isolated backup fixture");
+        drop(observer);
+        driver.await.unwrap().unwrap();
     }
 
     async fn seed(&mut self, url: &str) {
