@@ -11,6 +11,13 @@ use tokio_postgres::{Client, Transaction, error::SqlState};
 pub enum Error {
     Invalid,
     Field(&'static str),
+    StockInvalid(&'static str),
+    StockShortage,
+    StockStale,
+    StockDuplicate,
+    StockUnit,
+    StockUnverified,
+    StockReversed,
     ExamLocked,
     BillReason,
     BillTransaction,
@@ -257,6 +264,10 @@ pub enum Permission {
     Admin,
     Debt,
     Discount,
+    StockAvailable,
+    StockRead,
+    StockWrite,
+    StockApprove,
     PriceRead,
     BillRead,
     BillManage,
@@ -273,6 +284,12 @@ impl Permission {
     pub fn allows(self, roles: &[String]) -> bool {
         let has = |r: &str| roles.iter().any(|s| s == r);
         match self {
+            Self::StockAvailable => {
+                has("reception") || has("doctor") || Self::StockRead.allows(roles)
+            }
+            Self::StockRead => has("stockkeeper") || has("manager"),
+            Self::StockWrite => has("stockkeeper"),
+            Self::StockApprove => has("manager"),
             Self::ReadQueue => Self::ClinicRead.allows(roles) || has("manager"),
             Self::ClinicRead => has("reception") || has("doctor") || has("nurse"),
             Self::Reception => has("reception"),
@@ -330,6 +347,8 @@ impl<'a> Session<'a> {
                 | Permission::BillManage
                 | Permission::BillRead
                 | Permission::PriceRead
+                | Permission::StockWrite
+                | Permission::StockApprove
         ) {
             tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .await?;
@@ -373,6 +392,10 @@ impl<'a> Session<'a> {
                 &tx,
                 Some(id),
                 match permission {
+                    Permission::StockAvailable
+                    | Permission::StockRead
+                    | Permission::StockWrite
+                    | Permission::StockApprove => "stock.denied",
                     Permission::Admin => "admin.denied",
                     Permission::Debt => "debt.denied",
                     Permission::Discount => "discount.denied",

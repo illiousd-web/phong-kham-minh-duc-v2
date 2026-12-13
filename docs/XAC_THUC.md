@@ -40,6 +40,8 @@ roles là mảng không rỗng, không trùng, dùng mã trong v2.roles gồm re
 
 Máy chủ trả 401 khi thiếu phiên hoặc phiên hết hạn, 403 khi thiếu quyền. Ba tuyến tài chính trả 501 sau khi qua kiểm quyền. K1 không đọc hoặc ghi tiền. Theo mục 5 của [yêu cầu](YEU_CAU_TOI_THIEU.md), cần duyệt gói thu tiền riêng để triển khai và kiểm thử BB-T7 với hai người cùng thu một lượt.
 
+Từ [K14](KHO_K14.md), schema 11 thêm vai trò `stockkeeper` (Thủ kho). Quản trị tài khoản gán vai trò qua API K1; quyền quản trị hoặc quyền nhà thuốc không tự cấp quyền kho.
+
 ## Vòng đời và nhật ký
 
 - Năm lần sai liên tiếp khóa 15 phút và hủy toàn bộ phiên. Thử trong thời gian khóa không gia hạn khóa. Đăng nhập thành công đặt lại bộ đếm. Lỗi chung cho tên không tồn tại, mật khẩu sai và tài khoản khóa. Trường locked biểu thị khóa quản trị.

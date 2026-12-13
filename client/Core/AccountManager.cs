@@ -66,9 +66,21 @@ public sealed class AccountManager(ClinicApi api)
 
     // Snapshot warning only. The server reauthorizes every request and forbids self-targeting.
     // K1 exposes the administrative lock, not temporary login throttling.
-    public bool IsLastAdmin(long id) => Loaded &&
-        Accounts.Any(x => x.Id == id && !x.Locked && x.Roles.Contains("admin")) &&
-        !Accounts.Any(x => x.Id != id && !x.Locked && x.Roles.Contains("admin"));
+    private bool IsLast(long id, string role) => Loaded &&
+        Accounts.Any(x => x.Id == id && !x.Locked && x.Roles.Contains(role)) &&
+        !Accounts.Any(x => x.Id != id && !x.Locked && x.Roles.Contains(role));
+
+    public bool IsLastAdmin(long id) => IsLast(id, "admin");
+    public bool IsLastStockkeeper(long id) => IsLast(id, "stockkeeper");
+
+    public string StockWarning(long id, bool lockAccount, string[]? newRoles = null)
+    {
+        if (!Loaded || !Accounts.Any(x => x.Id == id && x.Roles.Contains("stockkeeper")) ||
+            !lockAccount && (newRoles is null || newRoles.Contains("stockkeeper"))) return "";
+        return IsLastStockkeeper(id)
+            ? "Đây là thủ kho cuối cùng đang mở. Nếu tiếp tục, không còn người nhập hoặc xuất kho. Hãy bố trí người thay thế trước."
+            : id == api.User.Id ? "Bạn không thể tự khóa hoặc tự gỡ quyền thủ kho của mình." : "";
+    }
 
     public string? Warning(long id, bool lockAccount, string[]? newRoles = null)
     {
@@ -76,11 +88,14 @@ public sealed class AccountManager(ClinicApi api)
         if (!Loaded || target is null) return "Tải lại danh sách trước khi thay đổi tài khoản.";
         var self = id == api.User.Id;
         var removesAdmin = newRoles is not null && !newRoles.Contains("admin");
+        var stockWarning = StockWarning(id, lockAccount, newRoles);
         if ((lockAccount || removesAdmin) && IsLastAdmin(id))
             return "Đây là quản trị viên cuối cùng chưa bị khóa. " +
                 (self ? "Bạn không thể tự khóa hoặc tự gỡ quyền của mình. " : "") +
-                "Hệ thống sẽ mất quyền quản trị. Hãy bố trí một quản trị viên khác trước.";
+                "Hệ thống sẽ mất quyền quản trị. Hãy bố trí một quản trị viên khác trước." +
+                (stockWarning.Length > 0 ? " " + stockWarning : "");
         if (!self) return null;
+        if (stockWarning.Length > 0) return stockWarning;
         if (lockAccount) return "Bạn không thể tự khóa tài khoản đang dùng. Máy chủ không cho phép thao tác này.";
         if (removesAdmin) return "Bạn không thể tự gỡ quyền quản trị của mình. Hãy nhờ quản trị viên khác.";
         if (newRoles is not null) return "Bạn không thể tự đổi vai trò của mình. Hãy nhờ quản trị viên khác.";

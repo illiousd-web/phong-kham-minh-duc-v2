@@ -16,6 +16,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/008.sql"),
     include_str!("../migrations/009.sql"),
     include_str!("../migrations/010.sql"),
+    include_str!("../migrations/011.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {

@@ -151,7 +151,8 @@ async fn bootstrap_once_and_generic_login_with_concurrent_lockout() {
     let a = App::start().await;
     assert!(!a.bootstrap());
     a.check("SELECT count(*)=1 AND bool_and(password_hash LIKE '$argon2id$v=19$m=19456,t=2,p=1$%') FROM v2.users").await;
-    a.check("SELECT count(*)=9 FROM v2.roles").await;
+    a.check("SELECT count(*)=10 AND bool_or(code='stockkeeper') FROM v2.roles")
+        .await;
     let token = a.admin().await;
     let wrong = secret();
     let generic = a.login("unknown", &wrong, 401).await;

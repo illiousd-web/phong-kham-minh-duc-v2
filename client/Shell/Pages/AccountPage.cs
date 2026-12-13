@@ -262,6 +262,8 @@ internal sealed class AccountPage : UserControl, IDisposable
             {
                 var caption = operation == Operation.Roles && item!.Roles.Contains("admin") && !next.Contains("admin")
                     ? accounts.IsLastAdmin(item.Id) ? "Quản trị viên cuối cùng" : "Không thể tự gỡ quyền quản trị"
+                    : operation == Operation.Roles && accounts.IsLastStockkeeper(item!.Id) && !next.Contains("stockkeeper")
+                    ? "Thủ kho cuối cùng"
                     : operation == Operation.Roles ? "Không thể đổi vai trò" : "Không thể đặt lại mật khẩu";
                 await AccountConfirmation.ShowAsync(dialogs, XamlRoot, caption, LabelFor(item!) + "\n\n" + reason, null, scope);
                 return;
@@ -279,7 +281,7 @@ internal sealed class AccountPage : UserControl, IDisposable
                 Operation.Create => ($"Tạo {(next.Contains("admin") ? "tài khoản quản trị" : "tài khoản")}",
                     $"{name} ({login})\nVai trò: {RoleText(next)}.", "Xác nhận tạo tài khoản"),
                 Operation.Roles => ("Xác nhận đổi vai trò",
-                    $"{LabelFor(item!)}\nHiện tại: {RoleText(item!.Roles)}\nSau khi đổi: {RoleText(next)}.\nMáy chủ sẽ thu hồi mọi phiên của tài khoản này.", "Đổi vai trò"),
+                    $"{LabelFor(item!)}\nHiện tại: {RoleText(item!.Roles)}\nSau khi đổi: {RoleText(next)}.\nMáy chủ sẽ thu hồi mọi phiên của tài khoản này.\n{accounts.StockWarning(item.Id, false, next)}", "Đổi vai trò"),
                 Operation.Reset => ("Xác nhận đặt lại mật khẩu",
                     $"{LabelFor(item!)} sẽ phải đăng nhập lại bằng mật khẩu mới. Máy chủ thu hồi mọi phiên cũ.", "Đặt lại mật khẩu"),
                 _ => ("Xác nhận đổi mật khẩu của tôi",
@@ -331,10 +333,11 @@ internal sealed class AccountPage : UserControl, IDisposable
             var label = locked ? "Khóa tài khoản" : "Mở khóa tài khoản";
             var warning = accounts.Warning(item.Id, locked);
             var details = warning ?? (locked
-                ? "Máy chủ thu hồi mọi phiên. Tài khoản không đăng nhập được đến khi được mở khóa."
+                ? "Máy chủ thu hồi mọi phiên. Tài khoản không đăng nhập được đến khi được mở khóa.\n" + accounts.StockWarning(item.Id, locked)
                 : "Tài khoản có thể đăng nhập lại; các phiên đã thu hồi không được mở lại.");
             var title = warning is null ? "Xác nhận " + label.ToLowerInvariant()
                 : locked && accounts.IsLastAdmin(item.Id) ? "Quản trị viên cuối cùng"
+                : locked && accounts.IsLastStockkeeper(item.Id) ? "Thủ kho cuối cùng"
                 : locked ? "Không thể tự khóa tài khoản" : "Không thể mở khóa tài khoản";
             if (!await AccountConfirmation.ShowAsync(dialogs, XamlRoot, title, LabelFor(item) + "\n\n" + details,
                 warning is null ? label : null, scope) || !Active) return;
