@@ -257,7 +257,7 @@ mod tests {
         let existing = "SELECT jsonb_build_array(
             (SELECT jsonb_agg(to_jsonb(v) ORDER BY id) FROM v2.visits v),
             (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM v2.patients p),
-            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id'-'imaging_import_id'-'imaging_image_id' ORDER BY action,id) FROM v2.audit_log c))";
+            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id'-'imaging_import_id'-'imaging_image_id'-'document_print_id' ORDER BY action,id) FROM v2.audit_log c))";
         let before: serde_json::Value = a.query_one(existing, &[]).await.unwrap().get(0);
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
         assert_eq!(version(&a).await.unwrap(), LATEST);
@@ -274,7 +274,9 @@ mod tests {
            AND NOT EXISTS (SELECT FROM v2.cls_payments)
            AND NOT EXISTS (SELECT FROM v2.cls_performed)
            AND NOT EXISTS (SELECT FROM v2.lab_result_versions)
-           AND NOT EXISTS (SELECT FROM v2.lab_imports)",
+           AND NOT EXISTS (SELECT FROM v2.lab_imports)
+           AND NOT EXISTS (SELECT FROM v2.document_prints)
+           AND NOT EXISTS (SELECT FROM v2.audit_log WHERE document_print_id IS NOT NULL)",
                 &[]
             )
             .await
