@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod imaging;
 mod input;
 mod lab;
 pub use input::MAX_BYTES;
@@ -96,6 +97,11 @@ impl Session<'_> {
             .await?;
         if command == "import-lab" {
             return self.import_lab(source_doc, effective, bytes, dry_run).await;
+        }
+        if command == "import-imaging" {
+            return self
+                .import_imaging(source_doc, effective, bytes, dry_run)
+                .await;
         }
         let mut parents: HashMap<String, Vec<(String, String)>> = HashMap::new();
         if command == "import-dvhc" {

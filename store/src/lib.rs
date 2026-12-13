@@ -27,6 +27,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/017.sql"),
     include_str!("../migrations/018.sql"),
     include_str!("../migrations/019.sql"),
+    include_str!("../migrations/020.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -255,7 +256,7 @@ mod tests {
         let existing = "SELECT jsonb_build_array(
             (SELECT jsonb_agg(to_jsonb(v) ORDER BY id) FROM v2.visits v),
             (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM v2.patients p),
-            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id' ORDER BY action,id) FROM v2.audit_log c))";
+            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id'-'imaging_import_id'-'imaging_image_id' ORDER BY action,id) FROM v2.audit_log c))";
         let before: serde_json::Value = a.query_one(existing, &[]).await.unwrap().get(0);
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
         assert_eq!(version(&a).await.unwrap(), LATEST);
@@ -369,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn k19_upgrade_keeps_performed_k18_orders() {
+    async fn k19_k20_upgrade_keeps_performed_k18_orders() {
         let url = std::env::var("V2_STORE_TEST_URL").unwrap();
         assert_eq!(
             url.parse::<Config>().unwrap().get_dbname(),
@@ -400,7 +401,7 @@ mod tests {
         let query = "SELECT jsonb_build_array(to_jsonb(o),to_jsonb(f)) FROM v2.cls_orders o
                      JOIN v2.cls_performed f ON f.order_id=o.id";
         let before: serde_json::Value = db.query_one(query, &[]).await.unwrap().get(0);
-        migrate(&mut db).await.unwrap();
+        apply(&mut db, &STEPS[..19]).await.unwrap();
         assert_eq!(version(&db).await.unwrap(), 19);
         assert_eq!(
             db.query_one(query, &[])
@@ -411,6 +412,18 @@ mod tests {
         );
         assert!(db.query_one("SELECT EXISTS(SELECT FROM v2.roles WHERE code='lab_tech')
             AND NOT EXISTS(SELECT FROM v2.lab_imports) AND NOT EXISTS(SELECT FROM v2.lab_result_versions)",&[])
+            .await.unwrap().get::<_,bool>(0));
+        migrate(&mut db).await.unwrap();
+        assert_eq!(version(&db).await.unwrap(), 20);
+        assert_eq!(
+            db.query_one(query, &[])
+                .await
+                .unwrap()
+                .get::<_, serde_json::Value>(0),
+            before
+        );
+        assert!(db.query_one("SELECT EXISTS(SELECT FROM v2.roles WHERE code='imaging_tech')
+            AND NOT EXISTS(SELECT FROM v2.imaging_imports) AND NOT EXISTS(SELECT FROM v2.imaging_images)",&[])
             .await.unwrap().get::<_,bool>(0));
     }
 

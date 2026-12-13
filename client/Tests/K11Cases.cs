@@ -46,7 +46,7 @@ internal static class K11Cases
         using var server = new Server();
         var m = await server.Open();
         Check(AccountRules.Roles.Keys.ToHashSet().SetEquals(
-            ["reception", "doctor", "nurse", "lab", "lab_tech", "pharmacy", "cashier", "manager", "admin", "ksk", "stockkeeper"]), "roles");
+            ["reception", "doctor", "nurse", "lab", "lab_tech", "imaging_tech", "pharmacy", "cashier", "manager", "admin", "ksk", "stockkeeper"]), "roles");
         var min = string.Concat(Enumerable.Repeat("😀", 12));
         var max = string.Concat(Enumerable.Repeat("😀", 64));
         AccountRules.ValidateCreate(new string('a', 64), new string('đ', 120), ["admin", "doctor"], min, min);

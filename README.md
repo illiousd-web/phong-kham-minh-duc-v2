@@ -11,3 +11,4 @@
 
 [K18](docs/CHI_DINH_CLS_K18.md) nối chỉ định cận lâm sàng với thu trọn và duyệt điều chỉnh; máy chủ chốt giá và kiểm quyền.
 [K19](docs/XET_NGHIEM_K19.md) thêm nhập, duyệt độc lập, điều chỉnh kết quả và nạp danh mục xét nghiệm trên máy chủ.
+[K20](docs/CHAN_DOAN_HINH_ANH_K20.md) thêm ảnh CĐHA đã loại metadata và phiếu kết quả có duyệt độc lập.

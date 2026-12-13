@@ -7,7 +7,7 @@ use store::{
 
 type CliResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const USAGE: &str = "Cú pháp: api import-{dvhc|ethnic|occupation|tt23|qd1227|lab} --source-doc <tên văn bản> --effective-from YYYY-MM-DD [--dry-run] < danh-muc.csv";
+const USAGE: &str = "Cú pháp: api import-{dvhc|ethnic|occupation|tt23|qd1227|lab|imaging} --source-doc <tên văn bản> --effective-from YYYY-MM-DD [--dry-run] < danh-muc.csv";
 pub(super) fn accepts(command: &str) -> bool {
     matches!(
         command,
@@ -17,6 +17,7 @@ pub(super) fn accepts(command: &str) -> bool {
             | "import-tt23"
             | "import-qd1227"
             | "import-lab"
+            | "import-imaging"
     )
 }
 
@@ -96,6 +97,7 @@ fn commands_require_source_and_date_and_reject_extra_arguments() {
         "import-tt23",
         "import-qd1227",
         "import-lab",
+        "import-imaging",
     ] {
         assert!(accepts(command));
     }

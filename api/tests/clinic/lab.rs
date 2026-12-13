@@ -270,11 +270,15 @@ async fn official_snapshot_survives_catalog_price_and_result_adjustment() {
     assert!(after["indicators"][0]["pending"].is_null());
 }
 
-type Attempt<'a> = (&'a str, &'a str, &'a str, Value);
+pub(super) type Attempt<'a> = (&'a str, &'a str, &'a str, Value);
 
 // Both authenticated requests must be observed blocked on the actual order
 // row before releasing it. Result does not depend on sleeps or scheduling.
-async fn contend(a: &App, left: Attempt<'_>, right: Attempt<'_>) -> ((u16, Value), (u16, Value)) {
+pub(super) async fn contend(
+    a: &App,
+    left: Attempt<'_>,
+    right: Attempt<'_>,
+) -> ((u16, Value), (u16, Value)) {
     let url = std::env::var("V2_API_TEST_URL").unwrap();
     let mut client = store::connect(&url).await.unwrap();
     let tx = client.transaction().await.unwrap();

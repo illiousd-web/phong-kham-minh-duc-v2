@@ -71,7 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ) {
         return backup_cli(&args).await;
     }
-    const USAGE: &str = "Dùng backup, backup-init, backup-verify, restore, import-icd, import-drugs, import-dvhc, import-ethnic, import-occupation, import-tt23, import-qd1227, import-lab, tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
+    const USAGE: &str = "Dùng backup, backup-init, backup-verify, restore, import-icd, import-drugs, import-dvhc, import-ethnic, import-occupation, import-tt23, import-qd1227, import-lab, import-imaging, tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
     let command = match args.first().map(String::as_str) {
         Some("tls-ca") if args.len() == 2 => return Ok(tls::issue::ca(args[1].as_ref())?),
         Some("tls-csr") if args.len() >= 3 => {

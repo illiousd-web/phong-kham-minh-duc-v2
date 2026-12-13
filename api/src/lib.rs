@@ -131,6 +131,7 @@ async fn health(State(url): State<Arc<str>>, expires: Option<i64>) -> Response {
     }
 }
 
+mod imaging_image;
 mod routes;
 
 pub fn router(url: String) -> Router {

@@ -54,6 +54,18 @@ const TABLES: &[Table] = &[
         "!id:int8 import_id:int8 service_code:text code:text sex:text min_age_days:int4 max_age_days:int4 low:numeric high:numeric critical_low:numeric critical_high:numeric",
     ),
     Table(
+        "imaging_imports",
+        "!id:int8 source_doc:text effective_from:date imported_at:timestamptz imported_by:int8 row_count:int4 sha256:text",
+    ),
+    Table(
+        "imaging_services",
+        "import_id:int8 service_kind:text service_code:text",
+    ),
+    Table(
+        "imaging_templates",
+        "import_id:int8 service_code:text code:text name:text sections:jsonb",
+    ),
+    Table(
         "catalog_version_items",
         "import_id:int8 kind:text code:text name:text parent_code:text aliases:text official_code:text details:jsonb",
     ),
@@ -131,6 +143,27 @@ const TABLES: &[Table] = &[
     Table(
         "lab_result_approvals",
         "version_id:int8 entered_by:int8 approved_by:int8 approved_at:timestamptz",
+    ),
+    Table(
+        "imaging_cases",
+        "order_id:int8 import_id:int8 service_code:text",
+    ),
+    Table(
+        "imaging_images",
+        "id:text order_id:int8 position:int4 mime:text width:int4 height:int4 sha256:text uploaded_by:int8 uploaded_at:timestamptz",
+    ),
+    Table("imaging_blobs", "image_id:text bytes:bytea"),
+    Table(
+        "imaging_reports",
+        "!id:int8 order_id:int8 template:jsonb fields:jsonb stage:text reason:text entered_by:int8 entered_at:timestamptz",
+    ),
+    Table(
+        "imaging_report_images",
+        "version_id:int8 order_id:int8 image_id:text position:int4",
+    ),
+    Table(
+        "imaging_approvals",
+        "version_id:int8 entered_by:int8 approved_by:int8 approved_at:timestamptz snapshot:jsonb",
     ),
     Table(
         "cls_adjustment_requests",
@@ -254,7 +287,7 @@ const TABLES: &[Table] = &[
     ),
     Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8 imaging_import_id:int8 imaging_image_id:text",
     ),
     // Install closed-day fences last: old receipts, completion events and
     // adjustments load with their original timestamps and guards enabled.
@@ -595,6 +628,25 @@ pub(super) fn validate(input: &mut dyn BufRead) -> Result<()> {
     end(input)
 }
 
+/// Image bytes and their metadata are in the same snapshot / restore transaction.
+/// A missing blob or a byte/hash mismatch invalidates the whole backup.
+async fn check_imaging(tx: &Transaction<'_>) -> Result<()> {
+    let corrupt: bool = tx.query_one(
+        "SELECT EXISTS(SELECT FROM v2.imaging_images i LEFT JOIN v2.imaging_blobs b ON b.image_id=i.id
+             WHERE encode(sha256(b.bytes),'hex') IS DISTINCT FROM i.sha256)
+         OR EXISTS(SELECT FROM v2.imaging_approvals a WHERE a.snapshot->'images'
+             IS DISTINCT FROM coalesce((SELECT jsonb_agg(jsonb_build_object(
+                   'id',i.id,'mime',i.mime,'width',i.width,'height',i.height,'sha256',i.sha256) ORDER BY ri.position)
+                FROM v2.imaging_report_images ri JOIN v2.imaging_images i ON i.id=ri.image_id
+                WHERE ri.version_id=a.version_id),'[]'::jsonb))",
+        &[],
+    ).await.map_err(|_|DB)?.get(0);
+    if corrupt {
+        return Err("Bản CĐHA thiếu ảnh hoặc SHA-256 không hợp lệ. Hủy sao lưu/khôi phục.".into());
+    }
+    Ok(())
+}
+
 pub(super) async fn dump(tx: &Transaction<'_>, out: &mut dyn Write) -> Result<()> {
     tx.batch_execute(SETTINGS).await.map_err(|_| DB)?;
     // Block table rewrites/TRUNCATE from the start, not normal application writes.
@@ -602,6 +654,7 @@ pub(super) async fn dump(tx: &Transaction<'_>, out: &mut dyn Write) -> Result<()
         .await
         .map_err(|_| LAYOUT)?;
     check_schema(tx).await?;
+    check_imaging(tx).await?;
     write_mark(out, &HEADER)?;
     for &table in TABLES {
         let count = if table.0 == "sessions" {
@@ -686,7 +739,8 @@ pub(super) async fn load(tx: &Transaction<'_>, input: &mut dyn BufRead) -> Resul
     tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE")
         .await
         .map_err(|_| DB)?;
-    check_schema(tx).await
+    check_schema(tx).await?;
+    check_imaging(tx).await
 }
 
 #[cfg(test)]
@@ -758,6 +812,104 @@ mod tests {
             assert_ne!(archive, bad);
             assert!(validate(&mut bad.as_bytes()).is_err(), "{original}");
         }
+    }
+
+    #[tokio::test]
+    async fn k20_restore_rejects_missing_or_modified_image_inside_envelope() {
+        // Exercises the authenticated, decoded archive *inside* the restore
+        // transaction. The external encryption/hash gates have their own tests.
+        let url = std::env::var("V2_STORE_TEST_URL").unwrap();
+        let mut db = crate::connect(&url).await.unwrap();
+        assert_eq!(
+            db.query_one("SELECT current_database()::text", &[])
+                .await
+                .unwrap()
+                .get::<_, &str>(0),
+            "v2_store_test"
+        );
+        db.query_one("SELECT pg_advisory_lock(20261212,4)", &[])
+            .await
+            .unwrap();
+        db.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
+            .await
+            .unwrap();
+        crate::migrate(&mut db).await.unwrap();
+        crate::auth::bootstrap(
+            &mut db,
+            "phuc_hoi_gia",
+            "mat-khau-gia-k20-khong-su-dung".into(),
+        )
+        .await
+        .unwrap();
+        db.batch_execute(r#"
+            INSERT INTO v2.patients(full_name,search_name) VALUES ('Người GIẢ','nguoi gia');
+            INSERT INTO v2.visits(patient_id,status,queue_number,doctor_id) VALUES(1,'in_progress',1,1);
+            INSERT INTO v2.catalog_versions(kind,source_doc,effective_from,imported_by,row_count,sha256)
+               VALUES('clinical_index','Tệp GIẢ','2020-01-01',1,1,repeat('b',64));
+            INSERT INTO v2.standard_catalog(kind,code,name,search_key,active,import_id)
+               VALUES('clinical_index','9900020','Dịch vụ GIẢ','dich vu gia',true,1);
+            INSERT INTO v2.price_books(version,created_by) VALUES(1,1);
+            INSERT INTO v2.service_prices(version,code,name,price)
+               VALUES(1,'CLS_9900020','Dịch vụ GIẢ',100);
+            INSERT INTO v2.cls_orders(visit_id,code,name,price_version,price_key,total,actor_id)
+               VALUES(1,'9900020','Chỉ định GIẢ',1,'CLS_9900020',100,1);
+            INSERT INTO v2.cls_performed(order_id,actor_id) VALUES(1,1);
+            INSERT INTO v2.imaging_imports(source_doc,effective_from,imported_by,row_count,sha256)
+               VALUES('Mẫu GIẢ','2020-01-01',1,1,repeat('c',64));
+            INSERT INTO v2.imaging_services(import_id,service_code) VALUES(1,'9900020');
+            INSERT INTO v2.imaging_cases VALUES(1,1,'9900020');
+            INSERT INTO v2.imaging_images(id,order_id,position,mime,width,height,sha256,uploaded_by)
+                VALUES(repeat('d',32),1,1,'image/png',1,1,encode(sha256(decode('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082','hex')),'hex'),1);
+            INSERT INTO v2.imaging_blobs VALUES(repeat('d',32),decode('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082','hex'));
+        "#).await.unwrap();
+        let mut bytes = Vec::new();
+        let tx = db.transaction().await.unwrap();
+        dump(&tx, &mut bytes).await.unwrap();
+        tx.commit().await.unwrap();
+        let good = String::from_utf8(bytes).unwrap();
+        let corrupt=good.replacen("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082","00504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082",1);
+        assert_ne!(good, corrupt);
+        let mut missing = Vec::new();
+        let mut lines = good.lines();
+        let mut found = false;
+        while let Some(line) = lines.next() {
+            if line.contains(r#""name":"imaging_blobs""#) {
+                found = true;
+                missing.push(line.replace(r#""count":1"#, r#""count":0"#));
+                assert!(lines.next().unwrap().contains("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082"));
+            } else {
+                missing.push(line.to_owned());
+            }
+        }
+        assert!(found);
+        let missing = missing.join("\n") + "\n";
+        db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
+        for bad in [corrupt, missing] {
+            validate(&mut bad.as_bytes()).unwrap();
+            let tx = db.transaction().await.unwrap();
+            assert!(
+                load(&tx, &mut bad.as_bytes())
+                    .await
+                    .unwrap_err()
+                    .contains("SHA-256")
+            );
+            tx.rollback().await.unwrap();
+            assert!(
+                db.query_one("SELECT to_regnamespace('v2') IS NULL", &[])
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0)
+            );
+        }
+        let tx = db.transaction().await.unwrap();
+        load(&tx, &mut good.as_bytes()).await.unwrap();
+        assert!(
+            tx.query_one("SELECT count(*)=1 FROM v2.imaging_blobs", &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+        tx.rollback().await.unwrap();
     }
 
     #[test]

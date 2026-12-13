@@ -195,6 +195,30 @@ impl Fixture {
 
         "#).await.unwrap();
         self.seed_stock(url).await;
+        // K20 synthetic imaging data; the previous accounting assertions are
+        // unchanged. An approved report and its continued draft survive K10.
+        self.db.batch_execute(r#"
+            INSERT INTO v2.imaging_imports(source_doc,effective_from,imported_by,row_count,sha256)
+              VALUES ('Mẫu GIẢ K20','2030-01-01',1,1,repeat('5',64));
+            INSERT INTO v2.imaging_services(import_id,service_code) VALUES(1,'9900018');
+            INSERT INTO v2.imaging_templates VALUES(1,'9900018','FAKE_K20','Phôi GIẢ',
+              '[{"key":"conclusion","label":"Kết luận GIẢ","required":true}]');
+            INSERT INTO v2.imaging_cases VALUES(1,1,'9900018');
+            INSERT INTO v2.imaging_images(id,order_id,position,mime,width,height,sha256,uploaded_by)
+              VALUES (repeat('a',32),1,1,'image/png',1,1,encode(sha256(decode('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082','hex')),'hex'),1);
+            INSERT INTO v2.imaging_blobs VALUES(repeat('a',32),decode('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082','hex'));
+            INSERT INTO v2.imaging_reports(order_id,template,fields,stage,entered_by)
+              VALUES (1,'{"code":"FAKE_K20"}','{"conclusion":"GIẢ"}','submitted',1);
+            INSERT INTO v2.imaging_report_images VALUES(1,1,repeat('a',32),1);
+            INSERT INTO v2.imaging_approvals(version_id,entered_by,approved_by,snapshot)
+              SELECT 1,1,2,jsonb_build_object('images',jsonb_build_array(jsonb_build_object(
+                'id',id,'mime',mime,'width',width,'height',height,'sha256',sha256))) FROM v2.imaging_images;
+            INSERT INTO v2.imaging_reports(order_id,template,fields,stage,reason,entered_by)
+              VALUES(1,'{"code":"FAKE_K20"}','{}','draft','Sửa GIẢ',2);
+            INSERT INTO v2.audit_log(actor_id,action,imaging_import_id) VALUES(1,'imaging.import',1);
+            INSERT INTO v2.audit_log(actor_id,action,visit_id,imaging_image_id)
+              VALUES(1,'imaging.view',2,repeat('a',32));
+        "#).await.unwrap();
     }
 
     async fn seed_stock(&self, url: &str) {
@@ -580,6 +604,15 @@ impl Fixture {
             "lab_ranges",
             "lab_result_versions",
             "lab_result_approvals",
+            "imaging_imports",
+            "imaging_services",
+            "imaging_templates",
+            "imaging_cases",
+            "imaging_images",
+            "imaging_blobs",
+            "imaging_reports",
+            "imaging_report_images",
+            "imaging_approvals",
             "cls_adjustment_requests",
             "cls_adjustment_decisions",
             "transfer_references",
@@ -634,6 +667,8 @@ impl Fixture {
             "lab_imports",
             "lab_ranges",
             "lab_result_versions",
+            "imaging_imports",
+            "imaging_reports",
             "cls_adjustment_requests",
             "bills",
             "stock_lots",
@@ -968,6 +1003,15 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         "lab_ranges",
         "lab_result_versions",
         "lab_result_approvals",
+        "imaging_imports",
+        "imaging_services",
+        "imaging_templates",
+        "imaging_cases",
+        "imaging_images",
+        "imaging_blobs",
+        "imaging_reports",
+        "imaging_report_images",
+        "imaging_approvals",
         "cls_adjustment_requests",
         "cls_adjustment_decisions",
         "settlement_assignments",
