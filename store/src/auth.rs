@@ -10,6 +10,13 @@ use tokio_postgres::{Client, Transaction, error::SqlState};
 #[derive(Debug, PartialEq)]
 pub enum Error {
     Invalid,
+    MissingRecord,
+    Stale,
+    ActiveVisit,
+    WrongTransition,
+    KeyRequired,
+    KeyConflict,
+    AllergyDetails,
     Conflict,
     Login,
     NotImplemented,
@@ -221,11 +228,19 @@ pub enum Permission {
     Admin,
     Debt,
     Discount,
+    ClinicRead,
+    Reception,
+    Clinical,
+    Examine,
 }
 impl Permission {
     pub fn allows(self, roles: &[String]) -> bool {
         let has = |r: &str| roles.iter().any(|s| s == r);
         match self {
+            Self::ClinicRead => has("reception") || has("doctor") || has("nurse"),
+            Self::Reception => has("reception"),
+            Self::Clinical => has("doctor") || has("nurse"),
+            Self::Examine => has("doctor"),
             Self::Session => true,
             Self::Admin => has("admin"),
             Self::Debt => !has("reception") && (has("cashier") || has("manager")),
@@ -235,8 +250,8 @@ impl Permission {
 }
 
 pub struct Session<'a> {
-    tx: Transaction<'a>,
-    user: User,
+    pub(crate) tx: Transaction<'a>,
+    pub(crate) user: User,
     digest: Vec<u8>,
 }
 
@@ -305,6 +320,10 @@ impl<'a> Session<'a> {
                     Permission::Debt => "debt.denied",
                     Permission::Discount => "discount.denied",
                     Permission::Session => "session.denied",
+                    Permission::ClinicRead => "clinic.denied",
+                    Permission::Reception => "reception.denied",
+                    Permission::Clinical => "allergy.denied",
+                    Permission::Examine => "examination.denied",
                 },
                 Some(id),
             )

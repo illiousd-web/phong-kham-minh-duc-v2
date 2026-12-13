@@ -1,11 +1,13 @@
 use tokio_postgres::{Client, Error, GenericClient, NoTls};
 
 pub mod auth;
+pub mod clinic;
 mod local;
 
 const STEPS: &[&str] = &[
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
+    include_str!("../migrations/003.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -143,20 +145,36 @@ mod tests {
                 .unwrap()
                 .get::<_, bool>(0)
         );
+        // Upgrade an occupied K2 database without losing existing audit rows.
+        apply(&mut a, &STEPS[..2]).await.unwrap();
+        a.execute(
+            "INSERT INTO v2.audit_log(action) VALUES ('login.failed')",
+            &[],
+        )
+        .await
+        .unwrap();
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
-        migrate(&mut a).await.unwrap();
-        assert_eq!(version(&a).await.unwrap(), LATEST);
-        assert!(
-            apply(
-                &mut a,
-                &[
-                    STEPS[0],
-                    STEPS[1],
-                    "INSERT INTO v2.schema_migrations VALUES (3); SELECT 1/0;"
-                ]
+        assert_eq!(
+            a.query_one(
+                "SELECT count(*) FROM v2.audit_log
+            WHERE action='login.failed' AND patient_id IS NULL AND visit_id IS NULL",
+                &[]
             )
             .await
-            .is_err()
+            .unwrap()
+            .get::<_, i64>(0),
+            1
+        );
+        migrate(&mut a).await.unwrap();
+        assert_eq!(version(&a).await.unwrap(), LATEST);
+        let mut future = STEPS.to_vec();
+        future.push("CREATE TABLE v2.partial_step(id int); SELECT 1/0;");
+        assert!(apply(&mut a, &future).await.is_err());
+        assert!(
+            a.query_one("SELECT to_regclass('v2.partial_step') IS NULL", &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
         );
         assert_eq!(version(&a).await.unwrap(), LATEST);
         assert_eq!(

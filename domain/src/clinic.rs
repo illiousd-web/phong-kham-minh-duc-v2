@@ -1,0 +1,102 @@
+//! Pure rules shared by admission and clinical intake.
+use serde::{Deserialize, Serialize};
+use time::{Date, macros::format_description};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+pub fn date(input: &str) -> Option<Date> {
+    let day = Date::parse(input, format_description!("[year]-[month]-[day]")).ok()?;
+    (day.year() > 0 && day.to_string() == input).then_some(day)
+}
+
+pub fn clean(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{ad}'
+            )
+        })
+        .nfc()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// Accent folding is for patient lookup only, never for matching drugs.
+pub fn search_key(input: &str) -> String {
+    clean(input)
+        .to_lowercase()
+        .nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .map(|c| if c == 'đ' { 'd' } else { c })
+        .collect()
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Allergy {
+    Unknown,
+    None,
+    Present,
+}
+
+impl Allergy {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::None => "none",
+            Self::Present => "present",
+        }
+    }
+    pub fn valid(self, details: Option<&str>) -> bool {
+        match (self, details) {
+            (Self::Present, Some(text)) => {
+                (1..=1000).contains(&text.chars().count()) && !text.contains('\0')
+            }
+            (Self::Unknown | Self::None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+pub fn can_transition(from: &str, to: &str) -> bool {
+    matches!(
+        (from, to),
+        ("registered", "waiting")
+            | ("waiting", "in_progress")
+            | ("in_progress", "completed")
+            | ("registered" | "waiting", "cancelled")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_and_clinical_text_are_distinct() {
+        let value = " Đa\u{306}\u{323}ng\u{200b}\u{200c}\u{200d}\u{feff}\u{ad}\u{a0}  Mẫu ";
+        assert_eq!(clean(value), "Đặng Mẫu");
+        assert_eq!(search_key(value), "dang mau");
+        assert!(!Allergy::Present.valid(Some(&clean(" \u{200b} "))));
+        assert!(!Allergy::None.valid(Some("x")));
+        assert!(Allergy::Unknown.valid(None));
+    }
+
+    #[test]
+    fn closed_is_final() {
+        for from in ["cancelled", "completed"] {
+            for to in [
+                "registered",
+                "waiting",
+                "in_progress",
+                "completed",
+                "cancelled",
+            ] {
+                assert!(!can_transition(from, to));
+            }
+        }
+    }
+}
