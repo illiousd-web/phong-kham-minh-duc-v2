@@ -9,7 +9,8 @@ public sealed record Allergy(string State, string? Details);
 public sealed record Patient(long Id, string Code, string? FullName, string? BirthDate, string? Phone,
                              long? ActiveVisitId, Allergy? Allergy);
 public sealed record Visit(long Id, long PatientId, long Version, string ServiceDate, string Status,
-                           long? QueueNumber, long? DoctorId, string? Code, string? FullName, bool CarriedOver);
+                           long? QueueNumber, long? DoctorId, string? Code, string? FullName, bool CarriedOver,
+                           DateTimeOffset? RegisteredAt = null);
 public sealed record PageResult<T>(T[] Items, JsonElement Next)
 {
     public string? Cursor => Next.ValueKind switch
@@ -50,7 +51,7 @@ public sealed class ClinicProblem(int status, ApiProblem? problem)
     };
 }
 
-public sealed class ClinicApi(ClinicSession session)
+public sealed partial class ClinicApi(ClinicSession session)
 {
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {

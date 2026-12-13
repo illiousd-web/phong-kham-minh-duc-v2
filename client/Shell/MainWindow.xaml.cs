@@ -1,6 +1,7 @@
 using System.Net.Http;
 using System.Text.Json;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -22,6 +23,9 @@ public sealed partial class MainWindow : Window
     private readonly DialogGate dialogs = new();
     private ReceptionPage? receptionPage;
     private QueuePage? queuePage;
+    private ExamPage? examPage;
+    private bool changingPage;
+    private bool allowClose;
     private bool busy;
     private bool closed;
     private bool rebuilding;
@@ -37,6 +41,7 @@ public sealed partial class MainWindow : Window
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1120, 720));
         RegisterShortcut(VirtualKey.F2, 2);
         RegisterShortcut(VirtualKey.F4, 4);
+        AppWindow.Closing += WindowClosing;
         Closed += (_, _) =>
         {
             closed = true;
@@ -70,7 +75,7 @@ public sealed partial class MainWindow : Window
             var action = NavigationPolicy.Resolve(user is not null, user?.Roles ?? [], screen, number);
             if (action == Shortcut.None || printing || dialogs.IsOpen) return;
             args.Handled = true;
-            if (action == Shortcut.Reception) Select(Screen.Reception);
+            if (action == Shortcut.Reception) await NavigateAsync(Screen.Reception);
             else await PreviewAsync();
         };
         Root.KeyboardAccelerators.Add(accelerator);
@@ -154,38 +159,91 @@ public sealed partial class MainWindow : Window
         if (Navigation.MenuItems.Count > 0)
         {
             var first = (NavigationViewItem)Navigation.MenuItems[0];
-            if (Enum.TryParse<Screen>(first.Tag as string, out var initial)) Select(initial);
+            if (Enum.TryParse<Screen>(first.Tag as string, out var initial)) ShowPage(initial);
         }
         else
         {
             PageTitle.Text = "Không gian làm việc";
-            PageContent.Content = Placeholder("Vai trò này chưa có màn hình trong phạm vi K6.");
+            PageContent.Content = Placeholder("Vai trò này chưa có màn hình trong phạm vi K7.");
             PrintButton.Visibility = Visibility.Collapsed;
         }
     }
 
-    private void SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    private async void SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (!rebuilding && args.SelectedItem is NavigationViewItem item &&
-            Enum.TryParse<Screen>(item.Tag as string, out var selected)) Select(selected);
+            Enum.TryParse<Screen>(item.Tag as string, out var selected))
+        {
+            // NavigationView changes its selection before invoking us; keep it on the open
+            // screen until the user agrees to discard any unsaved form.
+            UpdateSelection();
+            await NavigateAsync(selected);
+        }
     }
 
-    private void Select(Screen selected)
+    private async Task NavigateAsync(Screen target, long? visitId = null, bool closeExam = false)
     {
-        if (screen == selected || session?.User is not Identity user || !NavigationPolicy.Allows(selected, user.Roles))
-            return;
+        if (closed || changingPage || printing || dialogs.IsOpen ||
+            session?.User is not Identity user || !NavigationPolicy.Allows(target, user.Roles)) return;
+        if (screen == target && visitId is null && !closeExam) return;
+        changingPage = true;
+        try
+        {
+            if (examPage is not null && !await examPage.ConfirmLeaveAsync("Rời phiếu")) return;
+            if (!closed) ShowPage(target, visitId);
+        }
+        finally { changingPage = false; }
+    }
+
+    private Task OpenExamAsync(long visitId) => NavigateAsync(Screen.Exam, visitId);
+
+    private void ShowPage(Screen selected, long? visitId = null)
+    {
+        examPage?.Dispose();
+        examPage = null;
         screen = selected;
         PageTitle.Text = Label(selected);
         PrintButton.Visibility = Visibility.Visible;
         PageContent.Content = selected switch
         {
-            Screen.Queue => queuePage ??= new QueuePage(clinic!, dialogs, workspaceLifetime!.Token),
+            Screen.Queue => queuePage ??= new QueuePage(clinic!, dialogs, workspaceLifetime!.Token, OpenExamAsync),
             Screen.Reception => receptionPage ??= new ReceptionPage(clinic!, dialogs, workspaceLifetime!.Token),
-            Screen.Exam or Screen.Prescription => new ClinicalPlaceholder(Label(selected)),
+            Screen.Exam when visitId is long id => examPage = new ExamPage(clinic!, id, dialogs,
+                () => NavigateAsync(Screen.Exam, closeExam: true), workspaceLifetime!.Token),
+            Screen.Exam => new ExamEntryPage(OpenExamAsync, () => NavigateAsync(Screen.Queue)),
+            Screen.Prescription => new ClinicalPlaceholder(Label(selected)),
             _ => null
         };
-        Navigation.SelectedItem = Navigation.MenuItems.OfType<NavigationViewItem>()
-            .FirstOrDefault(item => item.Tag as string == selected.ToString());
+        UpdateSelection();
+    }
+
+    private void UpdateSelection()
+    {
+        rebuilding = true;
+        try
+        {
+            Navigation.SelectedItem = Navigation.MenuItems.OfType<NavigationViewItem>()
+                .FirstOrDefault(item => item.Tag as string == screen?.ToString());
+        }
+        finally { rebuilding = false; }
+    }
+
+    private async void WindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (allowClose || examPage is null) return;
+        if (!examPage.RequiresCloseGuard && !dialogs.IsOpen && !printing) return;
+        args.Cancel = true;
+        if (changingPage || dialogs.IsOpen || printing) return;
+        changingPage = true;
+        try
+        {
+            if (await examPage.ConfirmLeaveAsync("Đóng ứng dụng"))
+            {
+                allowClose = true;
+                DispatcherQueue.TryEnqueue(Close);
+            }
+        }
+        finally { changingPage = false; }
     }
 
     private static Border Placeholder(string text)
@@ -202,7 +260,14 @@ public sealed partial class MainWindow : Window
 
     private async void LogoutClicked(object sender, RoutedEventArgs args)
     {
-        if (busy || session is null || printing || dialogs.IsOpen) return;
+        if (busy || session is null || printing || dialogs.IsOpen || changingPage) return;
+        if (examPage is not null)
+        {
+            changingPage = true;
+            try { if (!await examPage.ConfirmLeaveAsync("Đăng xuất")) return; }
+            finally { changingPage = false; }
+        }
+        if (closed || session is null) return;
         var current = session;
         ReleaseWorkspace();
         session = null;
@@ -240,6 +305,8 @@ public sealed partial class MainWindow : Window
     private void ReleaseWorkspace()
     {
         dialogs.Close();
+        examPage?.Dispose();
+        examPage = null;
         workspaceLifetime?.Cancel();
         workspaceLifetime?.Dispose();
         workspaceLifetime = null;
@@ -252,7 +319,7 @@ public sealed partial class MainWindow : Window
 
     private async Task PreviewAsync()
     {
-        if (printing || dialogs.IsOpen || screen is not Screen active || session?.User is not Identity user ||
+        if (printing || changingPage || dialogs.IsOpen || screen is not Screen active || session?.User is not Identity user ||
             !NavigationPolicy.Allows(active, user.Roles)) return;
         printing = true;
         try

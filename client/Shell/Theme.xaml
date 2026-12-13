@@ -68,4 +68,18 @@
         <Setter Property="FontSize" Value="{StaticResource ClinicBodySize}" />
         <Setter Property="CornerRadius" Value="{StaticResource ControlCornerRadius}" />
     </Style>
+    <SolidColorBrush x:Key="ExamError" Color="#8B3521" />
+    <Style x:Key="ExamCard" TargetType="Border">
+        <Setter Property="Padding" Value="14" />
+        <Setter Property="Background" Value="{StaticResource ClinicWhite}" />
+        <Setter Property="CornerRadius" Value="{StaticResource ClinicCardRadius}" />
+        <Setter Property="BorderBrush" Value="{StaticResource ClinicLine}" />
+        <Setter Property="BorderThickness" Value="1" />
+    </Style>
+    <Style x:Key="ExamSectionTitle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource ClinicFont}" />
+        <Setter Property="FontSize" Value="{StaticResource ClinicSectionSize}" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="AutomationProperties.HeadingLevel" Value="Level2" />
+    </Style>
 </ResourceDictionary>

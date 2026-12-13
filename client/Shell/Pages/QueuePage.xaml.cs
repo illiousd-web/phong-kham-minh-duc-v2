@@ -14,14 +14,16 @@ public sealed partial class QueuePage : UserControl
     private readonly ClinicApi api;
     private readonly DialogGate dialogs;
     private readonly CancellationToken scope;
+    private readonly Func<long, Task> openExam;
     private string? next;
     private bool busy;
 
-    public QueuePage(ClinicApi api, DialogGate dialogs, CancellationToken scope)
+    public QueuePage(ClinicApi api, DialogGate dialogs, CancellationToken scope, Func<long, Task> openExam)
     {
         this.api = api;
         this.dialogs = dialogs;
         this.scope = scope;
+        this.openExam = openExam;
         InitializeComponent();
         Loaded += async (_, _) => await RunAsync(() => RefreshAsync(null));
     }
@@ -103,6 +105,14 @@ public sealed partial class QueuePage : UserControl
             var button = Button(label, $"{label} lượt {visit.QueueNumber} · {visit.Code}");
             button.Click += async (_, _) => await RunAsync(() => ChangeAsync(visit, action));
             actions.Children.Add(button);
+        }
+        var user = api.User;
+        if (visit.Status == "in_progress" && visit.DoctorId == user.Id &&
+            NavigationPolicy.Allows(Screen.Exam, user.Roles))
+        {
+            var open = Button("Mở phiếu", $"Mở phiếu lượt {visit.QueueNumber} · {visit.Code}");
+            open.Click += async (_, _) => await openExam(visit.Id);
+            actions.Children.Add(open);
         }
         Add(row, actions, 6);
         Table.Children.Add(row);
