@@ -111,3 +111,20 @@ mod tests {
         }
     }
 }
+
+/// Integer tenths of kg and cm. Result in tenths of kg/m².
+pub fn bmi_tenths(weight: i64, height: i64) -> Option<i64> {
+    if !(1..=5000).contains(&weight) || !(200..=2600).contains(&height) {
+        return None;
+    }
+    let square = height * height;
+    Some((weight * 1_000_000 + square / 2) / square)
+}
+
+#[test]
+fn bmi_half_up() {
+    assert_eq!(bmi_tenths(801, 2000), Some(200));
+    assert_eq!(bmi_tenths(802, 2000), Some(201));
+    assert_eq!(bmi_tenths(803, 2000), Some(201));
+    assert_eq!(bmi_tenths(800, 0), None);
+}

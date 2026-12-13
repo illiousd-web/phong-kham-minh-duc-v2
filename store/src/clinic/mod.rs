@@ -1,4 +1,5 @@
 //! K3 operations run inside the authenticated session transaction.
+pub mod exam;
 mod patients;
 mod visits;
 
@@ -49,6 +50,8 @@ pub struct Assessment {
 
 #[derive(Serialize)]
 pub enum Creation {
+    Finish(exam::Finish),
+    Correct(exam::Correction),
     Patient(Patient),
     Assessment(Assessment),
     Visit(i64),
@@ -95,6 +98,8 @@ impl Session<'_> {
 
     pub async fn create_record(&self, key: &str, command: Creation) -> Result<Value> {
         let (op, permission) = match command {
+            Creation::Finish(_) => ("exam.finish", Permission::Examine),
+            Creation::Correct(_) => ("exam.correct", Permission::Examine),
             Creation::Patient(_) => ("patients", Permission::Reception),
             Creation::Assessment(_) => ("patients/allergies", Permission::Clinical),
             Creation::Visit(_) => ("visits", Permission::Reception),
@@ -126,6 +131,8 @@ impl Session<'_> {
             return Ok(row.get(1));
         }
         let receipt = match command {
+            Creation::Finish(f) => self.finish(f).await?,
+            Creation::Correct(c) => self.correct(c).await?,
             Creation::Patient(p) => self.new_patient(p, &key_hash).await?,
             Creation::Assessment(a) => self.assess(a).await?,
             Creation::Visit(id) => self.register(id).await?,

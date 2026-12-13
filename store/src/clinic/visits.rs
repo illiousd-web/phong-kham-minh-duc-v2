@@ -62,6 +62,19 @@ impl Session<'_> {
         if !matches!(status, "in_progress" | "completed") {
             return Err(Error::WrongTransition);
         }
+        if status == "completed" {
+            self.tx
+                .query_opt("SELECT id FROM v2.visits WHERE id=$1 FOR UPDATE", &[&id])
+                .await?;
+            if self
+                .tx
+                .query_opt("SELECT 1 FROM v2.exam_drafts WHERE visit_id=$1", &[&id])
+                .await?
+                .is_some()
+            {
+                return Err(Error::ExamLocked);
+            }
+        }
         self.move_visit(id, version, status, None).await
     }
 

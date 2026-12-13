@@ -691,3 +691,6 @@ async fn concurrent_different_payload_one_key_and_missing_history() {
 
 #[path = "clinic/review.rs"]
 mod review;
+
+#[path = "clinic/exam.rs"]
+mod exam;

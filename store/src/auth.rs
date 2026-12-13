@@ -10,6 +10,8 @@ use tokio_postgres::{Client, Transaction, error::SqlState};
 #[derive(Debug, PartialEq)]
 pub enum Error {
     Invalid,
+    Field(&'static str),
+    ExamLocked,
     MissingRecord,
     Stale,
     ActiveVisit(serde_json::Value),

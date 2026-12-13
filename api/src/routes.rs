@@ -38,6 +38,11 @@ enum Endpoint {
     QueueRead,
     QueueEnter,
     QueueProgress,
+    Icd,
+    ExamRead,
+    ExamSave,
+    ExamFinish,
+    ExamCorrect,
 }
 use Endpoint::*;
 
@@ -61,12 +66,19 @@ impl Endpoint {
             VisitCancel => Access::Required(CancelVisit),
             PatientCreate | PatientEdit | VisitRegister | QueueEnter => Access::Required(Reception),
             AllergyRead | AllergyAppend => Access::Required(Clinical),
-            QueueProgress => Access::Required(Examine),
+            Icd | ExamRead | ExamSave | ExamFinish | ExamCorrect | QueueProgress => {
+                Access::Required(Examine)
+            }
         }
     }
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (MethodFilter::GET, "icd", Icd),
+    (MethodFilter::GET, "exams", ExamRead),
+    (MethodFilter::PATCH, "exams", ExamSave),
+    (MethodFilter::POST, "exams/finish", ExamFinish),
+    (MethodFilter::POST, "exams/corrections", ExamCorrect),
     (MethodFilter::GET, "health", Health),
     (MethodFilter::POST, "login", Login),
     (MethodFilter::POST, "logout", Logout),
@@ -141,6 +153,16 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
 fn failure(e: Error) -> Response {
     use Error::*;
     let (status, code, message) = match e {
+        Field(_) => (
+            StatusCode::BAD_REQUEST,
+            "INVALID_FIELD",
+            "Giá trị trường không hợp lệ hoặc còn thiếu",
+        ),
+        ExamLocked => (
+            StatusCode::CONFLICT,
+            "EXAM_LOCKED",
+            "Phiếu đã khóa hoặc lượt không phù hợp. Hãy kiểm tra trạng thái phiếu khám",
+        ),
         MissingRecord => (
             StatusCode::NOT_FOUND,
             "RECORD_NOT_FOUND",
@@ -235,6 +257,7 @@ fn failure(e: Error) -> Response {
     };
     let mut body = json!({"code":code,"status":status.as_u16(),"message":message});
     match e {
+        Field(field) => body["field"] = json!(field),
         ActiveVisit(visit) => body["active_visit"] = visit,
         DuplicatePatients {
             candidates,
@@ -390,6 +413,19 @@ struct QueueFilter {
     limit: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IcdFilter {
+    q: Option<String>,
+    parent: Option<String>,
+    after: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExamFilter {
+    visit_id: i64,
+    revision: Option<i64>,
+}
 fn key(headers: &HeaderMap) -> Result<&str> {
     let mut values = headers.get_all("idempotency-key").iter();
     let value = values
@@ -456,6 +492,27 @@ async fn perform(
         Reset => {
             let p: ResetPassword = parse(body)?;
             session.reset(p.id, p.new_password).await?;
+        }
+        Icd => {
+            let p: IcdFilter = query(uri)?;
+            return session
+                .icd(p.q.as_deref(), p.parent.as_deref(), p.after.as_deref())
+                .await;
+        }
+        ExamRead => {
+            let p: ExamFilter = query(uri)?;
+            return session.read_exam(p.visit_id, p.revision).await;
+        }
+        ExamSave => return session.save_exam(parse(body)?).await,
+        ExamFinish => {
+            return session
+                .create_record(key(headers)?, Creation::Finish(parse(body)?))
+                .await;
+        }
+        ExamCorrect => {
+            return session
+                .create_record(key(headers)?, Creation::Correct(parse(body)?))
+                .await;
         }
         PatientRead => return session.patient(query::<Target>(uri)?.id).await,
         PatientSearch => {
@@ -525,6 +582,9 @@ fn every_route_has_an_explicit_policy() {
     for &(method, path, op) in ROUTES {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
+            "icd" | "exams" | "exams/finish" | "exams/corrections" => {
+                Access::Required(Permission::Examine)
+            }
             "health" | "login" => Access::Public,
             "session" | "password" | "logout" => Access::Required(Permission::Session),
             "patients" | "visits" | "queue" if method == MethodFilter::GET => {
@@ -544,7 +604,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 27);
+    assert_eq!(keys.len(), 32);
 }
 
 #[tokio::test]

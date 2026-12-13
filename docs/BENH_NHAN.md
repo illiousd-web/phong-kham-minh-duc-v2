@@ -1,6 +1,6 @@
 # K3 — Bệnh nhân, tiếp đón và hàng chờ
 
-API máy chủ đang phát triển. Chỉ dùng dữ liệu giả. Chạy `cargo run --locked -p api -- migrate` trước khi khởi động máy chủ. Health phải trả `migration_version` bằng 4. Xem [xác thực](XAC_THUC.md) và [HTTPS trong LAN](HTTPS_NOI_BO.md).
+API máy chủ đang phát triển. Chỉ dùng dữ liệu giả. Chạy `cargo run --locked -p api -- migrate` trước khi khởi động máy chủ. Health phải trả `migration_version` bằng 5. Xem [xác thực](XAC_THUC.md) và [HTTPS trong LAN](HTTPS_NOI_BO.md).
 
 ## Hợp đồng và quyền
 
@@ -82,7 +82,7 @@ Một lượt dùng chung `id` và `version` cho cả tiếp đón và hàng ch�
 
 1. POST visits tạo `registered` với `queue_number` null. Lượt trả `id`, `patient_id`, `version`, `service_date`, `status`, `queue_number`. GET visits trả thêm `registered_at` UTC.
 2. POST queue chuyển `registered` sang `waiting`, cấp số bằng phép tăng nguyên tử trên bộ đếm ngày trong giao dịch.
-3. PATCH queue chuyển `waiting` sang `in_progress`, sau đó sang `completed`. Đây là trạng thái phục vụ, chưa triển khai phiếu khám hay chức năng gọi khám.
+3. PATCH queue chuyển `waiting` sang `in_progress`, sau đó sang `completed`. Đây là trạng thái phục vụ, xem [K4](PHIEU_KHAM.md) về phiếu khám. Chưa triển khai chức năng gọi khám.
 4. PATCH visits hủy theo bảng quyền bên dưới. Cả `completed` và `cancelled` là trạng thái cuối. Số đã cấp không dùng lại khi hủy.
 
 `registered_at` là timestamptz do PostgreSQL cấp. Ngày phục vụ là cột sinh từ thời điểm này theo `Asia/Ho_Chi_Minh`, giữ nguyên khi đưa vào hàng chờ muộn. Ví dụ 16:59:59 UTC ngày 31/12/2024 thuộc 31/12, còn 17:00:00 UTC cùng ngày thuộc 01/01/2025. Mỗi ngày cấp số từ 1.
