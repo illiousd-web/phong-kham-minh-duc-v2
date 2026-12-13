@@ -5,6 +5,7 @@ use axum::{
     http::{HeaderMap, Uri, header},
     routing::{MethodFilter, on},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use store::auth::{self, Error, Permission, Result, Session, User};
@@ -13,6 +14,12 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 enum Endpoint {
     CatalogList,
     CatalogVersions,
+    ImagingOrders,
+    ImagingOrder,
+    ImagingView,
+    ImagingUpload,
+    ImagingSave,
+    ApproveImaging,
     LabOrders,
     LabOrder,
     LabEnter,
@@ -121,6 +128,10 @@ impl Endpoint {
         use Permission::*;
         match self {
             CatalogList | CatalogVersions => Access::Required(CatalogRead),
+            ImagingOrders | ImagingOrder | ImagingView | ImagingUpload | ImagingSave => {
+                Access::Required(ImagingEntry)
+            }
+            ApproveImaging => Access::Required(ImagingApprove),
             LabOrders | LabOrder | LabEnter => Access::Required(LabEntry),
             ApproveLab => Access::Required(LabApprove),
             ClsAvailable | ClsOrder | ClsPerform => Access::Required(Examine),
@@ -215,6 +226,12 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::POST, "stock/approve", ApproveChange),
     (MethodFilter::GET, "catalogs", CatalogList),
     (MethodFilter::GET, "catalogs/versions", CatalogVersions),
+    (MethodFilter::GET, "imaging/orders", ImagingOrders),
+    (MethodFilter::GET, "imaging/order", ImagingOrder),
+    (MethodFilter::GET, "imaging/image", ImagingView),
+    (MethodFilter::POST, "imaging/images", ImagingUpload),
+    (MethodFilter::POST, "imaging/reports", ImagingSave),
+    (MethodFilter::POST, "imaging/approve", ApproveImaging),
     (MethodFilter::GET, "lab/orders", LabOrders),
     (MethodFilter::GET, "lab/order", LabOrder),
     (MethodFilter::POST, "lab/results", LabEnter),
@@ -331,7 +348,12 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
     for &(method, path, op) in ROUTES {
         // At most 30 service names of 80 Unicode characters; JSON serializers
         // can escape a non-BMP character as two six-byte surrogate sequences.
-        let max_bytes = if matches!(
+        let max_bytes = if op == ImagingUpload {
+            // Largest allowed encoded image (12 MiB) + bounded envelope.
+            16 * 1024 * 1024 + 2048
+        } else if op == ImagingSave {
+            800 * 1024
+        } else if matches!(
             op,
             PublishPrices
                 | SalePublish
@@ -564,6 +586,53 @@ fn failure(e: Error) -> Response {
             "BILL_PRINT_REPLAY",
             "Lần in này đã được cấp. Hãy tải lại và chọn in lại nếu cần",
         ),
+        Imaging(code) => match code {
+            "IMAGING_IMAGE_LIMIT" => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                code,
+                "Ảnh vượt giới hạn kích thước, dung lượng hoặc số ảnh của chỉ định",
+            ),
+            "IMAGING_INVALID_IMAGE" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "Chỉ nhận ảnh JPEG/PNG hợp lệ, đúng loại khai báo, không có dữ liệu nối thêm",
+            ),
+            "IMAGING_NOT_ELIGIBLE" => (
+                StatusCode::CONFLICT,
+                code,
+                "Chỉ làm CĐHA trên chỉ định đúng loại và đã thực hiện",
+            ),
+            "IMAGING_TEMPLATE_CHANGED" => (
+                StatusCode::CONFLICT,
+                code,
+                "Mẫu CĐHA đã thay đổi. Hãy tải lại để chọn mẫu hiện hành",
+            ),
+            "IMAGING_TEMPLATE_MISSING" => (
+                StatusCode::CONFLICT,
+                code,
+                "Chưa có mẫu CĐHA phù hợp được nạp ở máy chủ",
+            ),
+            "IMAGING_INCOMPLETE" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "Cần kết luận, mục bắt buộc và ít nhất một ảnh hợp lệ để gửi duyệt",
+            ),
+            "IMAGING_INTEGRITY" => (
+                StatusCode::CONFLICT,
+                code,
+                "Ảnh thiếu hoặc sai SHA-256. Không thể dùng ảnh này",
+            ),
+            "IMAGING_SELF_APPROVAL" => (
+                StatusCode::FORBIDDEN,
+                code,
+                "Cần bác sĩ khác người soạn hoặc điều chỉnh để duyệt phiếu",
+            ),
+            _ => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                code,
+                "Máy chủ chưa sẵn sàng xử lý ảnh CĐHA",
+            ),
+        },
         LabSelfApprove => (
             StatusCode::FORBIDDEN,
             "LAB_SELF_APPROVAL",
@@ -818,6 +887,69 @@ fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T> {
     serde_json::from_slice(body).map_err(|_| Error::Invalid)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImagingAttachment {
+    order_id: i64,
+    data_base64: String,
+    declared_mime: Option<String>,
+    file_name: Option<String>,
+}
+
+async fn prepare_imaging_upload(p: ImagingAttachment) -> Result<store::clinic::imaging::Upload> {
+    use crate::imaging_image;
+    use sha2::{Digest, Sha256};
+    static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let maximum = imaging_image::input_limit().map_err(Error::Imaging)?;
+    if p.data_base64.len() > maximum.div_ceil(3) * 4 {
+        return Err(Error::Imaging("IMAGING_IMAGE_LIMIT"));
+    }
+    let lease = DECODERS
+        .try_acquire()
+        .map_err(|_| Error::Imaging("IMAGING_BUSY"))?;
+    tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        let invalid = || Error::Imaging("IMAGING_INVALID_IMAGE");
+        let bytes = STANDARD.decode(p.data_base64).map_err(|_| invalid())?;
+        let input_sha256 = hex::encode(Sha256::digest(&bytes));
+        let sanitized = imaging_image::sanitize(&bytes).map_err(Error::Imaging)?;
+        if p.declared_mime
+            .as_deref()
+            .is_some_and(|t| t != sanitized.source_mime)
+        {
+            return Err(invalid());
+        }
+        if let Some(name) = p.file_name {
+            if name.chars().count() > 255 || name.contains(['\\', '/', '\0']) {
+                return Err(invalid());
+            }
+            let mime = match name
+                .rsplit_once('.')
+                .map(|(_, suffix)| suffix.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("jpg" | "jpeg") => "image/jpeg",
+                Some("png") => "image/png",
+                _ => return Err(invalid()),
+            };
+            if mime != sanitized.source_mime {
+                return Err(invalid());
+            }
+        }
+        Ok(store::clinic::imaging::Upload {
+            order_id: p.order_id,
+            mime: sanitized.mime,
+            width: sanitized.width,
+            height: sanitized.height,
+            sha256: sanitized.sha256,
+            input_sha256,
+            bytes: sanitized.bytes,
+        })
+    })
+    .await
+    .map_err(|_| Error::Unavailable)?
+}
+
 fn profile(u: &User) -> Value {
     json!({"id":u.id,"username":u.username,"display_name":u.display_name,"roles":u.roles,"locked":u.locked})
 }
@@ -1054,6 +1186,28 @@ async fn perform(
         }
         CatalogList => return session.catalogs(query(uri)?).await,
         CatalogVersions => return session.catalog_versions(query(uri)?).await,
+        ImagingOrders => return session.imaging_orders(query(uri)?).await,
+        ImagingOrder => return session.imaging_order(query(uri)?).await,
+        ImagingView => {
+            let inspected = session.imaging_image(query(uri)?).await?;
+            return Ok(match inspected.bytes {
+                Some(bytes) => {
+                    json!({"integrity":"verified","image":inspected.image,"data_base64":STANDARD.encode(bytes)})
+                }
+                None => json!({"integrity":"corrupt","image":inspected.image}),
+            });
+        }
+        ImagingUpload | ImagingSave | ApproveImaging => {
+            use store::clinic::imaging::Command;
+            let key = key(headers)?;
+            let command = match op {
+                ImagingUpload => Command::Upload(prepare_imaging_upload(parse(body)?).await?),
+                ImagingSave => Command::Report(parse(body)?),
+                ApproveImaging => Command::Approve(parse(body)?),
+                _ => unreachable!(),
+            };
+            return session.create_record(key, Creation::Imaging(command)).await;
+        }
         LabOrders => return session.lab_orders(query(uri)?).await,
         LabOrder => return session.lab_order(query(uri)?).await,
         LabEnter | ApproveLab => {
@@ -1330,6 +1484,9 @@ fn every_route_has_an_explicit_policy() {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
             "catalogs" | "catalogs/versions" => Access::Required(Permission::CatalogRead),
+            "imaging/orders" | "imaging/order" | "imaging/image" | "imaging/images"
+            | "imaging/reports" => Access::Required(Permission::ImagingEntry),
+            "imaging/approve" => Access::Required(Permission::ImagingApprove),
             "lab/order" | "lab/orders" | "lab/results" => Access::Required(Permission::LabEntry),
             "lab/approve" => Access::Required(Permission::LabApprove),
             "cls/orders" if method == MethodFilter::GET => Access::Required(Permission::ClsRead),
@@ -1406,7 +1563,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 100);
+    assert_eq!(keys.len(), 106);
 }
 
 #[tokio::test]

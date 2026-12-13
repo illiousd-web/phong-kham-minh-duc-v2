@@ -40,6 +40,7 @@ pub enum Error {
     StockReversed,
     ExamLocked,
     LabSelfApprove,
+    Imaging(&'static str),
     LabNotPerformed,
     BillReason,
     BillTransaction,
@@ -289,6 +290,8 @@ pub enum Permission {
     ClsRead,
     LabEntry,
     LabApprove,
+    ImagingEntry,
+    ImagingApprove,
     ProfileManage,
     Session,
     Admin,
@@ -317,6 +320,8 @@ impl Permission {
         match self {
             Self::LabEntry => has("doctor") || has("lab_tech"),
             Self::LabApprove => has("doctor"),
+            Self::ImagingEntry => has("doctor") || has("imaging_tech"),
+            Self::ImagingApprove => has("doctor"),
             Self::ClsRead => Self::BillRead.allows(roles) || has("doctor"),
             Self::CatalogRead => {
                 has("admin")
@@ -389,6 +394,8 @@ impl<'a> Session<'a> {
             Permission::Reception
                 | Permission::LabEntry
                 | Permission::LabApprove
+                | Permission::ImagingEntry
+                | Permission::ImagingApprove
                 | Permission::TransferVisit
                 | Permission::BillManage
                 | Permission::BillRead
@@ -444,6 +451,7 @@ impl<'a> Session<'a> {
                     | Permission::StockApprove => "stock.denied",
                     Permission::Admin => "admin.denied",
                     Permission::LabEntry | Permission::LabApprove => "lab.denied",
+                    Permission::ImagingEntry | Permission::ImagingApprove => "imaging.denied",
                     Permission::ClsRead => "cls.denied",
                     Permission::CatalogRead => "catalog.denied",
                     Permission::ProfileManage => "profile.denied",

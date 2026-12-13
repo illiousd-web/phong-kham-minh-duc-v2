@@ -417,3 +417,6 @@ async fn lab_import_reports_each_bad_line_without_values_and_rolls_back_all_writ
     )
     .await;
 }
+
+#[path = "imaging_catalog.rs"]
+mod imaging_catalog;

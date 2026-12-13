@@ -18,7 +18,7 @@ fn approval(request: &Value) -> Value {
     json!({"request_id":request["id"],"decision":"approve"})
 }
 
-async fn second_order(a: &App, manager: &str, doctor: &str) -> i64 {
+pub(super) async fn second_order(a: &App, manager: &str, doctor: &str) -> i64 {
     let csv = format!(
         "{}\nNhóm GIẢ,2,0000002,Chỉ số giả B,FAKE_B.2,Kỹ thuật GIẢ B,FAKE-B,Tên GIẢ B,Thành phần GIẢ B,,,,,\n",
         CSV.trim_end()

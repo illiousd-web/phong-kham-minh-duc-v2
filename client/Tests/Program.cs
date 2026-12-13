@@ -10,13 +10,13 @@ using MinhDuc.Core;
 var screens = Enum.GetValues<Screen>();
 var k5Cases = new (string Name, Func<Task> Run)[]
 {
-    ("Navigation for all eleven server roles", Sync(() =>
+    ("Navigation for all twelve server roles", Sync(() =>
     {
         Dictionary<string, Screen[]> expected = new()
         {
             ["reception"] = [Screen.Reception, Screen.Queue, Screen.Cls, Screen.Billing, Screen.Prices, Screen.Stock, Screen.DrugSales, Screen.Settlement, Screen.Catalogs],
-            ["doctor"] = [Screen.Queue, Screen.Exam, Screen.Prescription, Screen.Cls, Screen.Lab, Screen.Prices, Screen.Stock, Screen.DrugSales, Screen.Catalogs],
-            ["nurse"] = [Screen.Queue], ["lab"] = [Screen.Catalogs], ["lab_tech"] = [Screen.Lab], ["pharmacy"] = [], ["cashier"] = [],
+            ["doctor"] = [Screen.Queue, Screen.Exam, Screen.Prescription, Screen.Cls, Screen.Lab, Screen.Imaging, Screen.Prices, Screen.Stock, Screen.DrugSales, Screen.Catalogs],
+            ["nurse"] = [Screen.Queue], ["lab"] = [Screen.Catalogs], ["lab_tech"] = [Screen.Lab], ["imaging_tech"] = [Screen.Imaging], ["pharmacy"] = [], ["cashier"] = [],
             ["manager"] = [Screen.Queue, Screen.Cls, Screen.Billing, Screen.Prices, Screen.Stock, Screen.DrugSales, Screen.Settlement, Screen.Reports, Screen.Catalogs, Screen.ClinicProfile, Screen.Practitioners], ["admin"] = [Screen.Accounts, Screen.Catalogs], ["ksk"] = [],
             ["stockkeeper"] = [Screen.Stock, Screen.DrugSales, Screen.Catalogs]
         };
@@ -91,7 +91,7 @@ var k5Cases = new (string Name, Func<Task> Run)[]
 };
 
 var cases = k5Cases
-    .Concat(K6Cases.All()).Concat(K7Cases.All()).Concat(K9Cases.All()).Concat(K11Cases.All()).Concat(K13Cases.All()).Concat(K14Cases.All()).Concat(K15Cases.All()).Concat(K16Cases.All()).Concat(K17Cases.All()).Concat(K18Cases.All()).Concat(K19Cases.All())
+    .Concat(K6Cases.All()).Concat(K7Cases.All()).Concat(K9Cases.All()).Concat(K11Cases.All()).Concat(K13Cases.All()).Concat(K14Cases.All()).Concat(K15Cases.All()).Concat(K16Cases.All()).Concat(K17Cases.All()).Concat(K18Cases.All()).Concat(K19Cases.All()).Concat(K20Cases.All())
     .Append(("K12: deployed HTTPS origin, no credentials or paths", Sync(TestDeploymentEndpoint))).ToArray();
 var failures = 0;
 foreach (var (name, run) in cases)
@@ -99,7 +99,7 @@ foreach (var (name, run) in cases)
     try { await run(); Console.WriteLine("PASS " + name); }
     catch (Exception e) { failures++; Console.Error.WriteLine($"FAIL {name}: {e.GetType().Name}: {e.Message}"); }
 }
-Console.WriteLine($"Client K5/K6/K7/K9/K11/K12/K13/K14/K15/K16/K17/K18/K19: {cases.Length - failures}/{cases.Length} passed");
+Console.WriteLine($"Client K5/K6/K7/K9/K11/K12/K13/K14/K15/K16/K17/K18/K19/K20: {cases.Length - failures}/{cases.Length} passed");
 return failures == 0 ? 0 : 1;
 
 static void TestDeploymentEndpoint()

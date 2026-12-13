@@ -1,0 +1,2 @@
+service_code,modality,code,name,sections
+0000001,imaging,FAKE_A,Mẫu GIẢ A,"[{""key"":""description"",""label"":""Mục GIẢ A"",""required"":false},{""key"":""conclusion"",""label"":""Kết luận GIẢ"",""required"":true}]"
