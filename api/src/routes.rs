@@ -14,6 +14,8 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 enum Endpoint {
     PrintPreview,
     PrintIssue,
+    PrintPaperRead,
+    PrintPaperChange,
     CatalogList,
     CatalogVersions,
     ImagingOrders,
@@ -130,6 +132,7 @@ impl Endpoint {
         use Permission::*;
         match self {
             PrintPreview | PrintIssue => Access::Required(Session),
+            PrintPaperRead | PrintPaperChange => Access::Required(ProfileManage),
             CatalogList | CatalogVersions => Access::Required(CatalogRead),
             ImagingOrders | ImagingOrder | ImagingView | ImagingUpload | ImagingSave => {
                 Access::Required(ImagingEntry)
@@ -196,6 +199,12 @@ impl Endpoint {
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::GET, "printing/preview", PrintPreview),
     (MethodFilter::POST, "printing/issue", PrintIssue),
+    (MethodFilter::GET, "printing/paper-defaults", PrintPaperRead),
+    (
+        MethodFilter::PATCH,
+        "printing/paper-defaults",
+        PrintPaperChange,
+    ),
     (MethodFilter::GET, "settlement", SettlementDay),
     (MethodFilter::GET, "settlement/reports", SettlementReports),
     (MethodFilter::POST, "settlement/assign", AssignCashier),
@@ -1008,6 +1017,7 @@ async fn dispatch(
         PrescriptionSave
             | PrintPreview
             | PrintIssue
+            | PrintPaperChange
             | QueueProgress
             | ExamFinish
             | PractitionerEdit
@@ -1205,6 +1215,8 @@ async fn perform(
             let p: ResetPassword = parse(body)?;
             session.reset(p.id, p.new_password).await?;
         }
+        PrintPaperRead => return session.print_paper_defaults().await,
+        PrintPaperChange => return session.change_print_paper_defaults(parse(body)?).await,
         PrintPreview | PrintIssue => {
             use crate::print_pdf::{Mark, render};
             use store::clinic::printing::{Issue, Target};
@@ -1546,6 +1558,7 @@ fn every_route_has_an_explicit_policy() {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
             "printing/preview" | "printing/issue" => Access::Required(Permission::Session),
+            "printing/paper-defaults" => Access::Required(Permission::ProfileManage),
             "catalogs" | "catalogs/versions" => Access::Required(Permission::CatalogRead),
             "imaging/orders" | "imaging/order" | "imaging/image" | "imaging/images"
             | "imaging/reports" => Access::Required(Permission::ImagingEntry),
@@ -1626,7 +1639,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 108);
+    assert_eq!(keys.len(), 110);
 }
 
 #[tokio::test]

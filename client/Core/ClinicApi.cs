@@ -50,7 +50,7 @@ public sealed class ClinicProblem(int status, ApiProblem? problem)
         (401, _) => "Phiên không còn hiệu lực. Đăng xuất rồi đăng nhập lại.",
         (403, "khong_phai_chu_luot") => "Bạn không phải bác sĩ phụ trách lượt này.",
         (403, _) => "Bạn không có quyền thực hiện thao tác này.",
-        (422, "INVALID_FIELD") when Problem?.Field == "paper" => "Khổ giấy không hợp lệ. Chọn A4, A5 hoặc F4.",
+        (400 or 422, "INVALID_FIELD") when Problem?.Field == "paper" => "Khổ giấy không hợp lệ. Chọn A4, A5 hoặc F4.",
         (_, "PRINT_NOT_READY") => "Chứng từ chưa được chốt hoặc đã bị hủy. Hãy tải lại trước khi in.",
         (_, "PRINT_CHANGED") => "Chứng từ, khổ giấy hoặc lượt in đã đổi. Hãy xem trước lại.",
         (_, "PRINT_TOO_LONG") => "Nội dung vượt giới hạn PDF. Hãy kiểm tra chứng từ trước khi in.",

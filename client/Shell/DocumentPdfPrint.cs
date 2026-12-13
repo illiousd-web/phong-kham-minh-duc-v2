@@ -16,18 +16,20 @@ namespace MinhDuc.Shell;
 internal static class DocumentPdfPreview
 {
     internal static async Task ShowAsync(Window window, XamlRoot root, DialogGate dialogs,
-        ClinicApi api, PrintKind kind, long id, PrintPaper paper, Action<PrintPaper> remember,
+        ClinicApi api, PrintKind kind, long id,
         Func<bool> stillSelected, CancellationToken ct)
     {
+        PrintPaper? paperOverride = null; // Scoped to this dialog, never to a different document.
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            using var preview = await api.PreviewPrintAsync(kind, id, ct, paper);
+            using var preview = await api.PreviewPrintAsync(kind, id, ct, paperOverride);
+            var paper = preview.Paper;
             var pages = await ReadPagesAsync(preview, ct);
             if (!stillSelected()) throw new DocumentPrintError("Chứng từ đã đổi. Hãy chọn lại trước khi in.");
             var body = new StackPanel { Spacing = 10 };
             var sizes = Enum.GetValues<PrintPaper>();
-            var choice = new ComboBox { Header = "Khổ giấy · đổi để tải lại bản xem trước" };
+            var choice = new ComboBox { Header = "Khổ giấy cho lần in này · đổi để xem trước lại" };
             foreach (var size in sizes) choice.Items.Add(size.Label());
             choice.SelectedIndex = Array.IndexOf(sizes, paper);
             body.Children.Add(choice);
@@ -64,10 +66,9 @@ internal static class DocumentPdfPreview
             {
                 // A new GET replaces, never issues, the old preview. Awaiting the
                 // closed dialog prevents concurrent requests or a stale click.
-                paper = selected;
+                paperOverride = selected;
                 continue;
             }
-            remember(paper);
             if (!confirmed) return;
             ct.ThrowIfCancellationRequested();
             if (!stillSelected()) throw new DocumentPrintError("Chứng từ đã đổi. Hãy xem trước lại.");

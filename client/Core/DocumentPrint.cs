@@ -14,6 +14,11 @@ public enum PrintPaper { F4, A4, A5 }
 
 public static class PaperSizes
 {
+    internal static PrintPaper? Parse(string? value) => value switch
+    {
+        "A4" => PrintPaper.A4, "A5" => PrintPaper.A5, "F4" => PrintPaper.F4, _ => null
+    };
+
     public static (int Width, int Height) Millimetres(this PrintPaper paper) => paper switch
     {
         PrintPaper.F4 => (210, 330),
@@ -74,10 +79,11 @@ public sealed partial class ClinicApi
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
-    private static PrintTicket Verified(PrintKind kind, long id, PrintPaper paper, PrintReply reply, long? prior)
+    private static PrintTicket Verified(PrintKind kind, long id, PrintPaper? expected, PrintReply reply, long? prior)
     {
         var data = reply.DataBase64;
-        if (reply.Paper != paper.ToString() || data is null || data.Length is < 8 or > 5 * 1024 * 1024 ||
+        if (PaperSizes.Parse(reply.Paper) is not PrintPaper paper || (expected.HasValue && paper != expected) ||
+            data is null || data.Length is < 8 or > 5 * 1024 * 1024 ||
             !data.AsSpan().StartsWith("%PDF-"u8) || reply.MediaType != "application/pdf" ||
             reply.PreviewVersion is not { Length: 64 } || !reply.PreviewVersion.All(Uri.IsHexDigit) ||
             reply.PrintCount < 0 || reply.Issued != prior.HasValue ||
@@ -92,12 +98,18 @@ public sealed partial class ClinicApi
         return new(kind, id, paper, data, reply.PrintCount, reply.PreviewVersion, reply.Issued, reply.Reprint);
     }
 
-    public async Task<PrintTicket> PreviewPrintAsync(PrintKind kind, long id, CancellationToken ct, PrintPaper paper = PrintPaper.F4)
+    public async Task<PrintTicket> PreviewPrintAsync(PrintKind kind, long id, CancellationToken ct, PrintPaper? paper = null)
     {
         if (id < 1) throw new DocumentPrintError("Chọn chứng từ đã chốt trước khi in.");
-        _ = paper.Millimetres();
-        var result = await session.CallAsync<PrintReply>(HttpMethod.Get,
-            $"printing/preview?kind={PrintCode(kind)}&id={Number(id)}&paper={paper}", null, null, ct);
+        // Omission asks the server for this document's current default. Printers
+        // never need access to the manager-only configuration endpoint.
+        var path = $"printing/preview?kind={PrintCode(kind)}&id={Number(id)}";
+        if (paper.HasValue)
+        {
+            _ = paper.Value.Millimetres();
+            path += $"&paper={paper.Value}";
+        }
+        var result = await session.CallAsync<PrintReply>(HttpMethod.Get, path, null, null, ct);
         return Verified(kind, id, paper, result, null);
     }
 

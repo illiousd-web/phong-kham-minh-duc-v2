@@ -29,6 +29,10 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/019.sql"),
     include_str!("../migrations/020.sql"),
     include_str!("../migrations/021.sql"),
+    concat!(
+        include_str!("../migrations/022.sql"),
+        include_str!("../migrations/022_print_paper_seed.sql"),
+    ),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -257,7 +261,7 @@ mod tests {
         let existing = "SELECT jsonb_build_array(
             (SELECT jsonb_agg(to_jsonb(v) ORDER BY id) FROM v2.visits v),
             (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM v2.patients p),
-            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id'-'imaging_import_id'-'imaging_image_id'-'document_print_id' ORDER BY action,id) FROM v2.audit_log c))";
+            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id'-'imaging_import_id'-'imaging_image_id'-'document_print_id'-'print_paper_change_id' ORDER BY action,id) FROM v2.audit_log c))";
         let before: serde_json::Value = a.query_one(existing, &[]).await.unwrap().get(0);
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
         assert_eq!(version(&a).await.unwrap(), LATEST);
@@ -276,7 +280,9 @@ mod tests {
            AND NOT EXISTS (SELECT FROM v2.lab_result_versions)
            AND NOT EXISTS (SELECT FROM v2.lab_imports)
            AND NOT EXISTS (SELECT FROM v2.document_prints)
-           AND NOT EXISTS (SELECT FROM v2.audit_log WHERE document_print_id IS NOT NULL)",
+           AND NOT EXISTS (SELECT FROM v2.print_paper_changes)
+           AND (SELECT count(*) FROM v2.print_paper_defaults)=10
+           AND NOT EXISTS (SELECT FROM v2.audit_log WHERE document_print_id IS NOT NULL OR print_paper_change_id IS NOT NULL)",
                 &[]
             )
             .await
@@ -373,7 +379,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn k19_through_k21_upgrade_keeps_performed_k18_orders() {
+    async fn k19_through_k22_upgrade_keeps_performed_orders_and_issued_pdfs() {
         let url = std::env::var("V2_STORE_TEST_URL").unwrap();
         assert_eq!(
             url.parse::<Config>().unwrap().get_dbname(),
@@ -428,8 +434,27 @@ mod tests {
         assert!(db.query_one("SELECT EXISTS(SELECT FROM v2.roles WHERE code='imaging_tech')
             AND NOT EXISTS(SELECT FROM v2.imaging_imports) AND NOT EXISTS(SELECT FROM v2.imaging_images)",&[])
             .await.unwrap().get::<_,bool>(0));
-        migrate(&mut db).await.unwrap();
+        apply(&mut db, &STEPS[..21]).await.unwrap();
         assert_eq!(version(&db).await.unwrap(), 21);
+        db.batch_execute(r#"
+            INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot,paper)
+            VALUES('cls_order',1,1,'1',1,1,'{"title":"GIẢ","lines":["K21 trước cấu hình"]}','F4');
+            INSERT INTO v2.audit_log(actor_id,action,visit_id,document_print_id)
+            VALUES(1,'print.issue',1,1);
+        "#).await.unwrap();
+        let issue = "SELECT to_jsonb(d), to_jsonb(a)-'print_paper_change_id'
+                     FROM v2.document_prints d JOIN v2.audit_log a ON a.document_print_id=d.id";
+        // In 021 the new column is absent; subtracting a missing JSON key is a no-op.
+        let pack = |row: tokio_postgres::Row| {
+            (
+                row.get::<_, serde_json::Value>(0),
+                row.get::<_, serde_json::Value>(1),
+            )
+        };
+        let issued = pack(db.query_one(issue, &[]).await.unwrap());
+        migrate(&mut db).await.unwrap();
+        assert_eq!(version(&db).await.unwrap(), LATEST);
+        assert_eq!(pack(db.query_one(issue, &[]).await.unwrap()), issued);
         assert_eq!(
             db.query_one(query, &[])
                 .await
@@ -438,10 +463,15 @@ mod tests {
             before
         );
         assert!(
-            db.query_one("SELECT NOT EXISTS(SELECT FROM v2.document_prints)", &[])
-                .await
-                .unwrap()
-                .get::<_, bool>(0)
+            db.query_one(
+                "SELECT (SELECT count(*) FROM v2.print_paper_defaults)=10
+                AND (SELECT paper FROM v2.print_paper_defaults WHERE kind='cls_order')='A5'
+                AND NOT EXISTS(SELECT FROM v2.print_paper_changes)",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
         );
     }
 

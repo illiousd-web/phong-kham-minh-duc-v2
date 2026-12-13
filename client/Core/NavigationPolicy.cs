@@ -1,6 +1,6 @@
 namespace MinhDuc.Core;
 
-public enum Screen { Reception, Queue, Exam, Prescription, Cls, Lab, Imaging, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, MyPassword }
+public enum Screen { Reception, Queue, Exam, Prescription, Cls, Lab, Imaging, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, PaperDefaults, MyPassword }
 public enum Shortcut { None, Reception, PrintPreview }
 
 /// <summary>Navigation only. The API makes all actual authorization decisions.</summary>
@@ -20,7 +20,7 @@ public static class NavigationPolicy
         Screen.Stock or Screen.DrugSales => roles.Any(r => r is "stockkeeper" or "manager" or "doctor" or "reception"),
         Screen.Accounts => roles.Contains("admin"),
         Screen.Catalogs => roles.Any(r => r is "admin" or "manager" or "reception" or "doctor" or "lab" or "stockkeeper"),
-        Screen.ClinicProfile or Screen.Practitioners => roles.Contains("manager"),
+        Screen.ClinicProfile or Screen.Practitioners or Screen.PaperDefaults => roles.Contains("manager"),
         Screen.MyPassword => roles.Count > 0, // Any authenticated identity; not an admin operation.
         _ => false
     };

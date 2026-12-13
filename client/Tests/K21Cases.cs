@@ -6,7 +6,10 @@ internal static class K21Cases
 {
     public static IEnumerable<(string, Func<Task>)> All()
     {
-        yield return ("K21: ten document types including three refund sources, default F4", Documents);
+        yield return ("K21: all sources resolve paper on the server, three refund sources share one setting", Documents);
+        yield return ("K21: manager reads ten defaults, changes them together, can choose F4", Settings);
+        yield return ("K21: settings role gate, invalid batches and malformed replies fail closed", SettingsSafety);
+        yield return ("K21: paper pinned between preview and issuance, no cross-dialog override", Scope);
         yield return ("K21: preview, issue and reissue bind server paper for every source", PaperRoundTrip);
         yield return ("K21: invalid and mismatched sizes fail closed; dimensions exact, portrait only", InvalidPaper);
         yield return ("K21: preview does not issue; original, reprint and no duplicate request", Issue);
@@ -38,10 +41,91 @@ internal static class K21Cases
         foreach (var kind in Enum.GetValues<PrintKind>())
         {
             using var preview = await api.PreviewPrintAsync(kind, 91, default);
-            Check(mock.Last == "printing/preview?kind=" + Sources[(int)kind] + "&id=91&paper=F4" &&
-                preview.Paper == PrintPaper.F4 && !preview.Issued && preview.Data.SequenceEqual(PrintServer.Bytes), "valid server PDF");
+            var expected = kind is PrintKind.Prescription or PrintKind.ClsOrder ? PrintPaper.A5 : PrintPaper.A4;
+            Check(mock.Last == "printing/preview?kind=" + Sources[(int)kind] + "&id=91" &&
+                preview.Paper == expected && !preview.Issued && preview.Data.SequenceEqual(PrintServer.Bytes), "server default");
         }
-        Check(mock.Writes == 0 && mock.Reads == Sources.Length, "preview is read only");
+        mock.Defaults["refund"] = "F4";
+        foreach (var kind in new[] { PrintKind.Refund, PrintKind.DrugRefund, PrintKind.ServiceRefund })
+        {
+            using var p = await api.PreviewPrintAsync(kind, 91, default);
+            Check(p.Paper == PrintPaper.F4 && mock.Last == $"printing/preview?kind={Sources[(int)kind]}&id=91",
+                "shared paper but distinct refund IDs");
+        }
+        Check(mock.Writes == 0 && mock.Reads == Sources.Length + 3 && mock.SettingsReads == 0, "preview needs no manager access");
+    }
+
+    private static async Task Settings()
+    {
+        using var mock = new PrintServer { Role = "manager" };
+        using var session = await Open(mock);
+        var api = new ClinicApi(session);
+        var current = await api.ReadPaperDefaultsAsync(default);
+        Check(current.Length == 10 && current.Select(x => x.Label).Distinct().Count() == 10 &&
+            current.Count(x => x.Paper == PrintPaper.A4) == 8 &&
+            current.Where(x => x.Paper == PrintPaper.A5).Select(x => x.Kind)
+                .SequenceEqual([PrintKind.Prescription, PrintKind.ClsOrder]), "two A5, eight A4");
+        var changed = current.Select(x => x with { Paper = PrintPaper.F4 }).ToArray();
+        var saved = await api.SavePaperDefaultsAsync(changed, default);
+        Check(mock.SettingsReads == 1 && mock.Patches == 1 && mock.Body.GetProperty("items").GetArrayLength() == 10 &&
+            saved.SequenceEqual(changed), "one atomic request, full response");
+        saved = await api.SavePaperDefaultsAsync([new(PrintKind.ClsOrder, PrintPaper.A4), new(PrintKind.Exam, PrintPaper.A5)], default);
+        Check(mock.Patches == 2 && mock.Body.GetProperty("items").GetArrayLength() == 2 &&
+            mock.Defaults["cls_order"] == "A4" && mock.Defaults["exam"] == "A5" &&
+            saved.Count(x => x.Paper == PrintPaper.F4) == 8, "PATCH only changed rows");
+    }
+
+    private static async Task SettingsSafety()
+    {
+        foreach (var role in new[] { "doctor", "reception", "admin", "lab_tech", "imaging_tech", "stockkeeper" })
+        {
+            using var denied = new PrintServer { Role = role };
+            using var signedIn = await Open(denied);
+            var printer = new ClinicApi(signedIn);
+            await Reject<ClinicProblem>(() => printer.ReadPaperDefaultsAsync(default));
+            await Reject<ClinicProblem>(() => printer.SavePaperDefaultsAsync([new(PrintKind.Exam, PrintPaper.F4)], default));
+            Check(!NavigationPolicy.Allows(Screen.PaperDefaults, [role]) && denied.SettingsReads == 0 && denied.Patches == 0,
+                "no access to settings: " + role);
+        }
+        using var mock = new PrintServer { Role = "manager" };
+        using var session = await Open(mock);
+        var api = new ClinicApi(session);
+        var valid = new PaperDefault(PrintKind.Exam, PrintPaper.A5);
+        foreach (PaperDefault[] batch in new PaperDefault[][] { [], [valid, valid], [valid, new(PrintKind.Lab, (PrintPaper)27)],
+            [new(PrintKind.DrugRefund, PrintPaper.A4)] })
+            await Reject<ArgumentException>(() => api.SavePaperDefaultsAsync(batch, default));
+        Check(mock.Patches == 0, "invalid edits never sent");
+        mock.Fail = 403;
+        await Reject<ClinicProblem>(() => api.SavePaperDefaultsAsync([valid], default));
+        Check(mock.Patches == 1 && mock.Defaults["exam"] == "A4", "permission lost: no retry");
+        mock.Fail = 0;
+        mock.Defaults["exam"] = "0";
+        await Reject<JsonException>(() => api.ReadPaperDefaultsAsync(default));
+        await Reject<DocumentPrintError>(() => api.PreviewPrintAsync(PrintKind.Exam, 1, default));
+        mock.Defaults.Remove("exam");
+        await Reject<JsonException>(() => api.ReadPaperDefaultsAsync(default));
+        mock.Defaults.Add("service_refund", "A4");
+        await Reject<JsonException>(() => api.ReadPaperDefaultsAsync(default));
+    }
+
+    private static async Task Scope()
+    {
+        using var mock = new PrintServer();
+        using var session = await Open(mock);
+        var api = new ClinicApi(session);
+        mock.Defaults["exam"] = "F4";
+        using var preview = await api.PreviewPrintAsync(PrintKind.Exam, 12, default);
+        mock.Defaults["exam"] = "A5";
+        using var issue = await api.IssuePrintAsync(preview, default);
+        Check(issue.Paper == PrintPaper.F4 && mock.Body.GetProperty("paper").GetString() == "F4",
+            "a later manager change does not alter a preview being issued");
+        using var next = await api.PreviewPrintAsync(PrintKind.Exam, 12, default);
+        using var manual = await api.PreviewPrintAsync(PrintKind.Exam, 12, default, PrintPaper.A4);
+        using var copy = await api.IssuePrintAsync(manual, default);
+        using var reopened = await api.PreviewPrintAsync(PrintKind.Exam, 12, default);
+        Check(next.Paper == PrintPaper.A5 && copy.Paper == PrintPaper.A4 && copy.Reprint &&
+            reopened.Paper == PrintPaper.A5 && mock.Patches == 0 && mock.Writes == 2,
+            "explicit override wins only in that dialog and does not change the default");
     }
 
     private static async Task PaperRoundTrip()
@@ -87,7 +171,7 @@ internal static class K21Cases
         mock.WrongPaper = true;
         await Reject<DocumentPrintError>(() => api.IssuePrintAsync(ticket, default));
         await Reject<DocumentPrintError>(() => api.IssuePrintAsync(ticket, default));
-        Check(mock.Writes == 1 && new ClinicProblem(422,
+        Check(mock.Writes == 1 && new ClinicProblem(400,
             new ApiProblem { Code = "INVALID_FIELD", Field = "paper" }).UserMessage.Contains("khổ", StringComparison.OrdinalIgnoreCase),
             "wrong paper not printed or retried; specific error");
     }
@@ -142,8 +226,17 @@ internal static class K21Cases
             NavigationPolicy.Resolve(true, ["reception"], Screen.Reception, 4) == Shortcut.None &&
             NavigationPolicy.Resolve(true, ["reception"], Screen.Queue, 4) == Shortcut.None &&
             NavigationPolicy.Resolve(true, ["reception"], Screen.Queue, 2) == Shortcut.Reception &&
-            toolbar.Contains("PaperChoice") && toolbar.Contains("DocumentChoice") &&
-            shell.Contains("Array.IndexOf(papers, PrintPaper.F4)"), "only actual documents and F2 preserved");
+            !toolbar.Contains("PaperChoice") && toolbar.Contains("DocumentChoice") &&
+            !shell.Contains("PrintPaper.F4") && source.Contains("PrintPaper? paperOverride = null") &&
+            source.Contains("var paper = preview.Paper") && source.Contains("choice.SelectedIndex = Array.IndexOf(sizes, paper)") &&
+            source.Contains("paperOverride = selected"), "server-driven picker scoped to one dialog; F2 preserved");
+        var settings = File.ReadAllText("client/Shell/Pages/PaperDefaultsPage.cs");
+        Check(shell.Contains("Screen.PaperDefaults => paperDefaultsPage = new PaperDefaultsPage") &&
+            settings.Contains("api.ReadPaperDefaultsAsync") && settings.Contains("api.SavePaperDefaultsAsync(changes, scope)") &&
+            settings.Contains("AccountConfirmation.ShowAsync") && settings.Contains("SuppressEnter(save)") &&
+            settings.Contains("Array.IndexOf(Sizes, item.Paper)") && settings.Contains("Except(selectors.Keys)") &&
+            NavigationPolicy.Allows(Screen.PaperDefaults, ["manager"]) &&
+            !NavigationPolicy.CanPrint(Screen.PaperDefaults, ["manager"]), "guarded manager batch editor");
         Check(source.Contains("PdfDocument.LoadFromStreamAsync") && source.Contains("InMemoryRandomAccessStream") &&
             source.Contains("DefaultButton = ContentDialogButton.Close") && source.Contains("SuppressEnter(send)") &&
             source.Contains("if (!confirmed) return") && source.Contains("NumberOfCopies == 1") &&
@@ -166,7 +259,11 @@ internal static class K21Cases
         internal static readonly byte[] Bytes = "%PDF-1.7\nGIẢ"u8.ToArray();
         internal string Last = "";
         internal JsonElement Body;
-        internal int Writes, Reads, Count, Fail;
+        internal int Writes, Reads, Count, Fail, SettingsReads, Patches;
+        internal string Role = "doctor";
+        internal readonly Dictionary<string, string> Defaults = Sources
+            .Where(code => code is not ("service_refund" or "drug_refund"))
+            .ToDictionary(code => code, code => code is "prescription" or "cls_order" ? "A5" : "A4");
         internal bool BadPdf, WrongPaper;
 
         private static HttpResponseMessage Reply(object value, int status = 200) => new((HttpStatusCode)status)
@@ -178,7 +275,22 @@ internal static class K21Cases
             var token = new string('a', 64);
             if (Last == "login") return Reply(new { token });
             Check(req.RequestUri.Scheme == "https" && req.Headers.Authorization?.Parameter == token, "verified session");
-            if (Last == "session") return Reply(new { id = 1, display_name = "GIẢ", roles = new[] { "doctor" }, locked = false });
+            if (Last == "session") return Reply(new { id = 1, display_name = "GIẢ", roles = new[] { Role }, locked = false });
+            if (Last == "printing/paper-defaults")
+            {
+                if (req.Method == HttpMethod.Get) SettingsReads++;
+                else
+                {
+                    Check(req.Method == HttpMethod.Patch, "PATCH only");
+                    Patches++;
+                    if (Fail == 403) return Reply(new { code = "FORBIDDEN" }, 403);
+                    using var edit = JsonDocument.Parse(await req.Content!.ReadAsByteArrayAsync(ct));
+                    Body = edit.RootElement.Clone();
+                    foreach (var change in Body.GetProperty("items").EnumerateArray())
+                        Defaults[change.GetProperty("kind").GetString()!] = change.GetProperty("paper").GetString()!;
+                }
+                return Reply(new { items = Defaults.Reverse().Select(row => new { kind = row.Key, paper = row.Value }) });
+            }
             var issued = req.Method == HttpMethod.Post;
             if (issued)
             {
@@ -190,7 +302,10 @@ internal static class K21Cases
                 Count++;
             }
             else Reads++;
-            var paper = issued ? Body.GetProperty("paper").GetString() : Last.Split("&paper=").Last();
+            var query = Last.Split("&paper=");
+            var kind = issued ? Body.GetProperty("kind").GetString()! : query[0].Split("kind=")[1].Split('&')[0];
+            var paper = issued ? Body.GetProperty("paper").GetString() : query.Length == 2 ? query[1] :
+                Defaults[kind is "drug_refund" or "service_refund" ? "refund" : kind];
             return Reply(new { media_type = "application/pdf", data_base64 = BadPdf ? new byte[10] : Bytes,
                 paper = WrongPaper ? "F4" : paper,
                 print_count = Count, preview_version = new string('a',64), issued, reprint = issued && Count > 1 });

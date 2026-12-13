@@ -130,8 +130,20 @@ fn text_from_pdf(reply: &Value) -> String {
     text
 }
 
+fn save_evidence(reply: &Value, name: &str) {
+    if let Some(dir) = std::env::var_os("V2_K21_FAKE_PDF_DIR") {
+        std::fs::write(
+            std::path::PathBuf::from(dir).join(format!("{name}.pdf")),
+            STANDARD
+                .decode(reply["data_base64"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+    }
+}
+
 async fn two_copies(a: &App, user: &str, kind: &str, id: i64, title: &str, content: &str) {
-    copies_on_paper(a, user, kind, id, title, content, None).await;
+    copies_on_paper(a, user, kind, id, title, content, "F4").await;
 }
 
 async fn copies_on_paper(
@@ -141,18 +153,12 @@ async fn copies_on_paper(
     id: i64,
     title: &str,
     content: &str,
-    explicit: Option<&str>,
+    paper: &str,
 ) {
-    let mut url = path(kind, id);
-    if let Some(paper) = explicit {
-        url.push_str(&format!("&paper={paper}"));
-    }
-    let paper = explicit.unwrap_or("F4");
+    let url = format!("{}&paper={paper}", path(kind, id));
     let request = |preview: &Value| {
         let mut req = issue(kind, id, preview);
-        if explicit.is_some() {
-            req["paper"] = json!(paper);
-        }
+        req["paper"] = json!(paper);
         req
     };
     let p = a.get(user, &url).await;
@@ -189,18 +195,8 @@ async fn copies_on_paper(
     assert!(logged.get::<_, bool>(1));
     assert_eq!(second["print_count"], 2);
     assert_eq!(second["reprint"], true);
-    if let Some(dir) = std::env::var_os("V2_K21_FAKE_PDF_DIR") {
-        let dir = std::path::PathBuf::from(dir);
-        for (reply, label) in [(&first, "first"), (&second, "reprint")] {
-            std::fs::write(
-                dir.join(format!("{kind}-{paper}-{label}.pdf")),
-                STANDARD
-                    .decode(reply["data_base64"].as_str().unwrap())
-                    .unwrap(),
-            )
-            .unwrap();
-        }
-    }
+    save_evidence(&first, &format!("{kind}-{paper}-first"));
+    save_evidence(&second, &format!("{kind}-{paper}-reprint"));
     let text = text_from_pdf(&second);
     if kind == "imaging" {
         assert_eq!(text.matches("Minh họa GIẢ").count(), 65);
@@ -321,6 +317,7 @@ async fn exam_prescription_and_both_receipts_render_server_f4_pdf() {
     .await
     .unwrap();
     let preview = a.get(&f.doctor, &path("exam", id)).await;
+    assert_eq!(preview["paper"], "A4");
     let snapshot = text_from_pdf(&preview);
     assert!(!snapshot.contains("TÊN GIẢ ĐÃ ĐỔI") && snapshot.contains("Phòng khám GIẢ ban đầu"));
     a.send(
@@ -333,6 +330,7 @@ async fn exam_prescription_and_both_receipts_render_server_f4_pdf() {
     )
     .await;
     let p = a.get(&f.reception, &path("service_receipt", id)).await;
+    assert_eq!(p["paper"], "A4");
     let second_till = a.actor("reception").await;
     let payload = issue("service_receipt", id, &p);
     let peer_preview = a.get(&second_till, &path("service_receipt", id)).await;
@@ -563,7 +561,7 @@ async fn reception_prints_approved_results_and_changing_paper_preserves_count() 
             "Kết quả ảnh GIẢ đã duyệt",
         ),
     ] {
-        copies_on_paper(&a, &reception, kind, order, title, value, Some("A5")).await;
+        copies_on_paper(&a, &reception, kind, order, title, value, "A5").await;
         let preview = a
             .get(&reception, &format!("{}&paper=A4", path(kind, order)))
             .await;
@@ -608,7 +606,7 @@ async fn unsupported_paper_and_switch_after_preview_do_not_issue_or_audit() {
         .unwrap();
     let url = path("cls_order", id);
     let preview = a.get(&d, &url).await;
-    assert_eq!(preview["paper"], "F4");
+    assert_eq!(preview["paper"], "A5");
     let req = issue("cls_order", id, &preview);
     for bad in ["Letter", "a5", ""] {
         let mut invalid = req.clone();
@@ -681,7 +679,7 @@ async fn cls_order_receipt_approved_refund_and_closed_settlement_on_all_three_pa
             order,
             "PHIẾU CHỈ ĐỊNH CẬN LÂM SÀNG",
             "Chỉ số giả A",
-            Some(paper),
+            paper,
         )
         .await;
         a.post(
@@ -697,7 +695,7 @@ async fn cls_order_receipt_approved_refund_and_closed_settlement_on_all_three_pa
             order,
             "BIÊN LAI CẬN LÂM SÀNG",
             "Chỉ số giả A",
-            Some(paper),
+            paper,
         )
         .await;
         let refund=a.post(&r,"cls/adjustments",json!({"order_id":order,"kind":"refund","amount":40,"method":"cash","reason":"Hoàn GIẢ K21"})).await["id"].as_i64().unwrap();
@@ -723,7 +721,7 @@ async fn cls_order_receipt_approved_refund_and_closed_settlement_on_all_three_pa
             refund,
             "PHIẾU HOÀN",
             "Số tiền hoàn: 40 đồng",
-            Some(paper),
+            paper,
         )
         .await;
         let day = a.get(&r, "settlement").await;
@@ -767,7 +765,7 @@ async fn cls_order_receipt_approved_refund_and_closed_settlement_on_all_three_pa
             handover,
             "BẢNG QUYẾT TOÁN",
             "Ngày quyết toán: 2030-01-01",
-            Some(paper),
+            paper,
         )
         .await;
         a.check("SELECT count(*)=8 AND count(*) FILTER (WHERE visit_id IS NULL AND kind='settlement')=2 FROM v2.document_prints").await;
@@ -792,6 +790,12 @@ async fn manager_refund_documents_use_distinct_real_postings_not_pending_request
         "amount":250,"method":"cash","reason":"Hoàn dịch vụ GIẢ K21"}),
     )
     .await;
+    // Both financial sources share one logical setting, not two hidden preferences.
+    change_papers(a, &f.manager, json!([{"kind":"refund","paper":"A5"}])).await;
+    assert_eq!(
+        a.get(&f.manager, &path("service_refund", bill)).await["paper"],
+        "A5"
+    );
     two_copies(
         a,
         &f.manager,
@@ -828,6 +832,10 @@ async fn manager_refund_documents_use_distinct_real_postings_not_pending_request
     .await;
     let approved = a.post(&f.manager,"drug-sales/approve",json!({"request_id":proposed["request_id"],"reason":"Hoàn thuốc GIẢ K21","method":"cash"})).await;
     let refund = approved["refund_id"].as_i64().unwrap();
+    assert_eq!(
+        a.get(&f.manager, &path("drug_refund", refund)).await["paper"],
+        "A5"
+    );
     two_copies(
         a,
         &f.manager,
@@ -999,4 +1007,228 @@ async fn cancel_wins_while_reception_issues_approved_result_no_print_no_audit() 
     a.check("SELECT count(*)=1 FROM v2.audit_log WHERE action='visit.cancel'")
         .await;
     no_issues(&a).await;
+}
+
+const PAPER_DEFAULTS: &str = "printing/paper-defaults";
+
+async fn change_papers(a: &App, manager: &str, items: Value) -> Value {
+    a.send(
+        manager,
+        "PATCH",
+        PAPER_DEFAULTS,
+        "",
+        json!({"items":items}),
+        200,
+    )
+    .await
+}
+
+// Check the API and the actual seeded rows independently of output order.
+async fn papers(a: &App, manager: &str) -> Value {
+    let stored: Value =
+        a.db.query_one(
+            "SELECT jsonb_object_agg(kind,paper) FROM v2.print_paper_defaults",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let response = a.get(manager, PAPER_DEFAULTS).await;
+    let items = response["items"].as_array().unwrap();
+    assert_eq!(items.len(), 10);
+    for (kind, paper) in stored.as_object().unwrap() {
+        assert!(items.contains(&json!({"kind":kind,"paper":paper})));
+    }
+    stored
+}
+
+#[tokio::test]
+async fn ten_paper_defaults_audit_each_change_once_and_reseed_preserves_manager_choices() {
+    let (a, manager, _, _) = cls::fixture().await; // Uses a fixed clinic clock.
+    let initial = papers(&a, &manager).await;
+    assert_eq!(
+        initial,
+        json!({
+            "exam":"A4", "prescription":"A5", "lab":"A4", "imaging":"A4",
+            "service_receipt":"A4", "drug_receipt":"A4", "cls_order":"A5",
+            "cls_receipt":"A4", "refund":"A4", "settlement":"A4"
+        })
+    );
+    let all_f4: Value = initial
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|kind| json!({"kind":kind,"paper":"F4"}))
+        .collect();
+    let saved = change_papers(&a, &manager, all_f4.clone()).await;
+    assert_eq!(saved, a.get(&manager, PAPER_DEFAULTS).await);
+    assert_eq!(change_papers(&a, &manager, all_f4).await, saved);
+    a.db.batch_execute(include_str!(
+        "../../../store/migrations/022_print_paper_seed.sql"
+    ))
+    .await
+    .unwrap();
+    let updated = papers(&a, &manager).await;
+    for kind in initial.as_object().unwrap().keys() {
+        assert_eq!(updated[kind], "F4");
+    }
+    let before: Value =
+        a.db.query_one(
+            "SELECT jsonb_object_agg(c.kind,c.old_paper)
+         FROM v2.print_paper_changes c
+         JOIN v2.audit_log l ON l.print_paper_change_id=c.id AND l.actor_id=c.actor_id
+         WHERE l.action='print.paper_change' AND c.new_paper='F4'
+           AND c.actor_id=(SELECT user_id FROM v2.user_roles WHERE role_code='manager')
+           AND c.changed_at=v2.clinic_now()",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(before, initial);
+    a.check("SELECT count(*)=10 FROM v2.print_paper_changes")
+        .await;
+    assert!(
+        a.db.batch_execute("DELETE FROM v2.print_paper_changes")
+            .await
+            .is_err()
+    );
+    no_issues(&a).await;
+}
+
+#[tokio::test]
+async fn paper_defaults_manager_only_invalid_batch_and_audit_failure_leave_no_changes() {
+    let a = App::start().await;
+    let manager = a.actor("manager").await;
+    let initial = papers(&a, &manager).await;
+    let valid = json!({"items":[{"kind":"exam","paper":"F4"},{"kind":"lab","paper":"A5"}]});
+    for row in
+        a.db.query("SELECT code FROM v2.roles WHERE code <> 'manager'", &[])
+            .await
+            .unwrap()
+    {
+        let user = a.actor(row.get(0)).await;
+        a.send(&user, "GET", PAPER_DEFAULTS, "", Value::Null, 403)
+            .await;
+        a.send(&user, "PATCH", PAPER_DEFAULTS, "", valid.clone(), 403)
+            .await;
+    }
+    for (kind, paper, field) in [
+        ("lab", "Letter", "paper"),
+        ("lab", "a4", "paper"),
+        ("lab", "", "paper"),
+        ("unknown", "A4", "kind"),
+        ("exam", "A5", "kind"),
+        ("service_refund", "A5", "kind"),
+    ] {
+        let batch = json!({"items":[{"kind":"exam","paper":"F4"},{"kind":kind,"paper":paper}]});
+        let err = a
+            .send(&manager, "PATCH", PAPER_DEFAULTS, "", batch, 400)
+            .await;
+        assert_eq!(err["code"], "INVALID_FIELD");
+        assert_eq!(err["field"], field);
+    }
+    // Fail the audit at commit, after the server has processed both changes.
+    a.db.batch_execute(
+        "CREATE CONSTRAINT TRIGGER fail_paper_audit AFTER INSERT ON v2.audit_log
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.action='print.paper_change')
+         EXECUTE FUNCTION v2.reject_record_change()",
+    )
+    .await
+    .unwrap();
+    a.send(&manager, "PATCH", PAPER_DEFAULTS, "", valid, 503)
+        .await;
+    assert_eq!(papers(&a, &manager).await, initial);
+    a.check(
+        "SELECT NOT EXISTS(SELECT FROM v2.print_paper_changes)
+        AND NOT EXISTS(SELECT FROM v2.audit_log WHERE action='print.paper_change')",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn paper_priority_and_stale_preview_preserve_issued_copy_and_audit() {
+    let (a, manager, _, doctor) = cls::fixture().await;
+    let id = a
+        .post(
+            &doctor,
+            "cls/orders",
+            json!({"visit_id":1,"code":"0000001"}),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let url = path("cls_order", id);
+    let original = a.get(&doctor, &url).await;
+    assert_eq!(original["paper"], "A5");
+    // No configured row yet: the server still has a per-kind fallback.
+    a.db.batch_execute("DELETE FROM v2.print_paper_defaults WHERE kind='cls_order'")
+        .await
+        .unwrap();
+    let first = a
+        .post(&doctor, "printing/issue", issue("cls_order", id, &original))
+        .await;
+    assert_eq!(first["paper"], "A5");
+    assert!(!text_from_pdf(&first).contains("BẢN IN LẠI"));
+    save_evidence(&first, "cls-order-initial-A5");
+    let first_log = "SELECT jsonb_build_array(to_jsonb(d),to_jsonb(l))
+        FROM v2.document_prints d JOIN v2.audit_log l ON l.document_print_id=d.id
+        WHERE d.print_number=1 AND d.paper='A5' AND l.action='print.issue'";
+    let frozen: Value = a.db.query_one(first_log, &[]).await.unwrap().get(0);
+
+    let stale = a.get(&doctor, &url).await;
+    change_papers(&a, &manager, json!([{"kind":"cls_order","paper":"F4"}])).await;
+    let err = a
+        .send(
+            &doctor,
+            "POST",
+            "printing/issue",
+            "",
+            issue("cls_order", id, &stale),
+            409,
+        )
+        .await;
+    assert_eq!(err["code"], "PRINT_CHANGED");
+    let configured = a.get(&doctor, &url).await;
+    assert_eq!(configured["paper"], "F4");
+    assert_eq!(configured["print_count"], 1);
+    assert!(text_from_pdf(&configured).contains("XEM TRƯỚC"));
+    let second = a
+        .post(
+            &doctor,
+            "printing/issue",
+            issue("cls_order", id, &configured),
+        )
+        .await;
+    assert_eq!(second["paper"], "F4");
+    assert!(text_from_pdf(&second).contains("BẢN IN LẠI"));
+    save_evidence(&second, "cls-order-configured-F4");
+
+    let override_preview = a.get(&doctor, &format!("{url}&paper=A4")).await;
+    assert_eq!(override_preview["paper"], "A4");
+    let mut req = issue("cls_order", id, &override_preview);
+    req["paper"] = json!("A4");
+    let third = a.post(&doctor, "printing/issue", req).await;
+    assert_eq!(third["paper"], "A4");
+    assert!(text_from_pdf(&third).contains("BẢN IN LẠI"));
+    save_evidence(&third, "cls-order-override-A4");
+    assert_eq!(a.get(&doctor, &url).await["paper"], "F4");
+    assert_eq!(
+        frozen,
+        a.db.query_one(first_log, &[])
+            .await
+            .unwrap()
+            .get::<_, Value>(0)
+    );
+    a.check(
+        "SELECT array_agg(d.paper ORDER BY d.print_number)=ARRAY['A5','F4','A4']
+        FROM v2.document_prints d JOIN v2.audit_log l ON l.document_print_id=d.id
+        WHERE l.action IN ('print.issue','print.reissue')",
+    )
+    .await;
+    a.check(
+        "SELECT count(*)=1 AND bool_and(kind='cls_order' AND old_paper='A5' AND new_paper='F4')
+        FROM v2.print_paper_changes",
+    )
+    .await;
 }

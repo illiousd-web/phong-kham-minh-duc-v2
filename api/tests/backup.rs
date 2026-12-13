@@ -221,6 +221,9 @@ impl Fixture {
             INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot,paper)
               VALUES('imaging',1,2,'1',1,1,'{"title":"K21 GIẢ","lines":["Phiếu GIẢ"]}','A5');
             INSERT INTO v2.audit_log(actor_id,action,visit_id,document_print_id) VALUES(1,'print.issue',2,1);
+            UPDATE v2.print_paper_defaults SET paper='F4' WHERE kind='imaging';
+            INSERT INTO v2.print_paper_changes(actor_id,kind,old_paper,new_paper) VALUES(1,'imaging','A4','F4');
+            INSERT INTO v2.audit_log(actor_id,action,print_paper_change_id) VALUES(1,'print.paper_change',1);
         "#).await.unwrap();
     }
 
@@ -615,6 +618,8 @@ impl Fixture {
             "imaging_blobs",
             "imaging_reports",
             "document_prints",
+            "print_paper_defaults",
+            "print_paper_changes",
             "imaging_report_images",
             "imaging_approvals",
             "cls_adjustment_requests",
@@ -674,6 +679,7 @@ impl Fixture {
             "imaging_imports",
             "imaging_reports",
             "document_prints",
+            "print_paper_changes",
             "cls_adjustment_requests",
             "bills",
             "stock_lots",
@@ -1018,6 +1024,7 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         "imaging_report_images",
         "imaging_approvals",
         "document_prints",
+        "print_paper_changes",
         "cls_adjustment_requests",
         "cls_adjustment_decisions",
         "settlement_assignments",

@@ -41,14 +41,12 @@ public sealed partial class MainWindow : Window
     private bool closed;
     private bool rebuilding;
     private bool printing;
-    private readonly PrintPaper[] papers = Enum.GetValues<PrintPaper>();
+    private PaperDefaultsPage? paperDefaultsPage;
     private IReadOnlyList<PrintChoice> printChoices = [];
 
     public MainWindow()
     {
         InitializeComponent();
-        foreach (var paper in papers) PaperChoice.Items.Add(paper.ToString());
-        PaperChoice.SelectedIndex = Array.IndexOf(papers, PrintPaper.F4);
         Address.Text = DeploymentEndpoint.Read(AppContext.BaseDirectory) ?? string.Empty;
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBar);
@@ -200,7 +198,7 @@ public sealed partial class MainWindow : Window
     {
         if (closed || changingPage || printing || dialogs.IsOpen ||
             session?.User is not Identity user || !NavigationPolicy.Allows(target, user.Roles)) return;
-        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
+        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
         changingPage = true;
         try
         {
@@ -214,7 +212,7 @@ public sealed partial class MainWindow : Window
     private Task OpenPrescriptionAsync(long visitId) => NavigateAsync(Screen.Prescription, visitId);
 
     private Task<bool> ConfirmCurrentLeaveAsync(string action) =>
-        imagingPage?.ConfirmLeaveAsync(action) ?? labPage?.ConfirmLeaveAsync(action) ?? prescriptionPage?.ConfirmLeaveAsync(action) ?? examPage?.ConfirmLeaveAsync(action) ?? Task.FromResult(true);
+        paperDefaultsPage?.ConfirmLeaveAsync(action) ?? imagingPage?.ConfirmLeaveAsync(action) ?? labPage?.ConfirmLeaveAsync(action) ?? prescriptionPage?.ConfirmLeaveAsync(action) ?? examPage?.ConfirmLeaveAsync(action) ?? Task.FromResult(true);
 
     private void ShowPage(Screen selected, long? visitId = null)
     {
@@ -238,6 +236,8 @@ public sealed partial class MainWindow : Window
         settlementPage = null;
         practicePage?.Dispose();
         practicePage = null;
+        paperDefaultsPage?.Dispose();
+        paperDefaultsPage = null;
         catalogPage?.Dispose();
         catalogPage = null;
         accountPage?.Dispose();
@@ -247,9 +247,6 @@ public sealed partial class MainWindow : Window
         SetDocuments([]);
         if (!UsesDocumentChoice(selected) && NavigationPolicy.CanPrint(selected, session!.User!.Roles))
             PrintButton.Visibility = Visibility.Visible;
-        if (selected is Screen.Exam or Screen.Prescription or Screen.Lab or Screen.Imaging)
-            PaperChoice.Visibility = PrintButton.Visibility;
-        PrintButton.Content = "In · F4";
         PageContent.Content = selected switch
         {
             Screen.Queue => queuePage ??= new QueuePage(clinic!, dialogs, workspaceLifetime!.Token, OpenExamAsync),
@@ -274,6 +271,7 @@ public sealed partial class MainWindow : Window
             Screen.Catalogs => catalogPage = new CatalogPage(clinic!, workspaceLifetime!.Token),
             Screen.ClinicProfile or Screen.Practitioners => practicePage = new PracticePage(clinic!, dialogs,
                 selected == Screen.Practitioners, workspaceLifetime!.Token),
+            Screen.PaperDefaults => paperDefaultsPage = new PaperDefaultsPage(clinic!, dialogs, workspaceLifetime!.Token),
             Screen.Accounts or Screen.MyPassword => accountPage = new AccountPage(clinic!, dialogs,
                 selected == Screen.MyPassword, workspaceLifetime!.Token, ReturnToLogin),
             _ => null
@@ -296,10 +294,10 @@ public sealed partial class MainWindow : Window
     private async void WindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         if (allowClose) return;
-        if (billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || printing) { args.Cancel = true; return; }
-        if (examPage is null && prescriptionPage is null && labPage is null && imagingPage is null) return;
+        if (billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true || printing) { args.Cancel = true; return; }
+        if (examPage is null && prescriptionPage is null && labPage is null && imagingPage is null && paperDefaultsPage is null) return;
         if (imagingPage?.HasChanges != true && labPage?.HasChanges != true && examPage?.RequiresCloseGuard != true && prescriptionPage?.RequiresCloseGuard != true &&
-            !dialogs.IsOpen && !printing) return;
+            paperDefaultsPage?.HasChanges != true && !dialogs.IsOpen && !printing) return;
         args.Cancel = true;
         if (changingPage || dialogs.IsOpen || printing) return;
         changingPage = true;
@@ -316,8 +314,8 @@ public sealed partial class MainWindow : Window
 
     private async void LogoutClicked(object sender, RoutedEventArgs args)
     {
-        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true) return;
-        if (examPage is not null || prescriptionPage is not null || labPage is not null || imagingPage is not null)
+        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true) return;
+        if (examPage is not null || prescriptionPage is not null || labPage is not null || imagingPage is not null || paperDefaultsPage is not null)
         {
             changingPage = true;
             try { if (!await ConfirmCurrentLeaveAsync("Đăng xuất")) return; }
@@ -377,7 +375,6 @@ public sealed partial class MainWindow : Window
     {
         dialogs.Close();
         SetDocuments([]);
-        PaperChoice.SelectedIndex = Array.IndexOf(papers, PrintPaper.F4);
         examPage?.Dispose();
         examPage = null;
         prescriptionPage?.Dispose();
@@ -398,6 +395,8 @@ public sealed partial class MainWindow : Window
         settlementPage = null;
         practicePage?.Dispose();
         practicePage = null;
+        paperDefaultsPage?.Dispose();
+        paperDefaultsPage = null;
         catalogPage?.Dispose();
         catalogPage = null;
         accountPage?.Dispose();
@@ -424,7 +423,7 @@ public sealed partial class MainWindow : Window
         foreach (var choice in choices) DocumentChoice.Items.Add(choice.Label);
         var visible = choices.Count != 0 && screen is Screen active && UsesDocumentChoice(active)
             && session?.User is Identity user && NavigationPolicy.CanPrint(active, user.Roles);
-        PaperChoice.Visibility = DocumentChoice.Visibility = PrintButton.Visibility =
+        DocumentChoice.Visibility = PrintButton.Visibility =
             visible ? Visibility.Visible : Visibility.Collapsed;
         if (visible) DocumentChoice.SelectedIndex = 0;
     }
@@ -452,11 +451,8 @@ public sealed partial class MainWindow : Window
         {
             if (CurrentPrintTarget(active) is not { } printTarget || printTarget.Id is not long id || clinic is null)
                 throw new DocumentPrintError("Chọn chứng từ đã chốt hoặc tải lại trước khi in.");
-            if (PaperChoice.SelectedIndex < 0 || PaperChoice.SelectedIndex >= papers.Length)
-                throw new DocumentPrintError("Hãy chọn khổ giấy A4, A5 hoặc F4.");
-            PaperChoice.IsEnabled = DocumentChoice.IsEnabled = PageContent.IsEnabled = false;
+            DocumentChoice.IsEnabled = PageContent.IsEnabled = false;
             await DocumentPdfPreview.ShowAsync(this, Root.XamlRoot, dialogs, clinic, printTarget.Kind, id,
-                papers[PaperChoice.SelectedIndex], paper => PaperChoice.SelectedIndex = Array.IndexOf(papers, paper),
                 () => screen == active && CurrentPrintTarget(active) == printTarget,
                 workspaceLifetime?.Token ?? lifetime.Token);
         }
@@ -476,7 +472,7 @@ public sealed partial class MainWindow : Window
         finally
         {
             printing = false;
-            if (!closed) PaperChoice.IsEnabled = DocumentChoice.IsEnabled = PageContent.IsEnabled = true;
+            if (!closed) DocumentChoice.IsEnabled = PageContent.IsEnabled = true;
         }
     }
 
@@ -490,7 +486,7 @@ public sealed partial class MainWindow : Window
             ? "Bán thuốc theo đơn" : session.User.Roles.Contains("stockkeeper") ? "Thuốc trả và giá" : "Giá thuốc",
         Screen.Settlement => "Quyết toán ngày", Screen.Reports => "Báo cáo quyết toán",
         Screen.Catalogs => "Danh mục chuẩn", Screen.ClinicProfile => "Hồ sơ phòng khám",
-        Screen.Practitioners => "Người hành nghề",
+        Screen.Practitioners => "Người hành nghề", Screen.PaperDefaults => "Khổ giấy mặc định",
         Screen.Stock => "Kho thuốc", Screen.Accounts => "Quản trị tài khoản", Screen.MyPassword => "Đổi mật khẩu", _ => ""
     };
 }

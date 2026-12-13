@@ -289,9 +289,14 @@ const TABLES: &[Table] = &[
         "document_prints",
         "!id:int8 kind:text document_id:int8 visit_id:int8 paper:text revision:text print_number:int8 actor_id:int8 printed_at:timestamptz snapshot:jsonb",
     ),
+    Table("print_paper_defaults", "kind:text paper:text"),
+    Table(
+        "print_paper_changes",
+        "!id:int8 actor_id:int8 changed_at:timestamptz kind:text old_paper:text new_paper:text",
+    ),
     Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8 imaging_import_id:int8 imaging_image_id:text document_print_id:int8",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8 imaging_import_id:int8 imaging_image_id:text document_print_id:int8 print_paper_change_id:int8",
     ),
     // Install closed-day fences last: old receipts, completion events and
     // adjustments load with their original timestamps and guards enabled.
@@ -716,9 +721,9 @@ pub(super) async fn load(tx: &Transaction<'_>, input: &mut dyn BufRead) -> Resul
     for step in crate::STEPS {
         tx.batch_execute(step).await.map_err(|_| DB)?;
     }
-    // 002 supplies seed roles; the backup is authoritative for this table.
+    // The archive is authoritative for seeded roles and per-document settings.
     // schema_migrations itself is populated from the contiguous frame below.
-    tx.batch_execute("DELETE FROM v2.roles")
+    tx.batch_execute("DELETE FROM v2.roles; DELETE FROM v2.print_paper_defaults")
         .await
         .map_err(|_| DB)?;
     for &table in TABLES {

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod extra;
+mod paper_defaults;
+pub use paper_defaults::PaperDefaultsPatch;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,8 +102,12 @@ impl Paper {
         }
     }
 }
-fn default_paper() -> String {
-    "F4".into()
+
+// Omitted means default; a present value must be a paper code, not null.
+fn explicit_paper<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -109,16 +115,16 @@ fn default_paper() -> String {
 pub struct Target {
     pub kind: Kind,
     pub id: i64,
-    #[serde(default = "default_paper")]
-    pub paper: String,
+    #[serde(default, deserialize_with = "explicit_paper")]
+    pub paper: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Issue {
     pub kind: Kind,
     pub id: i64,
-    #[serde(default = "default_paper")]
-    pub paper: String,
+    #[serde(default, deserialize_with = "explicit_paper")]
+    pub paper: Option<String>,
     pub expected_count: i64,
     pub preview_version: String,
     pub reprint: bool,
@@ -535,7 +541,6 @@ impl Session<'_> {
     }
 
     pub async fn document_print(&self, target: Target, issue: Option<Issue>) -> Result<Packet> {
-        let paper = Paper::checked(&target.paper)?;
         if !(matches!(target.kind, Kind::Lab | Kind::Imaging)
             && Permission::Reception.allows(&self.user.roles))
         {
@@ -544,6 +549,9 @@ impl Session<'_> {
         if target.id < 1 {
             return Err(Error::Field("id"));
         }
+        let paper = self
+            .resolve_print_paper(target.kind, target.paper.as_deref())
+            .await?;
         // Financial writers acquire the ledger fence before any visit/source
         // lock. Only look up an immutable FK to resolve the visit; do not
         // evaluate source state until AFTER acquiring the visit row lock.

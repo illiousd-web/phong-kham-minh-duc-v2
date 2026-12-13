@@ -72,9 +72,7 @@
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Spacing="8">
                         <ComboBox x:Name="DocumentChoice" AutomationProperties.Name="Chứng từ cần in"
                                   MaxWidth="295" Visibility="Collapsed" />
-                        <ComboBox x:Name="PaperChoice" AutomationProperties.Name="Khổ giấy in PDF"
-                                  MinWidth="80" Visibility="Collapsed" />
-                        <Button x:Name="PrintButton" Content="In  ·  F4" Click="PrintClicked"
+                        <Button x:Name="PrintButton" Content="In (phím F4)" Click="PrintClicked"
                                 VerticalAlignment="Center" AutomationProperties.AcceleratorKey="F4" />
                     </StackPanel>
                 </Grid>
