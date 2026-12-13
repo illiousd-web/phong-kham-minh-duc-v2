@@ -19,3 +19,8 @@ data/
 *.pem
 *.crt
 *.cer
+
+# .NET/WinUI build output
+/client/**/bin/
+/client/**/obj/
+/client/**/.vs/

@@ -47,6 +47,22 @@ jobs:
       - run: cargo audit
       - run: cargo deny check licenses
 
+  winui:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build WinUI 3 (x64)
+        run: dotnet build client/Shell/Shell.csproj --configuration Release -p:Platform=x64
+      - name: Run K5 tests
+        run: dotnet run --project client/Tests/Tests.csproj --configuration Release
+
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 10

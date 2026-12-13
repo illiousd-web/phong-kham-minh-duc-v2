@@ -1,0 +1,202 @@
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Xml.Linq;
+using MinhDuc.Core;
+
+var screens = Enum.GetValues<Screen>();
+var cases = new (string Name, Func<Task> Run)[]
+{
+    ("Navigation for all nine server roles", Sync(() =>
+    {
+        Dictionary<string, Screen[]> expected = new()
+        {
+            ["reception"] = [Screen.Reception, Screen.Queue], ["doctor"] = [Screen.Queue, Screen.Exam, Screen.Prescription],
+            ["nurse"] = [Screen.Queue], ["lab"] = [], ["pharmacy"] = [], ["cashier"] = [],
+            ["manager"] = [], ["admin"] = [], ["ksk"] = []
+        };
+        foreach (var (role, allowed) in expected)
+            Check(screens.Where(s => NavigationPolicy.Allows(s, [role])).SequenceEqual(allowed), role);
+    })),
+    ("Composite and unrecognized roles", Sync(() =>
+    {
+        Check(screens.All(s => NavigationPolicy.Allows(s, ["reception", "doctor", "admin"])), "combined");
+        Check(screens.All(s => !NavigationPolicy.Allows(s, ["Doctor", "unknown"])), "deny by default");
+    })),
+    ("F2 reception; F4 Print Preview only after sign-in, on an allowed screen", Sync(() =>
+    {
+        Check(NavigationPolicy.Resolve(true, ["reception"], Screen.Queue, 2) == Shortcut.Reception, "F2");
+        Check(NavigationPolicy.Resolve(true, ["doctor"], Screen.Queue, 2) == Shortcut.None, "gated F2");
+        Check(NavigationPolicy.Resolve(true, ["doctor"], Screen.Exam, 4) == Shortcut.PrintPreview, "F4");
+        Check(NavigationPolicy.Resolve(true, ["nurse"], Screen.Exam, 4) == Shortcut.None, "gated F4");
+        Check(NavigationPolicy.Resolve(false, ["reception"], Screen.Queue, 2) == Shortcut.None, "signed out F2");
+        Check(NavigationPolicy.Resolve(false, ["reception"], Screen.Queue, 4) == Shortcut.None, "signed out F4");
+    })),
+    ("Only HTTPS origins; default TLS validation with no redirects or cookies", Sync(() =>
+    {
+        Check(ClinicEndpoint.Validate("https://clinic.internal:8443").Port == 8443, "valid");
+        foreach (var bad in new[] { "http://127.0.0.1", "http://clinic.internal", "file:///etc/passwd",
+                                    "https://user@clinic.internal", "https://clinic.internal/login",
+                                    "https://clinic.internal?auth=1", "https://clinic.internal/#login" })
+        {
+            try { ClinicEndpoint.Validate(bad); }
+            catch (ArgumentException) { continue; }
+            throw new Exception("accepted forbidden origin");
+        }
+        using var handler = ClinicEndpoint.Transport();
+        Check(handler.ServerCertificateCustomValidationCallback is null, "TLS platform default");
+        Check(!handler.AllowAutoRedirect && !handler.UseCookies, "no redirects or cookie persistence");
+    })),
+    ("Live HTTPS trust: reject an untrusted self-signed loopback certificate", RejectUntrustedCertificate),
+    ("Server session roles only; sign-out revokes remotely and zeroes local token", async () =>
+    {
+        using var identity = new ClinicSession(new Uri("https://clinic.internal"), new ScriptedApi());
+        await identity.SignInAsync("demo", "synthetic-only", default);
+        Check(identity.User!.Roles.SequenceEqual(new[] { "nurse" }), "only roles from GET session");
+        var buffer = TokenBuffer(identity);
+        Check(buffer is { Length: 64 } && buffer.Any(b => b != 0), "live token");
+        using var newSession = new ClinicSession(new Uri("https://clinic.internal"), new ScriptedApi());
+        Check(newSession.User is null && TokenBuffer(newSession) is null, "new session does not restore state");
+        await identity.SignOutAsync(default);
+        Check(identity.User is null && TokenBuffer(identity) is null && buffer!.All(b => b == 0), "sign-out cleanup");
+    }),
+    ("Dispose clears memory; failed sign-out clears before the network", async () =>
+    {
+        using var first = new ClinicSession(new Uri("https://clinic.internal"), new ScriptedApi(failLogout: true));
+        await first.SignInAsync("demo", "synthetic-only", default);
+        var bytes = TokenBuffer(first)!;
+        await Throws<HttpRequestException>(() => first.SignOutAsync(default));
+        Check(first.User is null && TokenBuffer(first) is null && bytes.All(b => b == 0), "failed logout");
+        using var second = new ClinicSession(new Uri("https://clinic.internal"), new ScriptedApi());
+        await second.SignInAsync("demo", "synthetic-only", default);
+        bytes = TokenBuffer(second)!;
+        second.Dispose();
+        Check(second.User is null && TokenBuffer(second) is null && bytes.All(b => b == 0), "dispose");
+    }),
+    ("Reject malformed/locked identity without keeping its token or roles", async () =>
+    {
+        using var session = new ClinicSession(new Uri("https://clinic.internal"), new ScriptedApi(locked: true));
+        await Throws<LoginRejectedException>(() => session.SignInAsync("demo", "synthetic-only", default));
+        Check(TokenBuffer(session) is null && session.User is null, "invalid session was not published");
+    }),
+    ("Shell contract: clinical sticky only, 36-DIP rows, shortcuts, same logo", Sync(VerifyShell)),
+    ("Source guard: no session persistence/logging or TLS bypass hooks", Sync(VerifyNoPersistence)),
+};
+
+var failures = 0;
+foreach (var (name, run) in cases)
+{
+    try { await run(); Console.WriteLine("PASS " + name); }
+    catch (Exception e) { failures++; Console.Error.WriteLine($"FAIL {name}: {e.GetType().Name}: {e.Message}"); }
+}
+Console.WriteLine($"K5: {cases.Length - failures}/{cases.Length} passed");
+return failures == 0 ? 0 : 1;
+
+static Func<Task> Sync(Action action) => () => { action(); return Task.CompletedTask; };
+static void Check(bool condition, string reason) { if (!condition) throw new Exception(reason); }
+static byte[]? TokenBuffer(ClinicSession instance) =>
+    (byte[]?)typeof(ClinicSession).GetField("bearer", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(instance);
+
+static async Task Throws<T>(Func<Task> operation) where T : Exception
+{
+    try { await operation(); }
+    catch (T) { return; }
+    throw new Exception($"Expected {typeof(T).Name}");
+}
+
+static async Task RejectUntrustedCertificate()
+{
+    using var rsa = RSA.Create(2048);
+    var request = new CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+    var san = new SubjectAlternativeNameBuilder();
+    san.AddIpAddress(IPAddress.Loopback);
+    request.CertificateExtensions.Add(san.Build());
+    using var issued = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(10));
+    // Schannel needs an imported (non-ephemeral) private key for its server credential.
+    using var cert = X509CertificateLoader.LoadPkcs12(issued.Export(X509ContentType.Pfx), (string?)null);
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    async Task Listen()
+    {
+        using var connection = await listener.AcceptTcpClientAsync(deadline.Token);
+        using var ssl = new SslStream(connection.GetStream());
+        try { await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert }, deadline.Token); }
+        catch (Exception e) when (e is System.Security.Authentication.AuthenticationException or IOException) { return; }
+    }
+    var server = Listen();
+    using var session = new ClinicSession($"https://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}");
+    try { await session.SignInAsync("demo", "synthetic-only", deadline.Token); }
+    catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.SecureConnectionError &&
+                                                   error.InnerException is System.Security.Authentication.AuthenticationException)
+    {
+        await server;
+        return;
+    }
+    throw new Exception("untrusted certificate was not rejected as TLS failure");
+}
+
+static void VerifyShell()
+{
+    XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+    var theme = XDocument.Load("client/Shell/Theme.xaml");
+    Check(theme.Descendants().Single(n => (string?)n.Attribute(x + "Key") == "QueueRowHeight").Value == "36", "36 DIP");
+    var queue = File.ReadAllText("client/Shell/Pages/QueuePage.xaml.cs");
+    Check(queue.Contains("new Grid") && queue.Contains("QueueRowHeight") && queue.Contains("AddRow(false"), "table measures data rows");
+    var shell = XDocument.Load("client/Shell/MainWindow.xaml");
+    Check(!shell.Descendants().Any(n => (string?)n.Attribute(x + "Name") == "AllergyBanner"), "shell has no global banner");
+    Check(new[] { "TitleLogo", "LoginLogo" }.All(name => shell.Descendants().Any(n =>
+          n.Name.LocalName == "Image" && (string?)n.Attribute(x + "Name") == name)), "two logo surfaces");
+    var project = XDocument.Load("client/Shell/Shell.csproj");
+    Check(project.Descendants("EmbeddedResource").Any(n => (string?)n.Attribute("Include") == "Assets/MinhDuc.svg"
+          && (string?)n.Attribute("LogicalName") == "MinhDuc.Brand.svg"), "embedded SVG");
+    var clinical = XDocument.Load("client/Shell/Pages/ClinicalPlaceholder.xaml");
+    var banner = clinical.Descendants().Single(n => (string?)n.Attribute(x + "Name") == "AllergyBanner");
+    Check(banner.Parent!.Elements().Any(n => n.Name.LocalName == "ScrollViewer"), "pinned sibling, outside scroll");
+    var shellCode = File.ReadAllText("client/Shell/MainWindow.xaml.cs");
+    Check(shellCode.Contains("Screen.Exam or Screen.Prescription => new ClinicalPlaceholder") &&
+          shellCode.Contains("VirtualKey.F2, 2") && shellCode.Contains("VirtualKey.F4, 4") &&
+          shellCode.Contains("Xem trước khi in"), "page-scoped banner and wired keys");
+    Check(shellCode.Contains("TitleLogo.Source = LoginLogo.Source = logo;"), "shared logo source");
+}
+
+static void VerifyNoPersistence()
+{
+    string[] forbidden = ["File.", "FileStream", "Registry.", "ApplicationData.", "PasswordVault",
+        "Environment.SetEnvironmentVariable", "Console.", "Trace.", "Debug.Write",
+        "DangerousAcceptAnyServerCertificateValidator", "ServerCertificateCustomValidationCallback"];
+    foreach (var folder in new[] { "client/Core", "client/Shell" })
+    foreach (var path in Directory.GetFiles(folder, "*.cs", SearchOption.AllDirectories))
+    {
+        var parts = path.Split(Path.DirectorySeparatorChar);
+        if (parts.Contains("obj") || parts.Contains("bin")) continue;
+        var source = File.ReadAllText(path);
+        Check(!forbidden.Any(source.Contains), "unsafe API in " + path);
+    }
+}
+
+sealed class ScriptedApi(bool failLogout = false, bool locked = false) : HttpMessageHandler
+{
+    private readonly string token = new('a', 64);
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage message, CancellationToken cancellation)
+    {
+        var path = message.RequestUri!.AbsolutePath;
+        if (message.RequestUri.Scheme != "https" ||
+            (path != "/api/v2/login" && message.Headers.Authorization?.Parameter != token))
+            throw new InvalidOperationException("HTTPS / bearer contract");
+        if (path == "/api/v2/logout" && failLogout) throw new HttpRequestException("network unavailable");
+        var json = path switch
+        {
+            "/api/v2/login" when message.Method == HttpMethod.Post => "{\"token\":\"" + token + "\",\"roles\":[\"admin\"]}",
+            "/api/v2/session" when message.Method == HttpMethod.Get => locked
+                ? """{"display_name":"Mẫu","roles":["nurse"],"locked":true}"""
+                : """{"display_name":"Mẫu","roles":["nurse"],"locked":false}""",
+            "/api/v2/logout" when message.Method == HttpMethod.Post => "{}",
+            _ => throw new InvalidOperationException("Unexpected endpoint")
+        };
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) });
+    }
+}

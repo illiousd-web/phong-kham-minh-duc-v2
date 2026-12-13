@@ -1,0 +1,16 @@
+<UserControl x:Class="MinhDuc.Shell.Pages.QueuePage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Border Background="{StaticResource ClinicWhite}" BorderBrush="{StaticResource ClinicLine}"
+            BorderThickness="1" CornerRadius="{StaticResource ClinicCardRadius}">
+        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+            <StackPanel x:Name="Table" MinWidth="720" AutomationProperties.Name="Bảng hàng chờ · dữ liệu giả">
+                <StackPanel Padding="14,12" Spacing="3">
+                    <TextBlock Text="Danh sách lượt khám" FontSize="{StaticResource ClinicSectionSize}" FontWeight="SemiBold" />
+                    <TextBlock Text="Dữ liệu giả minh họa bố cục. Chưa kết nối nghiệp vụ hàng chờ."
+                               Foreground="{StaticResource ClinicQuiet}" FontSize="{StaticResource ClinicSmallSize}" />
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+    </Border>
+</UserControl>
