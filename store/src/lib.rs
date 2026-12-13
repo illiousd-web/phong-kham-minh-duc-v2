@@ -10,6 +10,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/003.sql"),
     include_str!("../migrations/004.sql"),
     include_str!("../migrations/005.sql"),
+    include_str!("../migrations/006.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -162,7 +163,38 @@ mod tests {
         )
         .await
         .unwrap();
+        // Upgrade a started K4 visit and preserve a legacy cancellation audit.
+        apply(&mut a, &STEPS[..5]).await.unwrap();
+        a.batch_execute(
+            "INSERT INTO v2.users(username,display_name,password_hash)
+                VALUES ('doctor_fixture','Giả lập','$argon2id$fixture');
+             INSERT INTO v2.user_roles(user_id,role_code) VALUES (1,'doctor');
+             INSERT INTO v2.visits(patient_id,status,queue_number) VALUES (1,'in_progress',1);
+             INSERT INTO v2.audit_log(actor_id,action,visit_id) VALUES (1,'queue.start',1);
+             INSERT INTO v2.visits(patient_id,status) VALUES (2,'cancelled');
+             INSERT INTO v2.audit_log(actor_id,action,visit_id,cancel_role,from_status,to_status)
+                VALUES (1,'visit.cancel',2,'reception','registered','cancelled');",
+        )
+        .await
+        .unwrap();
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
+        assert_eq!(
+            a.query_one("SELECT doctor_id FROM v2.visits WHERE patient_id=1", &[])
+                .await
+                .unwrap()
+                .get::<_, Option<i64>>(0),
+            Some(1)
+        );
+        assert_eq!(
+            a.query_one(
+                "SELECT from_status FROM v2.audit_log WHERE action='visit.cancel'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+            "registered"
+        );
         assert_eq!(
             a.query_one(
                 "SELECT count(*) FROM v2.patients WHERE phone_key='0900000000'",

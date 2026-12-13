@@ -78,7 +78,7 @@ pub fn can_transition(from: &str, to: &str) -> bool {
         ("registered", "waiting")
             | ("waiting", "in_progress")
             | ("in_progress", "completed")
-            | ("registered" | "waiting" | "in_progress", "cancelled")
+            | ("waiting" | "in_progress", "cancelled")
     )
 }
 

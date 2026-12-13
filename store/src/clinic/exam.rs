@@ -1,4 +1,4 @@
-use super::*;
+use super::{visits::VisitAction, *};
 use domain::clinic::{bmi_tenths, clean, search_key};
 use std::collections::HashSet;
 
@@ -177,23 +177,6 @@ impl Session<'_> {
         Ok(page(rows.iter().map(|r|json!({"code":r.get::<_,&str>(0),"name":r.get::<_,&str>(1),"parent":r.get::<_,Option<&str>>(2)})).collect(),50,"code"))
     }
 
-    async fn own_exam(&self, id: i64) -> Result<String> {
-        self.require(Permission::Examine)?;
-        let row = self
-            .tx
-            .query_opt(
-                "SELECT status FROM v2.visits WHERE id=$1 FOR UPDATE",
-                &[&id],
-            )
-            .await?
-            .ok_or(Error::MissingRecord)?;
-        let owner=self.tx.query_opt("SELECT actor_id FROM v2.audit_log WHERE visit_id=$1 AND action='queue.start' ORDER BY id DESC LIMIT 1",&[&id]).await?;
-        if owner.and_then(|r| r.get::<_, Option<i64>>(0)) != Some(self.user.id) {
-            return Err(Error::Forbidden);
-        }
-        Ok(row.get(0))
-    }
-
     async fn render_exam(&self, id: i64, content: &Value, complete: bool) -> Result<Value> {
         let (codes, bmi) = validate(content, complete)?;
         let rows = self
@@ -224,9 +207,7 @@ impl Session<'_> {
 
     pub async fn save_exam(&self, d: Draft) -> Result<Value> {
         let id = d.visit_id;
-        if self.own_exam(id).await? != "in_progress" {
-            return Err(Error::ExamLocked);
-        }
+        self.checked_visit(id, None, VisitAction::SaveDraft).await?;
         let rendered = self.render_exam(id, &d.content, false).await?;
         let updated = if d.version == 0 {
             self.tx.execute("INSERT INTO v2.exam_drafts(visit_id,version,content) VALUES ($1,1,$2) ON CONFLICT DO NOTHING",&[&id,&d.content]).await?
@@ -241,7 +222,7 @@ impl Session<'_> {
     }
 
     pub async fn read_exam(&self, id: i64, revision: Option<i64>) -> Result<Value> {
-        self.own_exam(id).await?;
+        self.checked_visit(id, None, VisitAction::ReadExam).await?;
         self.log_clinic("exam.view", None, Some(id)).await?;
         if revision.is_none()
             && let Some(row) = self
@@ -263,9 +244,8 @@ impl Session<'_> {
 
     pub(super) async fn finish(&self, f: Finish) -> Result<Value> {
         let id = f.visit_id;
-        if self.own_exam(id).await? != "in_progress" {
-            return Err(Error::ExamLocked);
-        }
+        self.checked_visit(id, Some(f.visit_version), VisitAction::FinishExam)
+            .await?;
         let row = self
             .tx
             .query_opt(
@@ -275,9 +255,7 @@ impl Session<'_> {
             .await?
             .ok_or(Error::Stale)?;
         let snapshot = self.render_exam(id, &row.get(0), true).await?;
-        let visit = self
-            .move_visit(id, f.visit_version, "completed", None)
-            .await?;
+        let visit = self.complete_with_exam(id, f.visit_version).await?;
         self.tx.execute("INSERT INTO v2.exam_snapshots(visit_id,revision,doctor_id,content) VALUES ($1,1,$2,$3)",&[&id,&self.user.id,&snapshot]).await?;
         self.tx
             .execute("DELETE FROM v2.exam_drafts WHERE visit_id=$1", &[&id])
@@ -288,9 +266,7 @@ impl Session<'_> {
 
     pub(super) async fn correct(&self, c: Correction) -> Result<Value> {
         let id = c.visit_id;
-        if self.own_exam(id).await? != "completed" {
-            return Err(Error::ExamLocked);
-        }
+        self.checked_visit(id, None, VisitAction::Correct).await?;
         let reason = clean(c.reason.as_deref().unwrap_or(""));
         if !(1..=500).contains(&reason.chars().count()) {
             return Err(Error::Field("reason"));

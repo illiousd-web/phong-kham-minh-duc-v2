@@ -35,6 +35,7 @@ enum Endpoint {
     VisitRead,
     VisitRegister,
     VisitCancel,
+    VisitTransfer,
     QueueRead,
     QueueEnter,
     QueueProgress,
@@ -64,6 +65,7 @@ impl Endpoint {
             ApproveDiscount => Access::Required(Discount),
             PatientRead | PatientSearch | VisitRead | QueueRead => Access::Required(ClinicRead),
             VisitCancel => Access::Required(CancelVisit),
+            VisitTransfer => Access::Required(TransferVisit),
             PatientCreate | PatientEdit | VisitRegister | QueueEnter => Access::Required(Reception),
             AllergyRead | AllergyAppend => Access::Required(Clinical),
             Icd | ExamRead | ExamSave | ExamFinish | ExamCorrect | QueueProgress => {
@@ -100,6 +102,7 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::GET, "visits", VisitRead),
     (MethodFilter::POST, "visits", VisitRegister),
     (MethodFilter::PATCH, "visits", VisitCancel),
+    (MethodFilter::POST, "visits/transfer", VisitTransfer),
     (MethodFilter::GET, "queue", QueueRead),
     (MethodFilter::POST, "queue", QueueEnter),
     (MethodFilter::PATCH, "queue", QueueProgress),
@@ -182,16 +185,6 @@ fn failure(e: Error) -> Response {
             StatusCode::BAD_REQUEST,
             "CANCEL_REASON",
             "Cần lý do hủy từ 1 đến 500 ký tự",
-        ),
-        CancelDoctorOnly => (
-            StatusCode::CONFLICT,
-            "DOCTOR_REQUIRED",
-            "Lượt đang khám. Chỉ bác sĩ được hủy và phải ghi lý do",
-        ),
-        CancelReceptionOnly => (
-            StatusCode::FORBIDDEN,
-            "RECEPTION_REQUIRED",
-            "Chỉ lễ tân được hủy lượt mới tiếp đón hoặc đang chờ",
         ),
         ActiveVisit(_) => (
             StatusCode::CONFLICT,
@@ -406,6 +399,14 @@ struct Cancellation {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Transfer {
+    visit_id: i64,
+    version: i64,
+    doctor_id: i64,
+    reason: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QueueFilter {
     date: Option<String>,
     status: Option<String>,
@@ -555,6 +556,12 @@ async fn perform(
                 .cancel_visit(p.visit_id, p.version, p.reason.as_deref())
                 .await;
         }
+        VisitTransfer => {
+            let p: Transfer = parse(body)?;
+            return session
+                .transfer_visit(p.visit_id, p.version, p.doctor_id, p.reason.as_deref())
+                .await;
+        }
         QueueProgress => {
             let p: Transition = parse(body)?;
             return session.examine(p.visit_id, p.version, &p.status).await;
@@ -593,6 +600,7 @@ fn every_route_has_an_explicit_policy() {
             "patients/search" => Access::Required(Permission::ClinicRead),
             "patients/allergies" => Access::Required(Permission::Clinical),
             "visits" if method == MethodFilter::PATCH => Access::Required(Permission::CancelVisit),
+            "visits/transfer" => Access::Required(Permission::TransferVisit),
             "queue" if method == MethodFilter::PATCH => Access::Required(Permission::Examine),
             "patients" | "visits" | "queue" => Access::Required(Permission::Reception),
             "debts" => Access::Required(Permission::Debt),
@@ -604,7 +612,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 32);
+    assert_eq!(keys.len(), 33);
 }
 
 #[tokio::test]

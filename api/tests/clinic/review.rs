@@ -396,10 +396,7 @@ async fn cancellation_matrix_and_audit() {
     let n = a.actor("nurse").await;
     let admin = a.actor("admin").await;
     a.post(&r, "patients", json!({"full_name":"Mẫu"})).await;
-    for (i, state) in ["registered", "waiting", "in_progress", "completed"]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, state) in [(1, "waiting"), (2, "in_progress"), (3, "completed")] {
         let id = register(&a, &r, 1).await;
         if i >= 1 {
             enter(&a, &r, id).await;
@@ -434,8 +431,7 @@ async fn cancellation_matrix_and_audit() {
             break;
         }
         if i == 2 {
-            let denied = a.send(&r, "PATCH", "visits", "", cancel.clone(), 409).await;
-            assert_eq!(denied["code"], "DOCTOR_REQUIRED");
+            a.send(&r, "PATCH", "visits", "", cancel.clone(), 403).await;
             for value in [None, Some(""), Some(" \t\u{200b}\u{a0} ")] {
                 let mut invalid = transition(id, version, "cancelled");
                 if let Some(s) = value {
@@ -492,7 +488,7 @@ async fn cancellation_matrix_and_audit() {
         assert_eq!(row.get::<_, &str>(4), "Đề nghị thử");
         assert!(row.get::<_, bool>(5));
     }
-    a.check("SELECT count(*)=3 FROM v2.audit_log WHERE action='visit.cancel'")
+    a.check("SELECT count(*)=2 FROM v2.audit_log WHERE action='visit.cancel'")
         .await;
 }
 
@@ -501,7 +497,8 @@ async fn only_one_terminal_action_commits() {
     let a = App::start().await;
     let r = a.actor("reception").await;
     let d = a.actor("doctor").await;
-    let other = a.actor("doctor").await;
+    let id = a.get(&d, "session").await["id"].as_i64().unwrap();
+    let other = a.session(id).await;
     a.post(&r, "patients", json!({"full_name":"Mẫu"})).await;
     for competing in ["completed", "cancelled"] {
         let id = register(&a, &r, 1).await;

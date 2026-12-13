@@ -80,7 +80,7 @@ Ví dụ phản hồi HTTP 409 với dữ liệu giả. Trường mã xác nhậ
 
 Một lượt dùng chung `id` và `version` cho cả tiếp đón và hàng chờ. Chỉ một lượt hoạt động mỗi bệnh nhân trên mọi ngày, theo chỉ mục duy nhất có điều kiện. Khi gặp 409 `ACTIVE_VISIT`, dùng `active_visit` trong phản hồi gồm `id`, `patient_id`, `version`, `status`, `service_date`, `queue_number` và `carried_over`. Mở lượt hiện có để tiếp tục, hoàn tất hoặc hủy đúng quyền rồi mới đăng ký lại. Không tự hủy lượt qua ngày.
 
-1. POST visits tạo `registered` với `queue_number` null. Lượt trả `id`, `patient_id`, `version`, `service_date`, `status`, `queue_number`. GET visits trả thêm `registered_at` UTC.
+1. POST visits tạo `registered` với `queue_number` null. Lượt trả `id`, `patient_id`, `version`, `service_date`, `status`, `queue_number`, `doctor_id` (null nếu chưa phân công). GET visits trả thêm `registered_at` UTC.
 2. POST queue chuyển `registered` sang `waiting`, cấp số bằng phép tăng nguyên tử trên bộ đếm ngày trong giao dịch.
 3. PATCH queue chuyển `waiting` sang `in_progress`, sau đó sang `completed`. Đây là trạng thái phục vụ, xem [K4](PHIEU_KHAM.md) về phiếu khám. Chưa triển khai chức năng gọi khám.
 4. PATCH visits hủy theo bảng quyền bên dưới. Cả `completed` và `cancelled` là trạng thái cuối. Số đã cấp không dùng lại khi hủy.
@@ -93,17 +93,21 @@ Một lượt dùng chung `id` và `version` cho cả tiếp đón và hàng ch�
 
 Danh sách trả `items` và `next` (null nếu hết). Limit mặc định 25, từ 1 đến 100. Truyền nguyên next vào after cho bệnh nhân hoặc hàng chờ, giữ bộ lọc. Với hàng chờ nhiều ngày hoặc lượt chưa đánh số, next là chuỗi chứa vị trí sắp xếp. Khi lọc ngày và trang kết thúc ở lượt đã có số, next vẫn là số như trước. Lịch sử dị ứng theo ID giảm, truyền next vào before.
 
-### Quyền hủy lượt
+### Phân quyền thay đổi lượt và phiếu
 
-| Trạng thái | Lễ tân | Bác sĩ | Lý do |
-|---|---|---|---|
-| registered, waiting | Được | Không | Tùy chọn, ghi audit nếu gửi |
-| in_progress | Không | Được | Bắt buộc |
-| completed, cancelled | Không | Không | Không hủy lại |
+| Thao tác | Người được phép | Điều kiện |
+|---|---|---|
+| Đăng ký và đưa vào hàng chờ | Lễ tân | Đăng ký tạo lượt mới; đưa vào hàng chờ từ `registered`. |
+| Bắt đầu | Bác sĩ được phân công | Nếu lượt chờ chưa có chủ, bác sĩ đầu tiên bấm bắt đầu nhận lượt trong cùng giao dịch. |
+| Sửa nháp, hoàn tất K3/K4, điều chỉnh phiếu | Bác sĩ phụ trách hiện tại | Chỉ điều chỉnh phiếu đã hoàn tất. Nếu có nháp, hoàn tất qua phiếu K4. |
+| Hủy lượt `waiting` | Chủ lượt, quản lý hoặc lễ tân | Lý do tùy chọn. Không hủy lượt mới đăng ký chưa vào hàng chờ. |
+| Hủy lượt `in_progress` | Chủ lượt hoặc quản lý | Bắt buộc có lý do. Giữ nháp và khóa sửa. |
+| Chuyển lượt `waiting` hoặc `in_progress` | Chủ lượt hoặc quản lý | Bắt buộc có lý do; chuyển cho bác sĩ khác có tài khoản đang hoạt động. |
+| Hủy hoặc chuyển lượt `completed` / `cancelled` | Không ai | Trạng thái cuối. |
 
-Điều dưỡng, quản trị và người không có một trong hai vai trò trên không được hủy. Người kiêm nhiệm dùng vai trò phù hợp trạng thái. Ví dụ yêu cầu PATCH visits của bác sĩ là `{"visit_id":7,"version":3,"status":"cancelled","reason":"Đề nghị hủy lượt thử"}`. Lý do nếu gửi phải còn 1–500 ký tự sau chuẩn hóa và cắt khoảng trắng. Không ghi bí mật hay nội dung bệnh án trong lý do.
+`PATCH /api/v2/visits` nhận `visit_id`, `version`, `status: "cancelled"` và `reason`. `POST /api/v2/visits/transfer` nhận `visit_id`, `version`, `doctor_id` (người nhận) và `reason`; trả lượt với chủ và phiên bản mới, giữ trạng thái, số hàng chờ và nháp. Nếu lượt vẫn đang chờ, chỉ bác sĩ được chuyển đến mới có thể bắt đầu.
 
-Sau khi khóa dòng lượt, máy chủ kiểm tra version, trạng thái, quyền và lý do. Lễ tân hủy lượt đang khám nhận 409 `DOCTOR_REQUIRED`. Bác sĩ không kiêm lễ tân hủy trước khi khám nhận 403 `RECEPTION_REQUIRED`. Lý do không đạt trả 400 `CANCEL_REASON`. Hủy thành công ghi `visit.cancel` cùng giao dịch với người, thời điểm, lượt, vai trò, trạng thái cũ và mới, lý do. Yêu cầu bị từ chối không đổi phiên bản hay ghi audit thành công. Nếu hủy và hoàn tất cùng phiên bản thì chỉ một thao tác được ghi.
+Quyền, trạng thái và phiên bản được kiểm tra dưới khóa dòng của lượt. Sai quyền trả 403; trạng thái hoặc phiên bản xung đột trả 409. Lý do sau chuẩn hóa dài 1–500 ký tự, không chứa NUL; nhập sai trả 400. Không ghi bí mật hay nội dung bệnh án trong lý do. Hủy ghi `visit.cancel`; chuyển ghi `queue.transfer` với người chuyển, chủ trước, người nhận và lý do trong cùng giao dịch. Khi hủy, hoàn tất hoặc chuyển cùng phiên bản chỉ một thay đổi được ghi.
 
 ### Ví dụ chỉ dùng dữ liệu giả
 
@@ -119,4 +123,4 @@ Nếu trả ID 1 và version 1, gửi POST visits với `{"patient_id":1}` và k
 
 PATCH và POST thay đổi bản ghi hiện có cần phiên bản vừa đọc. Mỗi lần thành công tăng version nguyên tử trong cùng giao dịch. Dị ứng dùng version bệnh nhân. Các trạng thái hàng chờ dùng version lượt. Khi nhận 409 `STALE_VERSION`, tải lại và đối chiếu trước khi sửa. Không tự ghi đè. 409 `INVALID_TRANSITION` báo chuyển sai thứ tự. Dữ liệu sai hoặc thiếu khóa trả 400, phiên không hợp lệ 401, thiếu quyền 403, không tìm thấy hồ sơ 404, dịch vụ chưa sẵn sàng 503.
 
-Migration 003 thêm `patients`, `allergy_history`, `visits`, `queue_counters`, `request_receipts` và hai khóa ngoại patient_id, visit_id vào audit_log. Migration 004 thêm khóa điện thoại sinh tự động cho cả hồ sơ đã có, chỉ mục không duy nhất, đồng hồ chung của hàng chờ và các cột kiểm toán xác nhận trùng, hủy lượt. Không gộp hay xóa hồ sơ trùng lịch sử. Nhật ký ghi người, thời điểm, hành động và ID đích khi có. Không ghi điều kiện tìm kiếm, nội dung hồ sơ hoặc thông tin xác thực. Bản ghi nghiệp vụ, kết quả chống trùng và audit cùng commit hoặc cùng hủy. Tách quyền migration khỏi tài khoản dịch vụ khi triển khai.
+Migration 003 thêm `patients`, `allergy_history`, `visits`, `queue_counters`, `request_receipts` và hai khóa ngoại patient_id, visit_id vào audit_log. Migration 004 thêm khóa điện thoại sinh tự động cho cả hồ sơ đã có, chỉ mục không duy nhất, đồng hồ chung của hàng chờ và các cột kiểm toán xác nhận trùng, hủy lượt. Không gộp hay xóa hồ sơ trùng lịch sử. Nhật ký ghi người, thời điểm, hành động và ID đích khi có. Không ghi điều kiện tìm kiếm, nội dung hồ sơ hoặc thông tin xác thực. Bản ghi nghiệp vụ, kết quả chống trùng và audit cùng commit hoặc cùng hủy. Migration 006 bổ sung chủ lượt và nhật ký bàn giao; lấy lại chủ lượt cũ từ sự kiện `queue.start` gần nhất. Tách quyền migration khỏi tài khoản dịch vụ khi triển khai.

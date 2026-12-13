@@ -464,15 +464,16 @@ async fn retries_across_sessions_and_queue_conflicts() {
             status(2, "in_progress")
         )
     );
+    let owner = if x.0 == 200 { &d } else { &d2 };
     let active = winner(x, y, "STALE_VERSION");
     assert_eq!(active["version"], 3);
     assert_eq!(active["status"], "in_progress");
-    a.send(&r, "PATCH", "visits", "", status(3, "cancelled"), 409)
+    a.send(&r, "PATCH", "visits", "", status(3, "cancelled"), 403)
         .await;
     a.send(&r, "POST", "visits", &random(), v.clone(), 409)
         .await;
     let end = a
-        .send(&d, "PATCH", "queue", "", status(3, "completed"), 200)
+        .send(owner, "PATCH", "queue", "", status(3, "completed"), 200)
         .await;
     assert_eq!(end["version"], 4);
     a.send(&d, "PATCH", "queue", "", status(4, "in_progress"), 409)
@@ -493,8 +494,19 @@ async fn retries_across_sessions_and_queue_conflicts() {
     assert_eq!(x.1["id"], 1);
     assert_eq!(y.1["status"], "registered");
     let cancel = |id: &Value| json!({"visit_id":id,"version":1,"status":"cancelled"});
-    a.send(&r, "PATCH", "visits", "", cancel(&y.1["id"]), 200)
+    a.send(&r, "PATCH", "visits", "", cancel(&y.1["id"]), 409)
         .await;
+    a.post(&r, "queue", json!({"visit_id":y.1["id"],"version":1}))
+        .await;
+    a.send(
+        &r,
+        "PATCH",
+        "visits",
+        "",
+        json!({"visit_id":y.1["id"],"version":2,"status":"cancelled"}),
+        200,
+    )
+    .await;
     let (k1, k2) = (random(), random());
     let (x, y) = tokio::join!(
         call(&a.router, &r, "POST", "visits", &k1, v.clone()),
@@ -694,3 +706,6 @@ mod review;
 
 #[path = "clinic/exam.rs"]
 mod exam;
+
+#[path = "clinic/visit_permissions.rs"]
+mod visit_permissions;

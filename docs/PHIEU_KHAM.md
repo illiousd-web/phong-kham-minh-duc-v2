@@ -8,7 +8,7 @@ Chạy `cargo run --locked -p api -- import-icd <đường-dẫn-CSV>` trên má
 
 ## Phiếu và quyền
 
-Tất cả tuyến dưới `/api/v2/` yêu cầu bác sĩ. Với phiếu cụ thể phải là bác sĩ bắt đầu khám theo audit K3. Thời điểm lưu timestamptz. Ngày phục vụ dùng nguyên ngày của lượt theo Asia/Ho_Chi_Minh.
+Tất cả tuyến dưới `/api/v2/` yêu cầu bác sĩ. Với phiếu cụ thể phải là bác sĩ phụ trách hiện tại của lượt. Chủ ban đầu là bác sĩ bắt đầu khám; xem quy tắc chuyển lượt và hủy trong [tài liệu hàng chờ](BENH_NHAN.md#phân-quyền-thay-đổi-lượt-và-phiếu). Thời điểm lưu timestamptz. Ngày phục vụ dùng nguyên ngày của lượt theo Asia/Ho_Chi_Minh.
 
 | Tuyến | Thao tác |
 |---|---|
