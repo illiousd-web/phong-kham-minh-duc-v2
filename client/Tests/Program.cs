@@ -148,7 +148,11 @@ static void VerifyShell()
     Check(queue.Contains("new Grid") && queue.Contains("QueueRowHeight") && queue.Contains("AddRow(false"), "table measures data rows");
     var shell = XDocument.Load("client/Shell/MainWindow.xaml");
     Check(!shell.Descendants().Any(n => (string?)n.Attribute(x + "Name") == "AllergyBanner"), "shell has no global banner");
-    Check(shell.Descendants().Count(n => (string?)n.Attribute("Source") == "ms-appx:///Assets/MinhDuc.svg") == 2, "shared logo");
+    Check(new[] { "TitleLogo", "LoginLogo" }.All(name => shell.Descendants().Any(n =>
+          n.Name.LocalName == "Image" && (string?)n.Attribute(x + "Name") == name)), "two logo surfaces");
+    var project = XDocument.Load("client/Shell/Shell.csproj");
+    Check(project.Descendants("EmbeddedResource").Any(n => (string?)n.Attribute("Include") == "Assets/MinhDuc.svg"
+          && (string?)n.Attribute("LogicalName") == "MinhDuc.Brand.svg"), "embedded SVG");
     var clinical = XDocument.Load("client/Shell/Pages/ClinicalPlaceholder.xaml");
     var banner = clinical.Descendants().Single(n => (string?)n.Attribute(x + "Name") == "AllergyBanner");
     Check(banner.Parent!.Elements().Any(n => n.Name.LocalName == "ScrollViewer"), "pinned sibling, outside scroll");
@@ -156,6 +160,7 @@ static void VerifyShell()
     Check(shellCode.Contains("Screen.Exam or Screen.Prescription => new ClinicalPlaceholder") &&
           shellCode.Contains("VirtualKey.F2, 2") && shellCode.Contains("VirtualKey.F4, 4") &&
           shellCode.Contains("Xem trước khi in"), "page-scoped banner and wired keys");
+    Check(shellCode.Contains("TitleLogo.Source = LoginLogo.Source = logo;"), "shared logo source");
 }
 
 static void VerifyNoPersistence()

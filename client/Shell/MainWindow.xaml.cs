@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using MinhDuc.Core;
 using MinhDuc.Shell.Pages;
 using Windows.System;
@@ -27,6 +28,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBar);
+        Root.Loaded += LoadBrand;
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1120, 720));
         RegisterShortcut(VirtualKey.F2, 2);
         RegisterShortcut(VirtualKey.F4, 4);
@@ -39,6 +41,18 @@ public sealed partial class MainWindow : Window
             Password.Password = string.Empty;
             printer?.Dispose();
         };
+    }
+
+    private async void LoadBrand(object sender, RoutedEventArgs args)
+    {
+        Root.Loaded -= LoadBrand;
+        // Keep the vetted vector intact and load the same embedded source for both surfaces.
+        using var stream = typeof(MainWindow).Assembly.GetManifestResourceStream("MinhDuc.Brand.svg");
+        if (stream is null) return;
+        using var randomAccess = stream.AsRandomAccessStream();
+        var logo = new SvgImageSource();
+        if (await logo.SetSourceAsync(randomAccess) != SvgImageSourceLoadStatus.Success || closed) return;
+        TitleLogo.Source = LoginLogo.Source = logo;
     }
 
     private void RegisterShortcut(VirtualKey key, int number)

@@ -17,6 +17,6 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260209005" />
     <ProjectReference Include="../Core/Core.csproj" />
     <None Remove="Assets/MinhDuc.svg" />
-    <Content Include="Assets/MinhDuc.svg" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="Assets/MinhDuc.svg" LogicalName="MinhDuc.Brand.svg" />
   </ItemGroup>
 </Project>

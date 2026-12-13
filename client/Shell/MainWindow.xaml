@@ -12,7 +12,7 @@
                 BorderThickness="0,0,0,1" Padding="17,0,0,0">
             <Grid x:Name="TitleBar" Height="49">
                 <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
-                    <Image Source="ms-appx:///Assets/MinhDuc.svg" Width="29" Height="29" />
+                    <Image x:Name="TitleLogo" Width="29" Height="29" />
                     <TextBlock Text="MINH DUC" Foreground="{StaticResource ClinicWordmark}" FontWeight="Bold"
                                FontSize="{StaticResource WordmarkBarSize}" VerticalAlignment="Center" />
                     <TextBlock Text="Không gian làm việc" Margin="8,0,0,0" VerticalAlignment="Center"
@@ -26,7 +26,7 @@
                     HorizontalAlignment="Stretch" VerticalAlignment="Center">
                 <StackPanel Spacing="14">
                     <StackPanel Orientation="Horizontal" Spacing="10">
-                        <Image Source="ms-appx:///Assets/MinhDuc.svg" Width="43" Height="43" />
+                        <Image x:Name="LoginLogo" Width="43" Height="43" />
                         <StackPanel VerticalAlignment="Center">
                             <TextBlock Text="MINH DUC" FontWeight="Bold" FontSize="{StaticResource WordmarkLoginSize}"
                                        Foreground="{StaticResource ClinicWordmark}" />
