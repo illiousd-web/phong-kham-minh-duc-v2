@@ -177,7 +177,13 @@ impl Session<'_> {
         Ok(page(rows.iter().map(|r|json!({"code":r.get::<_,&str>(0),"name":r.get::<_,&str>(1),"parent":r.get::<_,Option<&str>>(2)})).collect(),50,"code"))
     }
 
-    async fn render_exam(&self, id: i64, content: &Value, complete: bool) -> Result<Value> {
+    async fn render_exam(
+        &self,
+        id: i64,
+        content: &Value,
+        complete: bool,
+        frozen_patient: Option<Value>,
+    ) -> Result<Value> {
         let (codes, bmi) = validate(content, complete)?;
         let rows = self
             .tx
@@ -198,9 +204,12 @@ impl Session<'_> {
             ))?;
             diagnoses.push(json!({"code":r.get::<_,&str>(0),"name":name}));
         }
-        let patient:Value=self.tx.query_one("SELECT jsonb_build_object('code',p.code,'full_name',p.full_name,'birth_date',p.birth_date,'service_date',v.service_date,
+        let patient: Value = match frozen_patient {
+            Some(snapshot) => snapshot,
+            None => self.tx.query_one("SELECT jsonb_build_object('code',p.code,'full_name',p.full_name,'birth_date',p.birth_date,'service_date',v.service_date,
            'phone',p.phone,'administrative',v2.patient_profile(p))
-          FROM v2.visits v JOIN v2.patients p ON p.id=v.patient_id WHERE v.id=$1",&[&id]).await?.get(0);
+          FROM v2.visits v JOIN v2.patients p ON p.id=v.patient_id WHERE v.id=$1",&[&id]).await?.get(0),
+        };
         Ok(
             json!({"patient":patient,"content":content,"diagnoses":diagnoses,"bmi":bmi.map(|n|n as f64/10.0)}),
         )
@@ -209,7 +218,7 @@ impl Session<'_> {
     pub async fn save_exam(&self, d: Draft) -> Result<Value> {
         let id = d.visit_id;
         self.checked_visit(id, None, VisitAction::SaveDraft).await?;
-        let rendered = self.render_exam(id, &d.content, false).await?;
+        let rendered = self.render_exam(id, &d.content, false, None).await?;
         let updated = if d.version == 0 {
             self.tx.execute("INSERT INTO v2.exam_drafts(visit_id,version,content) VALUES ($1,1,$2) ON CONFLICT DO NOTHING",&[&id,&d.content]).await?
         } else {
@@ -223,7 +232,7 @@ impl Session<'_> {
     }
 
     pub async fn read_exam(&self, id: i64, revision: Option<i64>) -> Result<Value> {
-        self.checked_visit(id, None, VisitAction::ReadExam).await?;
+        let visit = self.checked_visit(id, None, VisitAction::ReadExam).await?;
         self.log_clinic("exam.view", None, Some(id)).await?;
         if revision.is_none()
             && let Some(row) = self
@@ -234,9 +243,18 @@ impl Session<'_> {
                 )
                 .await?
         {
-            let data = self.render_exam(id, &row.get(1), false).await?;
+            // Rendering a draft reads the current patient profile, including
+            // the emergency contact. Owning a stale draft is not enough.
+            if !matches!(
+                visit.get::<_, &str>("status"),
+                "registered" | "waiting" | "in_progress"
+            ) {
+                return Err(Error::Forbidden);
+            }
+            let data = self.render_exam(id, &row.get(1), false, None).await?;
             return Ok(json!({"state":"draft","version":row.get::<_,i64>(0),"data":data}));
         }
+        // Completed exams return the stored revision, never today's profile.
         self.tx.query_opt("SELECT jsonb_build_object('state','completed','revision',revision,'reason',reason,
             'data',content,'doctor_id',doctor_id,'recorded_at',recorded_at) FROM v2.exam_snapshots
             WHERE visit_id=$1 AND ($2::bigint IS NULL OR revision=$2) ORDER BY revision DESC LIMIT 1",
@@ -255,7 +273,7 @@ impl Session<'_> {
             )
             .await?
             .ok_or(Error::Stale)?;
-        let snapshot = self.render_exam(id, &row.get(0), true).await?;
+        let snapshot = self.render_exam(id, &row.get(0), true, None).await?;
         let visit = self.complete_with_exam(id, f.visit_version).await?;
         self.tx.execute("INSERT INTO v2.exam_snapshots(visit_id,revision,doctor_id,content) VALUES ($1,1,$2,$3)",&[&id,&self.user.id,&snapshot]).await?;
         self.tx
@@ -277,10 +295,12 @@ impl Session<'_> {
             return Err(Error::Stale);
         }
         let next = c.revision + 1;
-        let mut snapshot = self.render_exam(id, &c.content, true).await?;
-        // A later clinical correction does not replace a closed exam's
-        // demographic snapshot, even when it predates K17.
-        snapshot["patient"] = latest.get::<_, Option<Value>>(1).unwrap_or(Value::Null);
+        // A correction uses only the stored demographics, even if the old
+        // revision had none; never query today's administrative profile.
+        let patient = latest.get::<_, Option<Value>>(1).unwrap_or(Value::Null);
+        let snapshot = self
+            .render_exam(id, &c.content, true, Some(patient))
+            .await?;
         self.tx.execute("INSERT INTO v2.exam_snapshots(visit_id,revision,doctor_id,content,reason) VALUES ($1,$2,$3,$4,$5)",&[&id,&next,&self.user.id,&snapshot,&reason]).await?;
         self.log_clinic("exam.correct", None, Some(id)).await?;
         Ok(json!({"revision":next}))

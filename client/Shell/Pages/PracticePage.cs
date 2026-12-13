@@ -141,7 +141,7 @@ internal sealed class PracticePage : UserControl, IDisposable
         profile = row;
         Add("print_name", "Họ tên in", row.PrintName);
         Add("professional_title", "Chức danh", row.ProfessionalTitle);
-        Add("license_number", "Số CCHN / giấy phép hành nghề", row.LicenseNumber);
+        Add("license_number", "Số CCHH / giấy phép hành nghề", row.LicenseNumber);
         Add("scope", "Phạm vi chuyên môn (chỉ lưu, không in)", row.Scope);
         Add("issued_on", "Ngày cấp (YYYY-MM-DD)", row.IssuedOn);
         Add("issued_at", "Nơi cấp", row.IssuedAt);

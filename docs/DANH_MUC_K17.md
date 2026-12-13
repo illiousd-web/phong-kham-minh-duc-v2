@@ -65,6 +65,6 @@ Các PATCH hành chính yêu cầu `Idempotency-Key` 32–64 ký tự hex: cùng
 4. **T4:** Chỉ tỉnh/thành và xã/phường theo mã hai cấp. Số nhà/thôn và địa chỉ cũ khai trong ô chữ tự do. Không đoán mã địa bàn từ tên.
 5. **T5:** Dữ liệu dành cho K21: họ tên in, chức danh, số CCHH. Phạm vi chỉ lưu, không in; K17 không đổi mẫu in.
 
-Phiếu hoàn tất chụp thông tin hành chính tại lần chốt phiếu; sửa hồ sơ bệnh nhân hoặc điều chỉnh chuyên môn sau đó không thay bản chụp. Phiếu đã chốt từ K16 không được điền dữ liệu hồi tố. Không đổi đơn thuốc, kho/bán thuốc, K13–K16, K18, K21 hoặc Vercel.
+Bản nháp qua `GET /api/v2/exams` đọc hành chính hiện tại chỉ khi chính bác sĩ phụ trách lượt ở `registered`, `waiting` hoặc `in_progress`; nháp còn sót ở lượt hoàn tất hoặc đã hủy trả HTTP 403 `FORBIDDEN`. Phiếu đã chốt vẫn đọc ảnh chụp bất biến theo quyền chủ lượt K7, không thay bằng hồ sơ hiện tại. Phiếu hoàn tất chụp thông tin hành chính tại lần chốt phiếu; sửa hồ sơ bệnh nhân hoặc điều chỉnh chuyên môn sau đó không thay bản chụp. Phiếu đã chốt từ K16 không được điền dữ liệu hồi tố. Không đổi đơn thuốc, kho/bán thuốc, K13–K16, K18, K21 hoặc Vercel.
 
 Migration 016 chỉ chạy thủ công. Khi nâng từ K16, giữ nguyên hồ sơ, mã bệnh nhân, phiên bản lâm sàng và chứng từ đã có. Sao lưu K10 giữ hồ sơ, phiên bản danh mục, lịch sử và biên nhận; sau khôi phục lịch sử vẫn có trigger cấm UPDATE/DELETE/TRUNCATE. Kho sao lưu chứa hồ sơ thật khi vận hành nên chỉ giữ trong kho mã hóa của máy chủ theo [SAO_LUU.md](SAO_LUU.md), không đưa lên repo.
