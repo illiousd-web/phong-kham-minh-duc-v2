@@ -94,12 +94,7 @@ fn acl(path: &Path, create: bool) -> Result<()> {
         .env("V2_CHECK_MODE", if create { "create" } else { "check" })
         .env_remove("V2_DATABASE_URL")
         .output()
-        .is_ok_and(|out| {
-            if !out.status.success() {
-                eprintln!("K2_CHECK_W{}", out.status.code().unwrap_or(99));
-            }
-            out.status.success()
-        });
+        .is_ok_and(|out| out.status.success());
     if !ok {
         return Err(MODE_ERROR);
     }

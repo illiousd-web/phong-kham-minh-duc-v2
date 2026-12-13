@@ -132,3 +132,20 @@ pub fn sign(root: &Path, request: &Path, dir: &Path, names: &[String]) -> Result
     fingerprint("Máy chủ", leaf.der());
     Ok(())
 }
+
+#[test]
+fn signing_requires_enough_ca_lifetime() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = files::create(&temp.path().join("ca")).unwrap();
+    let mut p = params(vec![], "Test CA", policy::SERVER_DAYS - 1).unwrap();
+    p.name_constraints = Some(policy::constraints());
+    p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    let pair = key().unwrap();
+    let ca = p.self_signed(&pair).unwrap();
+    files::write(&root, "ca.cer", ca.der()).unwrap();
+    files::write(&root, "ca.key", &pair.serialize_der()).unwrap();
+    let output = temp.path().join("server");
+    let err = server(&root, &output, &["clinic.internal".into()]).unwrap_err();
+    assert!(err.contains("CA còn dưới 90 ngày"));
+    assert!(!output.exists());
+}
