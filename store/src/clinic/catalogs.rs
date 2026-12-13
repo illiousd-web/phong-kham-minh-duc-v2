@@ -68,6 +68,10 @@ fn batch_json(items: Vec<Item>) -> Value {
     Value::Array(rows)
 }
 
+// Readers that pin an active catalogue version use the same lock key as imports.
+const CATALOG_WRITE_LOCK: &str = "SELECT pg_advisory_xact_lock(20261212,17)";
+pub(super) const CATALOG_READ_LOCK: &str = "SELECT pg_advisory_xact_lock_shared(20261212,17)";
+
 impl Session<'_> {
     /// Only called by the local CLI. The caller rolls back the enclosing
     /// session (including idle refresh) for validation, no-op and dry runs.
@@ -92,9 +96,7 @@ impl Session<'_> {
         }
         // One local writer at a time, with fresh snapshots after waiting.
         // There is no HTTP write operation for standard catalogs.
-        self.tx
-            .query_one("SELECT pg_advisory_xact_lock(20261212,17)", &[])
-            .await?;
+        self.tx.query_one(CATALOG_WRITE_LOCK, &[]).await?;
         if command == "import-lab" {
             return self.import_lab(source_doc, effective, bytes, dry_run).await;
         }

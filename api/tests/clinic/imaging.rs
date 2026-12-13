@@ -14,7 +14,8 @@ fn upload(order: i64) -> Value {
           "file_name":"anh-gia.png","declared_mime":"image/png"})
 }
 fn draft(v: Value, o: Value, imgs: Value, submit: bool) -> Value {
-    json!({"order_id":1,"template_code":"FAKE_A","fields":{"description":"Mô tả GIẢ","conclusion":"Kết luận GIẢ"},
+    let expected = v.is_null().then_some(1);
+    json!({"order_id":1,"template_code":"FAKE_A","expected_template_id":expected,"fields":{"description":"Mô tả GIẢ","conclusion":"Kết luận GIẢ"},
           "image_ids":imgs,"expected_version_id":v,"expected_official_id":o,"submit":submit})
 }
 fn approve(id: Value) -> Value {
@@ -138,6 +139,100 @@ async fn performed_imaging_only_roles_and_unpaid_workflow() {
         .await;
 }
 
+async fn no_first_save_side_effects(a: &App) {
+    a.check(
+        "SELECT NOT EXISTS (SELECT FROM v2.imaging_reports)
+        AND NOT EXISTS (SELECT FROM v2.imaging_cases)
+        AND NOT EXISTS (SELECT FROM v2.audit_log WHERE action='imaging.save')
+        AND NOT EXISTS (SELECT FROM v2.request_receipts WHERE operation='imaging.save')",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn first_save_rejects_missing_and_null_template_id_without_writes() {
+    let (a, _, _, d, t) = fixture().await;
+    perform(&a, &d, 1).await;
+    let mut body = draft(Value::Null, Value::Null, json!([]), false);
+    body.as_object_mut().unwrap().remove("expected_template_id");
+    for missing in [true, false] {
+        if !missing {
+            body["expected_template_id"] = Value::Null;
+        }
+        let error = a.send(&t, "POST", SAVE, &random(), body.clone(), 400).await;
+        assert_eq!(error["code"], "INVALID_FIELD");
+        assert_eq!(error["field"], "expected_template_id");
+        no_first_save_side_effects(&a).await;
+    }
+}
+
+#[tokio::test]
+async fn first_save_waits_for_import_rejects_old_id_and_pins_the_confirmed_template() {
+    use std::time::Duration;
+    use store::auth::{Permission, Session};
+
+    let (a, manager, _, d, t) = fixture().await;
+    perform(&a, &d, 1).await;
+    let seen = a.get(&t, ORDER).await["templates"][0].clone();
+    let mut db = store::connect(&std::env::var("V2_API_TEST_URL").unwrap())
+        .await
+        .unwrap();
+    let import = Session::begin(&mut db, &manager, Permission::Session)
+        .await
+        .unwrap();
+    let changed = CSV.replace("Mẫu GIẢ A", "Mẫu GIẢ mới");
+    let result = import
+        .load_catalog(
+            "import-imaging",
+            "Nguồn GIẢ",
+            "2026-07-01",
+            changed.as_bytes(),
+            false,
+        )
+        .await
+        .unwrap();
+    let new_id = result["versions"][0].clone();
+    assert_ne!(seen["import_id"], new_id);
+
+    let mut old = draft(Value::Null, Value::Null, json!([]), false);
+    old["expected_template_id"] = seen["import_id"].clone();
+    let router = a.router.clone();
+    let actor = t.clone();
+    let mut saving =
+        tokio::spawn(async move { call(&router, &actor, "POST", SAVE, &random(), old).await });
+    // Observe a real, waiting advisory lock before allowing the importer to commit.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                answer = &mut saving => panic!("save did not wait for the import: {answer:?}"),
+                row = a.db.query_one("SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+                    AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                    AND classid=20261212 AND objid=17 AND objsubid=2
+                    AND mode='ShareLock' AND NOT granted)", &[]) => {
+                    if row.unwrap().get::<_, bool>(0) { break; }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    import.commit().await.unwrap();
+    let (status, error) = saving.await.unwrap();
+    assert_eq!(status, 409);
+    assert_eq!(error["code"], "IMAGING_TEMPLATE_CHANGED");
+    no_first_save_side_effects(&a).await;
+
+    let mut body = draft(Value::Null, Value::Null, json!([]), false);
+    body["expected_template_id"] = new_id;
+    let id = a.post(&t, SAVE, body).await["id"].clone();
+    let detail = a.get(&t, ORDER).await;
+    assert_eq!(detail["pending"]["id"], id);
+    assert_eq!(detail["pending"]["template"], detail["templates"][0]);
+    assert_eq!(detail["pending"]["template"]["name"], "Mẫu GIẢ mới");
+    a.check("SELECT count(*)=1 FROM v2.imaging_reports").await;
+}
+
 #[tokio::test]
 async fn snapshot_and_revised_report_keep_official_until_independent_reapproval() {
     let (a, m, r, d, t) = fixture().await;
@@ -145,8 +240,8 @@ async fn snapshot_and_revised_report_keep_official_until_independent_reapproval(
     perform(&a, &d, 1).await;
     let image = a.post(&d, UPLOAD, upload(1)).await["id"].clone();
     let mut stale = draft(Value::Null, Value::Null, json!([image]), false);
-    stale["expected_template_import_id"] = json!(999999);
-    refused(&a, &t, SAVE, stale, 409, "STALE_VERSION").await;
+    stale["expected_template_id"] = json!(999999);
+    refused(&a, &t, SAVE, stale, 409, "IMAGING_TEMPLATE_CHANGED").await;
     let initial = a
         .post(
             &t,
@@ -343,15 +438,14 @@ async fn designated_performed_service_without_template_needs_import() {
     perform(&a, &d, 1).await;
     let detail = a.get(&t, ORDER).await;
     assert_eq!(detail["templates"], json!([]));
-    refused(
-        &a,
-        &t,
-        SAVE,
-        draft(Value::Null, Value::Null, json!([]), false),
-        409,
-        "IMAGING_TEMPLATE_MISSING",
-    )
-    .await;
+    let current: i64 =
+        a.db.query_one("SELECT max(id) FROM v2.imaging_imports", &[])
+            .await
+            .unwrap()
+            .get(0);
+    let mut body = draft(Value::Null, Value::Null, json!([]), false);
+    body["expected_template_id"] = json!(current);
+    refused(&a, &t, SAVE, body, 409, "IMAGING_TEMPLATE_MISSING").await;
     a.check("SELECT NOT EXISTS(SELECT FROM v2.imaging_reports)")
         .await;
 }

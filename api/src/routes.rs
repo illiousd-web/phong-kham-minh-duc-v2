@@ -602,6 +602,11 @@ fn failure(e: Error) -> Response {
                 code,
                 "Chỉ làm CĐHA trên chỉ định đúng loại và đã thực hiện",
             ),
+            "IMAGING_TEMPLATE_CHANGED" => (
+                StatusCode::CONFLICT,
+                code,
+                "Mẫu CĐHA đã thay đổi. Hãy tải lại để chọn mẫu hiện hành",
+            ),
             "IMAGING_TEMPLATE_MISSING" => (
                 StatusCode::CONFLICT,
                 code,

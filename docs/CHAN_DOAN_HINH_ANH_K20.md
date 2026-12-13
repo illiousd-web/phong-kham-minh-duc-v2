@@ -81,9 +81,18 @@ Dưới `/api/v2/imaging` (HTTPS, lược bỏ phần chung của phiên xác th
   `file_name`. Trả ID ảnh. Tải lặp cùng byte đã làm sạch không tạo ảnh mới.
 - `GET /image?image_id=&purpose=view|download`: audit theo mục đích, chỉ trả
   `data_base64` nếu `integrity=verified`. `integrity=corrupt` không có byte.
-- `POST /reports`: `order_id`, `template_code`, `expected_template_import_id`, `fields`, `image_ids`,
+- `POST /reports`: `order_id`, `template_code`, `expected_template_id`, `fields`, `image_ids`,
   `expected_version_id`, `expected_official_id`, `reason`, `submit`.
-  Máy trạm gửi phiên bản mẫu đã thấy khi tạo nháp để không âm thầm dùng mẫu vừa thay. Sửa nháp tạo phiên bản mới. Bỏ ảnh chỉ thay danh sách trong phiên bản đó,
+  Lần lưu đầu phải gửi `expected_template_id` bằng `import_id` của mẫu đã
+  hiển thị (mẫu được định danh bởi phiên bản nhập, dịch vụ của chỉ định và
+  `template_code`). Thiếu hoặc `null` trả HTTP 400 `INVALID_FIELD`
+  (`field=expected_template_id`); phiên bản không còn hiệu lực trả HTTP 409
+  `IMAGING_TEMPLATE_CHANGED`. Cả hai đều không tạo nháp. Kiểm phiên bản và
+  lưu snapshot trong cùng giao dịch, giữ khóa chia sẻ tới khi commit; CLI
+  nhập danh mục giữ khóa độc quyền tương ứng. Máy trạm không gửi lại tự
+  động, giữ nội dung đang soạn để người dùng sao chép trước khi tải lại.
+  Sửa nháp tạo phiên bản mới từ snapshot cũ, không dùng lại mẫu hiện hành.
+  Bỏ ảnh chỉ thay danh sách trong phiên bản đó,
   ghi audit, không xóa ảnh khỏi phiên bản cũ. Lưu được nháp thiếu mục; gửi
   duyệt cần mục bắt buộc, kết luận có nội dung và ít nhất một ảnh còn nguyên.
 - `POST /approve`: `order_id`, `version_id`; chỉ bản mới nhất đã gửi

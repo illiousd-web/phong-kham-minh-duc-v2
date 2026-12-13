@@ -19,6 +19,8 @@ public sealed class ImagingError(string message) : Exception(message)
         ImagingError input => input.Message,
         ClinicProblem { Problem.Code: "IMAGING_SELF_APPROVAL" } => "Cần một bác sĩ không tham gia soạn bản này duyệt.",
         ClinicProblem { Problem.Code: "IMAGING_NOT_ELIGIBLE" } => "Chỉ nhận chỉ định chẩn đoán hình ảnh đã thực hiện.",
+        ClinicProblem { Problem.Code: "IMAGING_TEMPLATE_CHANGED" } =>
+            "Mẫu CĐHA đã thay đổi. Nội dung đang soạn chưa được lưu. Sao chép nội dung cần giữ trước khi tải lại chỉ định.",
         ClinicProblem { Problem.Code: "IMAGING_TEMPLATE_MISSING" } => "Chưa có mẫu phù hợp. Liên hệ người quản lý danh mục.",
         ClinicProblem { Problem.Code: "IMAGING_INVALID_IMAGE" } => "Ảnh không hợp lệ. Chọn tệp JPEG hoặc PNG nguyên vẹn, đúng đuôi.",
         ClinicProblem { Problem.Code: "IMAGING_IMAGE_LIMIT" } or ClinicProblem { Status: 413 } =>
@@ -155,7 +157,7 @@ public sealed class ImagingDesk(ClinicApi api, Func<string, string, string, Task
         var body = new
         {
             order_id = detail.Id, template_code = draft.Template.Code,
-            expected_template_import_id = detail.Latest is null ? draft.Template.ImportId : null,
+            expected_template_id = detail.Latest is null ? draft.Template.ImportId : null,
             fields = new Dictionary<string, string>(draft.Fields), image_ids = draft.ImageIds.ToArray(),
             expected_version_id = detail.Latest?.Id, expected_official_id = detail.Official?.Id, reason, submit
         };

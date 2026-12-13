@@ -106,7 +106,7 @@ internal static class K20Cases
             server.Body.GetProperty("image_ids").GetArrayLength() == 0 && !server.Body.GetProperty("submit").GetBoolean() &&
             server.Body.GetProperty("fields").GetProperty("first").GetString() == "GIẢ" &&
             server.Body.GetProperty("template_code").GetString() == "FAKE" &&
-            server.Body.GetProperty("expected_template_import_id").GetInt64() == 51, "partial draft pins seen import");
+            server.Body.GetProperty("expected_template_id").GetInt64() == 51, "partial draft pins seen import");
     }
 
     private static async Task Submit()
@@ -151,7 +151,7 @@ internal static class K20Cases
         await desk.SaveAsync(draft, true, default);
         Check(server.Body.GetProperty("expected_version_id").GetInt64() == 35 &&
             !server.Body.TryGetProperty("expected_official_id", out _) &&
-            !server.Body.TryGetProperty("expected_template_import_id", out _) &&
+            !server.Body.TryGetProperty("expected_template_id", out _) &&
             server.Body.GetProperty("image_ids").GetArrayLength() == 1 &&
             server.Body.GetProperty("image_ids")[0].GetString() == B && info.Pending.ImageIds.Single() == A,
             "detach did not mutate old version");
@@ -206,6 +206,7 @@ internal static class K20Cases
             var desk = await server.Open("doctor");
             var info = await Select(desk);
             var draft = desk.Edit(info.Templates.Single());
+            draft.Fields["conclusion"] = "Nội dung GIẢ đang soạn";
             Task<long?> Send() => desk.SaveAsync(draft, false, default);
             Check(await Send() is null && !desk.NeedsReload && server.Writes == 0, "cancel");
             server.Block = new();
@@ -213,8 +214,19 @@ internal static class K20Cases
             var sending = Send();
             await Reject<ImagingError>(Send);
             server.Block.SetResult(true);
-            if (fail == 409) await Reject<ClinicProblem>(() => sending);
+            if (fail == 409)
+            {
+                try { await sending; throw new InvalidOperationException("Expected a template conflict"); }
+                catch (ClinicProblem e)
+                {
+                    Check(e.Problem?.Code == "IMAGING_TEMPLATE_CHANGED" &&
+                        ImagingError.Explain(e).Contains("Mẫu CĐHA đã thay đổi") &&
+                        ImagingError.Explain(e).Contains("tải lại"), "specific template conflict with reload guidance");
+                }
+            }
             else await Reject<HttpRequestException>(() => sending);
+            Check(draft.Fields["conclusion"] == "Nội dung GIẢ đang soạn" &&
+                server.Body.GetProperty("expected_template_id").GetInt64() == 51, "keep draft and never switch IDs");
             await Reject<ImagingError>(Send);
             Check(desk.NeedsReload && server.Writes == 1, "no replay");
         }
@@ -322,7 +334,7 @@ internal static class K20Cases
             Writes++;
             using var doc = JsonDocument.Parse(await req.Content!.ReadAsByteArrayAsync(ct));
             Body = doc.RootElement.Clone();
-            if (Fail == 409) return Reply(new { code = "STALE_VERSION" }, 409);
+            if (Fail == 409) return Reply(new { code = "IMAGING_TEMPLATE_CHANGED" }, 409);
             if (Fail == 503) throw new HttpRequestException();
             if (Last == "imaging/images") return Reply(new { id = A });
             return Reply(new { id = Last == "imaging/approve" ? 35 : 45 });

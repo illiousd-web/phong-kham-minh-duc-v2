@@ -41,7 +41,7 @@ pub struct Inspection {
 pub struct Report {
     order_id: i64,
     template_code: Option<String>,
-    expected_template_import_id: Option<i64>,
+    expected_template_id: Option<i64>,
     fields: BTreeMap<String, String>,
     image_ids: Vec<String>,
     expected_version_id: Option<i64>,
@@ -246,35 +246,51 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn lock_imaging(&self, id: i64, create: bool) -> Result<tokio_postgres::Row> {
-        let row = self.tx.query_opt(
+    async fn lock_performed_order(&self, id: i64) -> Result<tokio_postgres::Row> {
+        self.tx.query_opt(
             "SELECT o.code,o.visit_id FROM v2.cls_orders o JOIN v2.cls_performed f ON f.order_id=o.id
              WHERE o.id=$1 FOR UPDATE OF o",&[&id]).await?
-             .ok_or(error("IMAGING_NOT_ELIGIBLE"))?;
+             .ok_or(error("IMAGING_NOT_ELIGIBLE"))
+    }
+
+    async fn ensure_imaging_case(
+        &self,
+        id: i64,
+        service: &str,
+        create: bool,
+        import_id: Option<i64>,
+    ) -> Result<()> {
         if self
             .tx
             .query_opt("SELECT 1 FROM v2.imaging_cases WHERE order_id=$1", &[&id])
             .await?
-            .is_none()
+            .is_some()
         {
-            let service: &str = row.get(0);
-            if !create
-                || self
-                    .tx
-                    .execute(
-                        &format!(
-                            "INSERT INTO v2.imaging_cases(order_id,import_id,service_code)
-                 SELECT $1,s.import_id,s.service_code FROM v2.imaging_services s
-                   WHERE s.service_code=$2 AND s.import_id={CURRENT}"
-                        ),
-                        &[&id, &service],
-                    )
-                    .await?
-                    != 1
-            {
-                return Err(error("IMAGING_NOT_ELIGIBLE"));
-            }
+            return Ok(());
         }
+        if !create
+            || self
+                .tx
+                .execute(
+                    &format!(
+                        "INSERT INTO v2.imaging_cases(order_id,import_id,service_code)
+                         SELECT $1,s.import_id,s.service_code FROM v2.imaging_services s
+                         WHERE s.service_code=$2 AND s.import_id=COALESCE($3,{CURRENT})"
+                    ),
+                    &[&id, &service, &import_id],
+                )
+                .await?
+                != 1
+        {
+            return Err(error("IMAGING_NOT_ELIGIBLE"));
+        }
+        Ok(())
+    }
+
+    async fn lock_imaging(&self, id: i64, create: bool) -> Result<tokio_postgres::Row> {
+        let row = self.lock_performed_order(id).await?;
+        self.ensure_imaging_case(id, row.get(0), create, None)
+            .await?;
         Ok(row)
     }
 
@@ -368,7 +384,7 @@ impl Session<'_> {
     }
 
     async fn imaging_save(&self, input: Report) -> Result<Value> {
-        let order = self.lock_imaging(input.order_id, true).await?;
+        let order = self.lock_performed_order(input.order_id).await?;
         let visit: i64 = order.get(1);
         let latest = self.tx.query_opt(
             "SELECT r.id,r.template,r.reason,a.version_id IS NOT NULL,
@@ -398,24 +414,44 @@ impl Session<'_> {
         }
         let template: Value = match &latest {
             Some(r) => {
-                let t:Value=r.get(1);
-                if input.template_code.as_deref().is_some_and(|s| t["code"].as_str()!=Some(s)) {
+                let t: Value = r.get(1);
+                if input
+                    .template_code
+                    .as_deref()
+                    .is_some_and(|s| t["code"].as_str() != Some(s))
+                {
                     return Err(Error::Field("template_code"));
                 }
                 t
             }
-            None => self.tx.query_opt(&format!(
-                "SELECT jsonb_build_object('code',code,'name',name,'sections',sections,'import_id',import_id)
-                 FROM v2.imaging_templates WHERE import_id={CURRENT} AND service_code=$1 AND code=$2"),
-                &[&order.get::<_,&str>(0),&input.template_code]).await?
-                .ok_or(error("IMAGING_TEMPLATE_MISSING"))?.get(0),
+            None => {
+                let expected = input
+                    .expected_template_id
+                    .ok_or(Error::Field("expected_template_id"))?;
+                // The importer takes the exclusive side of this transaction lock.
+                // Read CURRENT in a fresh statement after waiting, then hold the
+                // shared lock until the snapshot and report commit together.
+                self.tx
+                    .query_one(super::catalogs::CATALOG_READ_LOCK, &[])
+                    .await?;
+                let active: Option<i64> = self
+                    .tx
+                    .query_one(&format!("SELECT {CURRENT}"), &[])
+                    .await?
+                    .get(0);
+                if active != Some(expected) {
+                    return Err(error("IMAGING_TEMPLATE_CHANGED"));
+                }
+                let service: &str = order.get(0);
+                self.ensure_imaging_case(input.order_id, service, true, Some(expected))
+                    .await?;
+                self.tx.query_opt(
+                    "SELECT jsonb_build_object('code',code,'name',name,'sections',sections,'import_id',import_id)
+                     FROM v2.imaging_templates WHERE import_id=$1 AND service_code=$2 AND code=$3",
+                    &[&expected, &service, &input.template_code],
+                ).await?.ok_or(error("IMAGING_TEMPLATE_MISSING"))?.get(0)
+            }
         };
-        if input
-            .expected_template_import_id
-            .is_some_and(|v| template["import_id"].as_i64() != Some(v))
-        {
-            return Err(Error::Stale);
-        }
         check_fields(&template, &input.fields, input.submit)?;
         self.selected(input.order_id, &input.image_ids, input.submit)
             .await?;
