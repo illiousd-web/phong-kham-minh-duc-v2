@@ -716,8 +716,17 @@ mod prescriptions;
 #[path = "clinic/billing.rs"]
 mod billing;
 
+#[path = "clinic/administrative.rs"]
+mod administrative;
+
 #[path = "clinic/inventory.rs"]
 mod inventory;
 
+#[path = "clinic/catalogs.rs"]
+mod catalogs;
+
 #[path = "clinic/drug_sales.rs"]
 mod drug_sales;
+
+#[path = "clinic/practitioner.rs"]
+mod practitioner;

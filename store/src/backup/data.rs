@@ -186,8 +186,24 @@ const TABLES: &[Table] = &[
         "!id:int8 day:date original_day:date source:text record_id:int8 amount:int8 reason:text actor_id:int8 created_at:timestamptz",
     ),
     Table(
+        "catalog_imports",
+        "!id:int8 kind:text document_number:text document_date:date source:text version:text fingerprint:text imported_by:int8 created_at:timestamptz row_count:int4 applied:bool",
+    ),
+    Table(
+        "standard_catalog",
+        "kind:text code:text name:text parent_code:text aliases:text official_code:text active:bool details:jsonb search_key:text import_id:int8 parent_kind:text",
+    ),
+    Table(
+        "practitioner_profiles",
+        "user_id:int8 version:int8 print_name:text professional_title:text license_number:text scopes:_text actor_id:int8 recorded_at:timestamptz",
+    ),
+    Table(
+        "patient_administrative",
+        "patient_id:int8 version:int8 sex:text document_type:text document_number:text ethnicity_code:text ethnicity:text province_code:text province:text commune_code:text commune:text official_commune_code:text occupation_code:text occupation:text workplace:text address_detail:text *ethnicity_kind:text *province_kind:text *commune_kind:text *occupation_kind:text",
+    ),
+    Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 administrative_fields:_text",
     ),
     // Install closed-day fences last: old receipts, completion events and
     // adjustments load with their original timestamps and guards enabled.

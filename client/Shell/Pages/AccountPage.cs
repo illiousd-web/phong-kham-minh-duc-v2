@@ -10,6 +10,7 @@ namespace MinhDuc.Shell.Pages;
 internal sealed class AccountPage : UserControl, IDisposable
 {
     private enum Operation { Create, Roles, Reset, Own }
+    private readonly ClinicApi api;
     private readonly AccountManager accounts;
     private readonly DialogGate dialogs;
     private readonly CancellationTokenSource lifetime;
@@ -30,6 +31,7 @@ internal sealed class AccountPage : UserControl, IDisposable
     private readonly PasswordBox current = Secret("Mật khẩu hiện tại");
     private readonly PasswordBox password = Secret("Mật khẩu mới");
     private readonly PasswordBox repeat = Secret("Nhập lại mật khẩu");
+    private readonly Button practitioner = new() { Content = "Hồ sơ người hành nghề" };
     private readonly Button roles = new() { Content = "Đổi vai trò" };
     private readonly Button lockToggle = new() { Content = "Khóa tài khoản" };
     private readonly Button reset = new() { Content = "Đặt lại mật khẩu" };
@@ -43,6 +45,7 @@ internal sealed class AccountPage : UserControl, IDisposable
     internal AccountPage(ClinicApi api, DialogGate dialogs, bool own, CancellationToken workspace,
         Action<string> returnToLogin)
     {
+        this.api = api;
         accounts = new AccountManager(api);
         this.dialogs = dialogs;
         this.own = own;
@@ -101,6 +104,8 @@ internal sealed class AccountPage : UserControl, IDisposable
         rowActions.Children.Add(roles);
         rowActions.Children.Add(lockToggle);
         rowActions.Children.Add(reset);
+        practitioner.Click += async (_, _) => await PractitionerAsync();
+        rowActions.Children.Add(practitioner);
         directory.Children.Add(rowActions);
         directory.Children.Add(Label("Chọn tài khoản để thao tác. Máy chủ quyết định quyền thực tế."));
         UpdateButtons();
@@ -157,8 +162,25 @@ internal sealed class AccountPage : UserControl, IDisposable
     {
         var item = Selected;
         add.IsEnabled = accounts.Loaded;
-        roles.IsEnabled = lockToggle.IsEnabled = reset.IsEnabled = accounts.Loaded && item is not null;
+        practitioner.IsEnabled = roles.IsEnabled = lockToggle.IsEnabled = reset.IsEnabled = accounts.Loaded && item is not null;
         lockToggle.Content = item?.Locked == true ? "Mở khóa tài khoản" : "Khóa tài khoản";
+    }
+
+    private async Task PractitionerAsync()
+    {
+        if (Selected is not Account targetAccount || XamlRoot is null || !EnterWork()) return;
+        try
+        {
+            CloseForm();
+            status.IsOpen = false;
+            if (await ProfileDialog.PractitionerAsync(api, dialogs, XamlRoot, targetAccount, scope) && Active)
+                Report("Đã lưu hồ sơ người hành nghề. Quyền tài khoản không đổi.", InfoBarSeverity.Success);
+        }
+        catch (Exception error) when (PageErrors.Expected(error))
+        {
+            if (Active) Report(PageErrors.Text(error), InfoBarSeverity.Error);
+        }
+        finally { EndWork(); }
     }
 
     private async Task Reload()

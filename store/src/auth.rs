@@ -9,8 +9,14 @@ use tokio_postgres::{Client, Transaction, error::SqlState};
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
+    Catalog {
+        code: &'static str,
+        field: &'static str,
+        line: Option<usize>,
+    },
     Invalid,
     Field(&'static str),
+    AdministrativeField(&'static str),
     SettlementClosed,
     SettlementNotEnded,
     SettlementCheck,
@@ -277,6 +283,7 @@ pub struct User {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Permission {
+    CatalogRead,
     Session,
     Admin,
     Debt,
@@ -289,6 +296,7 @@ pub enum Permission {
     BillRead,
     BillManage,
     ClinicRead,
+    AdministrativeRead,
     ReadQueue,
     Reception,
     Clinical,
@@ -301,6 +309,7 @@ impl Permission {
     pub fn allows(self, roles: &[String]) -> bool {
         let has = |r: &str| roles.iter().any(|s| s == r);
         match self {
+            Self::CatalogRead => has("admin") || has("reception") || has("doctor") || has("lab"),
             Self::StockAvailable => {
                 has("reception") || has("doctor") || Self::StockRead.allows(roles)
             }
@@ -309,6 +318,7 @@ impl Permission {
             Self::StockApprove => has("manager"),
             Self::ReadQueue => Self::ClinicRead.allows(roles) || has("manager"),
             Self::ClinicRead => has("reception") || has("doctor") || has("nurse"),
+            Self::AdministrativeRead => has("reception") || has("doctor"),
             Self::Reception => has("reception"),
             Self::Clinical => has("doctor") || has("nurse"),
             Self::CancelVisit => has("reception") || has("doctor") || has("manager"),
@@ -414,6 +424,7 @@ impl<'a> Session<'a> {
                     | Permission::StockWrite
                     | Permission::StockApprove => "stock.denied",
                     Permission::Admin => "admin.denied",
+                    Permission::CatalogRead => "catalog.denied",
                     Permission::Debt => "debt.denied",
                     Permission::Discount => "discount.denied",
                     Permission::PriceRead | Permission::BillRead | Permission::BillManage => {
@@ -421,6 +432,7 @@ impl<'a> Session<'a> {
                     }
                     Permission::Session => "session.denied",
                     Permission::ClinicRead | Permission::ReadQueue => "clinic.denied",
+                    Permission::AdministrativeRead => "administrative.denied",
                     Permission::Reception => "reception.denied",
                     Permission::Clinical => "allergy.denied",
                     Permission::CancelVisit => "cancel.denied",

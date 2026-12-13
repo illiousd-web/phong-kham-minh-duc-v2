@@ -4,6 +4,7 @@ pub mod auth;
 pub mod backup;
 pub mod clinic;
 mod local;
+pub mod practitioner;
 pub mod transfer;
 
 const STEPS: &[&str] = &[
@@ -22,6 +23,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/013.sql"),
     include_str!("../migrations/014.sql"),
     include_str!("../migrations/015.sql"),
+    include_str!("../migrations/016.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {

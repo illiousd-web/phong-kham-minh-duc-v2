@@ -5,7 +5,7 @@ use duplicates::Target;
 use time::Date;
 use tokio_postgres::Row;
 
-fn summary(row: &Row) -> Value {
+pub(super) fn summary(row: &Row) -> Value {
     json!({"id":row.get::<_,i64>("id"), "code":row.get::<_,&str>("code"),
         "full_name":row.get::<_,&str>("full_name"),
         "birth_date":row.get::<_,Option<Date>>("birth_date").map(|d|d.to_string()),

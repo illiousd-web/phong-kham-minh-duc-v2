@@ -1,5 +1,7 @@
 //! Clinical operations run inside the authenticated session transaction.
+pub mod administrative;
 pub mod billing;
+pub mod catalogs;
 mod drugs;
 pub mod exam;
 mod patients;

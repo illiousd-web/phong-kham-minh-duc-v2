@@ -52,6 +52,27 @@ public sealed partial class ReceptionPage : UserControl
         if (data.Items.Length == 0) Message("Không tìm thấy hồ sơ phù hợp.", InfoBarSeverity.Informational);
     }
 
+    private async void DocumentClicked(object sender, RoutedEventArgs args) => await RunAsync(async () =>
+    {
+        if (XamlRoot is null) return;
+        var patient = await ProfileDialog.FindDocumentAsync(api, dialogs, XamlRoot, scope);
+        if (patient is null || scope.IsCancellationRequested) return;
+        suppressSelection = true;
+        Results.SelectedIndex = -1;
+        suppressSelection = false;
+        await SelectAsync(patient);
+    });
+
+    private async void AdministrativeClicked(object sender, RoutedEventArgs args) => await RunAsync(async () =>
+    {
+        if (selected is not Patient patient) return;
+        var saved = await ProfileDialog.PatientAsync(api, dialogs, this, patient, scope);
+        if (saved is null) return;
+        if (saved.Warnings.Length > 0)
+            Message("Đã lưu. Giấy tờ có thể trùng hồ sơ khác. Kiểm tra lại trước khi tiếp đón.", InfoBarSeverity.Warning);
+        else Message("Đã lưu hồ sơ hành chính.", InfoBarSeverity.Success);
+    });
+
     private async void PatientSelected(object sender, SelectionChangedEventArgs args)
     {
         if (suppressSelection || busy || Results.SelectedItem is not ListViewItem { Tag: Patient item }) return;
@@ -159,6 +180,8 @@ public sealed partial class ReceptionPage : UserControl
     private void UpdateControls()
     {
         Query.IsEnabled = SearchButton.IsEnabled = Results.IsEnabled = !busy && !workflow.Admitting && !workflow.Creating;
+        DocumentButton.IsEnabled = SearchButton.IsEnabled;
+        AdministrativeButton.IsEnabled = SearchButton.IsEnabled && selected is not null;
         MoreButton.IsEnabled = SearchButton.IsEnabled && next is not null;
         FullName.IsEnabled = BirthDate.IsEnabled = Phone.IsEnabled = !busy && !workflow.Admitting && !workflow.Creating;
         CreateButton.IsEnabled = !busy && !workflow.Admitting;

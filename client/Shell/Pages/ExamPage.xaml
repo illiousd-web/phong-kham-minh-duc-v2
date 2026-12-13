@@ -12,13 +12,21 @@
         <Border x:Name="ExamHeader" Visibility="Collapsed" Grid.Row="0" Padding="14,8"
                 CornerRadius="{StaticResource ClinicCardRadius}" Background="{StaticResource ClinicWhite}"
                 BorderBrush="{StaticResource ClinicLine}" BorderThickness="1">
-            <StackPanel Spacing="4">
-                <TextBlock x:Name="PatientName" FontSize="{StaticResource ClinicSectionSize}" FontWeight="SemiBold"
-                           TextWrapping="Wrap" AutomationProperties.HeadingLevel="Level2" />
-                <TextBlock x:Name="VisitHeader" TextWrapping="Wrap" Foreground="{StaticResource ClinicLabel}" />
-                <TextBlock x:Name="ExamTime" TextWrapping="Wrap" Foreground="{StaticResource ClinicQuiet}"
-                           FontSize="{StaticResource ClinicSmallSize}" />
-            </StackPanel>
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="4">
+                    <TextBlock x:Name="PatientName" FontSize="{StaticResource ClinicSectionSize}" FontWeight="SemiBold"
+                               TextWrapping="Wrap" AutomationProperties.HeadingLevel="Level2" />
+                    <TextBlock x:Name="VisitHeader" TextWrapping="Wrap" Foreground="{StaticResource ClinicLabel}" />
+                    <TextBlock x:Name="ExamTime" TextWrapping="Wrap" Foreground="{StaticResource ClinicQuiet}"
+                               FontSize="{StaticResource ClinicSmallSize}" />
+                </StackPanel>
+                <Button x:Name="ProfileButton" Grid.Column="1" Content="Hồ sơ hành chính"
+                        VerticalAlignment="Center" Click="ProfileClicked" />
+            </Grid>
         </Border>
         <!-- This sibling of ExamScroll never scrolls out with the form. -->
         <Border x:Name="AllergyBanner" Grid.Row="1" Visibility="Collapsed" Padding="12,7"

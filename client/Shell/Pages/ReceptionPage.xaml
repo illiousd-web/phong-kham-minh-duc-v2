@@ -16,6 +16,7 @@
                             <Button x:Name="SearchButton" Content="Tìm bệnh nhân" Click="SearchClicked" />
                             <Button x:Name="MoreButton" Content="Trang tiếp" Click="MoreClicked" IsEnabled="False"/>
                         </StackPanel>
+                        <Button x:Name="DocumentButton" Content="Tìm theo số giấy tờ" Click="DocumentClicked" />
                         <ListView x:Name="Results" Height="270" SelectionMode="Single" SelectionChanged="PatientSelected"
                                   AutomationProperties.Name="Kết quả tìm bệnh nhân" />
                     </StackPanel>
@@ -27,6 +28,7 @@
                             <TextBlock Text="Hồ sơ đang chọn" FontSize="{StaticResource ClinicSectionSize}" FontWeight="SemiBold"/>
                             <TextBlock x:Name="SelectedPatient" Text="Chưa chọn bệnh nhân." TextWrapping="Wrap" />
                             <ContentControl x:Name="PatientAllergy" HorizontalContentAlignment="Left" />
+                            <Button x:Name="AdministrativeButton" Content="Hồ sơ hành chính" Click="AdministrativeClicked" IsEnabled="False" />
                             <Button x:Name="AdmitButton" Content="Đưa vào hàng chờ" Click="AdmitClicked" IsEnabled="False"
                                     Background="{StaticResource ClinicAccent}" Foreground="{StaticResource ClinicWhite}" />
                         </StackPanel>
