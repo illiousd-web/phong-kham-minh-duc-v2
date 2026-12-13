@@ -12,6 +12,14 @@ pub enum Error {
     Invalid,
     Field(&'static str),
     ExamLocked,
+    BillReason,
+    BillTransaction,
+    BillAmount,
+    BillFullAmount,
+    BillService,
+    BillLocked,
+    BillCheck,
+    BillPrintReplay,
     MissingRecord,
     Stale,
     ActiveVisit(serde_json::Value),
@@ -249,6 +257,9 @@ pub enum Permission {
     Admin,
     Debt,
     Discount,
+    PriceRead,
+    BillRead,
+    BillManage,
     ClinicRead,
     ReadQueue,
     Reception,
@@ -273,7 +284,9 @@ impl Permission {
             Self::Session => true,
             Self::Admin => has("admin"),
             Self::Debt => !has("reception") && (has("cashier") || has("manager")),
-            Self::Discount => has("manager"),
+            Self::Discount | Self::BillManage => has("manager"),
+            Self::PriceRead => has("doctor") || Self::BillRead.allows(roles),
+            Self::BillRead => has("reception") || has("manager"),
         }
     }
 }
@@ -312,7 +325,11 @@ impl<'a> Session<'a> {
         // or for the receiving doctor's lock during a handoff.
         if matches!(
             permission,
-            Permission::Reception | Permission::TransferVisit
+            Permission::Reception
+                | Permission::TransferVisit
+                | Permission::BillManage
+                | Permission::BillRead
+                | Permission::PriceRead
         ) {
             tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .await?;
@@ -359,6 +376,9 @@ impl<'a> Session<'a> {
                     Permission::Admin => "admin.denied",
                     Permission::Debt => "debt.denied",
                     Permission::Discount => "discount.denied",
+                    Permission::PriceRead | Permission::BillRead | Permission::BillManage => {
+                        "billing.denied"
+                    }
                     Permission::Session => "session.denied",
                     Permission::ClinicRead | Permission::ReadQueue => "clinic.denied",
                     Permission::Reception => "reception.denied",

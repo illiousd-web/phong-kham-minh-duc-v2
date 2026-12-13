@@ -80,7 +80,7 @@
                            Foreground="{StaticResource ClinicStatusInk}" FontSize="{StaticResource ClinicStatusSize}"
                            AutomationProperties.LiveSetting="Polite" />
             </StackPanel>
-            <TextBlock Text="Minh Đức UI  ·  K11" HorizontalAlignment="Right" VerticalAlignment="Center"
+            <TextBlock Text="Minh Đức UI  ·  K13" HorizontalAlignment="Right" VerticalAlignment="Center"
                        Foreground="{StaticResource ClinicStatusInk}" FontSize="{StaticResource ClinicStatusSize}" />
         </Grid>
     </Grid>

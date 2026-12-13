@@ -1,4 +1,5 @@
 //! Clinical operations run inside the authenticated session transaction.
+pub mod billing;
 mod drugs;
 pub mod exam;
 mod patients;
@@ -52,6 +53,8 @@ pub struct Assessment {
 
 #[derive(Serialize)]
 pub enum Creation {
+    Prices(billing::PriceBook),
+    Bill(billing::Command),
     Finish(exam::Finish),
     Correct(exam::Correction),
     Patient(Patient),
@@ -99,7 +102,9 @@ impl Session<'_> {
     }
 
     pub async fn create_record(&self, key: &str, command: Creation) -> Result<Value> {
-        let (op, permission) = match command {
+        let (op, permission) = match &command {
+            Creation::Prices(_) => ("billing.prices", Permission::BillManage),
+            Creation::Bill(c) => c.action.policy(),
             Creation::Finish(_) => ("exam.finish", Permission::Examine),
             Creation::Correct(_) => ("exam.correct", Permission::Examine),
             Creation::Patient(_) => ("patients", Permission::Reception),
@@ -130,9 +135,15 @@ impl Session<'_> {
         {
             mac.verify_slice(row.get(0))
                 .map_err(|_| Error::KeyConflict)?;
+            // Never release another unmarked original, even on an exact replay.
+            if op == "billing.print" {
+                return Err(Error::BillPrintReplay);
+            }
             return Ok(row.get(1));
         }
         let receipt = match command {
+            Creation::Prices(p) => self.publish_prices(p).await?,
+            Creation::Bill(c) => self.change_bill(c).await?,
             Creation::Finish(f) => self.finish(f).await?,
             Creation::Correct(c) => self.correct(c).await?,
             Creation::Patient(p) => self.new_patient(p, &key_hash).await?,
@@ -141,11 +152,18 @@ impl Session<'_> {
             Creation::Enqueue { visit_id, version } => self.enqueue(visit_id, version).await?,
         };
         let digest = mac.finalize().into_bytes();
+        // Do not duplicate the printed patient snapshot or transfer reference
+        // into the idempotency table. Print replays are rejected above.
+        let saved = if op == "billing.print" {
+            json!({"visit_id":receipt["visit_id"],"print_count":receipt["print_count"]})
+        } else {
+            receipt.clone()
+        };
         self.tx
             .execute(
                 "INSERT INTO v2.request_receipts(actor_id,operation,key_hash,payload_mac,receipt)
              VALUES ($1,$2,$3,$4,$5)",
-                &[&self.user.id, &op, &&key_hash[..], &&digest[..], &receipt],
+                &[&self.user.id, &op, &&key_hash[..], &&digest[..], &saved],
             )
             .await?;
         Ok(receipt)

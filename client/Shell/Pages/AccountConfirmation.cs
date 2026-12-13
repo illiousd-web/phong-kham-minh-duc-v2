@@ -15,7 +15,13 @@ internal static class AccountConfirmation
     {
         if (root is null || scope.IsCancellationRequested) return false;
         var content = new StackPanel { Spacing = 16 };
-        content.Children.Add(new TextBlock { Text = details, TextWrapping = TextWrapping.Wrap });
+        // K11/K13: make long lists scrollable without pushing the safe button off screen.
+        var scroll = new ScrollViewer
+        {
+            Content = new TextBlock { Text = details, TextWrapping = TextWrapping.Wrap },
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 290, IsTabStop = false
+        };
+        content.Children.Add(scroll);
         var dialog = new ContentDialog
         {
             XamlRoot = root, Title = title, Content = content,
@@ -35,6 +41,7 @@ internal static class AccountConfirmation
                 var safe = FindBackButton(dialog);
                 if (safe is null || (!ReferenceEquals(FocusManager.GetFocusedElement(root), safe) &&
                     !safe.Focus(FocusState.Programmatic))) return;
+                scroll.IsTabStop = true;
                 execute.IsEnabled = execute.IsTabStop = true;
             });
             execute.Click += (_, _) =>

@@ -712,3 +712,6 @@ mod visit_permissions;
 
 #[path = "clinic/prescriptions.rs"]
 mod prescriptions;
+
+#[path = "clinic/billing.rs"]
+mod billing;

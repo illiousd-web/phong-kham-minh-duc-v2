@@ -47,8 +47,13 @@ enum Endpoint {
     Drugs,
     PrescriptionRead,
     PrescriptionSave,
+    Prices,
+    PublishPrices,
+    Bills,
+    Billing(Action),
 }
 use Endpoint::*;
+use store::clinic::billing::{Action, Command};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Access {
@@ -66,6 +71,13 @@ impl Endpoint {
             List | Create | Edit | Lock | Unlock | Roles | Reset => Access::Required(Admin),
             DebtRead | DebtWrite => Access::Required(Debt),
             ApproveDiscount => Access::Required(Discount),
+            Prices => Access::Required(PriceRead),
+            Bills => Access::Required(BillRead),
+            PublishPrices
+            | Billing(Action::Discount | Action::Refund | Action::Cancel | Action::NoCharge) => {
+                Access::Required(BillManage)
+            }
+            Billing(Action::Select | Action::Pay | Action::Print) => Access::Required(Reception),
             PatientRead | PatientSearch | VisitRead => Access::Required(ClinicRead),
             QueueRead => Access::Required(ReadQueue),
             VisitCancel => Access::Required(CancelVisit),
@@ -112,6 +124,36 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::GET, "queue", QueueRead),
     (MethodFilter::POST, "queue", QueueEnter),
     (MethodFilter::PATCH, "queue", QueueProgress),
+    (MethodFilter::GET, "billing/prices", Prices),
+    (MethodFilter::POST, "billing/prices", PublishPrices),
+    (MethodFilter::GET, "billing", Bills),
+    (
+        MethodFilter::POST,
+        "billing/select",
+        Billing(Action::Select),
+    ),
+    (MethodFilter::POST, "billing/pay", Billing(Action::Pay)),
+    (
+        MethodFilter::POST,
+        "billing/discount",
+        Billing(Action::Discount),
+    ),
+    (
+        MethodFilter::POST,
+        "billing/cancel",
+        Billing(Action::Cancel),
+    ),
+    (
+        MethodFilter::POST,
+        "billing/refund",
+        Billing(Action::Refund),
+    ),
+    (
+        MethodFilter::POST,
+        "billing/no-charge",
+        Billing(Action::NoCharge),
+    ),
+    (MethodFilter::POST, "billing/print", Billing(Action::Print)),
     (MethodFilter::GET, "debts", DebtRead),
     (MethodFilter::POST, "debts", DebtWrite),
     (MethodFilter::POST, "discounts/approve", ApproveDiscount),
@@ -136,6 +178,9 @@ pub(super) async fn require_declaration(req: Request, next: Next) -> Response {
 pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
     let mut router = Router::new();
     for &(method, path, op) in ROUTES {
+        // At most 30 service names of 80 Unicode characters; JSON serializers
+        // can escape a non-BMP character as two six-byte surrogate sequences.
+        let max_bytes = if op == PublishPrices { 32 * 1024 } else { 8192 };
         router = router.route(
             &format!("/api/v2/{path}"),
             on(
@@ -153,10 +198,10 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
                         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
                     response
                 },
-            ),
+            ).layer(DefaultBodyLimit::max(max_bytes)),
         );
     }
-    router.layer(DefaultBodyLimit::max(8192))
+    router
 }
 
 fn failure(e: Error) -> Response {
@@ -166,6 +211,46 @@ fn failure(e: Error) -> Response {
             StatusCode::BAD_REQUEST,
             "INVALID_FIELD",
             "Giá trị trường không hợp lệ hoặc còn thiếu",
+        ),
+        BillReason => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "BILL_REASON_REQUIRED",
+            "Cần nhập lý do từ 1 đến 500 ký tự",
+        ),
+        BillTransaction => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "BILL_TRANSACTION_REQUIRED",
+            "Chuyển khoản phải có mã giao dịch từ 1 đến 100 ký tự; tiền mặt không có mã",
+        ),
+        BillAmount => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "BILL_AMOUNT_INVALID",
+            "Số tiền không hợp lệ, vượt giới hạn hoặc vượt số được phép",
+        ),
+        BillFullAmount => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "BILL_FULL_AMOUNT_REQUIRED",
+            "Phải thu đủ một lần đúng số tiền sau giảm giá",
+        ),
+        BillService => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "BILL_SERVICE_INVALID",
+            "Kiểm tra danh sách, mã và tên dịch vụ, không chọn trùng",
+        ),
+        BillLocked => (
+            StatusCode::CONFLICT,
+            "BILL_LOCKED",
+            "Không thể thao tác ở trạng thái hiện tại. Hãy tải lại để kiểm tra phiếu",
+        ),
+        BillCheck => (
+            StatusCode::CONFLICT,
+            "BILL_CHECK_REQUIRED",
+            "Số liệu chưa xác định. Cần kiểm tra phiếu trước khi thao tác",
+        ),
+        BillPrintReplay => (
+            StatusCode::CONFLICT,
+            "BILL_PRINT_REPLAY",
+            "Lần in này đã được cấp. Hãy tải lại và chọn in lại nếu cần",
         ),
         ExamLocked => (
             StatusCode::CONFLICT,
@@ -311,6 +396,9 @@ fn failure(e: Error) -> Response {
     };
     let mut body = json!({"code":code,"status":status.as_u16(),"message":message});
     match e {
+        BillReason => body["field"] = json!("reason"),
+        BillTransaction => body["field"] = json!("transaction_code"),
+        BillAmount | BillFullAmount => body["field"] = json!("amount"),
         Field(field) => body["field"] = json!(field),
         RxOverrideReason => body["field"] = json!("override_reason"),
         RxLine { line, field, .. } => {
@@ -536,6 +624,15 @@ struct DrugFilter {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BillingFilter {
+    visit_id: Option<i64>,
+    status: Option<String>,
+    after: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PrescriptionFilter {
     visit_id: i64,
 }
@@ -683,7 +780,30 @@ async fn perform(
                 )
                 .await;
         }
-        // Permission boundaries only. No financial reads or writes in K1.
+        Prices => return session.prices().await,
+        Bills => {
+            let f: BillingFilter = query(uri)?;
+            return session
+                .bills(f.visit_id, f.status.as_deref(), f.after, f.limit)
+                .await;
+        }
+        PublishPrices => {
+            return session
+                .create_record(key(headers)?, Creation::Prices(parse(body)?))
+                .await;
+        }
+        Billing(action) => {
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Bill(Command {
+                        action,
+                        request: parse(body)?,
+                    }),
+                )
+                .await;
+        }
+        // Legacy K1 placeholders are not alternate paths into the billing ledger.
         DebtRead | DebtWrite | ApproveDiscount => return Err(Error::NotImplemented),
     }
     Ok(json!({"ok":true}))
@@ -710,6 +830,15 @@ fn every_route_has_an_explicit_policy() {
             "visits/transfer" => Access::Required(Permission::TransferVisit),
             "queue" if method == MethodFilter::PATCH => Access::Required(Permission::Examine),
             "patients" | "visits" | "queue" => Access::Required(Permission::Reception),
+            "billing/prices" if method == MethodFilter::GET => {
+                Access::Required(Permission::PriceRead)
+            }
+            "billing" => Access::Required(Permission::BillRead),
+            "billing/prices" | "billing/cancel" | "billing/discount" | "billing/refund"
+            | "billing/no-charge" => Access::Required(Permission::BillManage),
+            "billing/select" | "billing/pay" | "billing/print" => {
+                Access::Required(Permission::Reception)
+            }
             "debts" => Access::Required(Permission::Debt),
             "discounts/approve" => Access::Required(Permission::Discount),
             "users" | "users/lock" | "users/unlock" | "users/roles" | "users/reset-password" => {
@@ -719,7 +848,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 36);
+    assert_eq!(keys.len(), 46);
 }
 
 #[tokio::test]

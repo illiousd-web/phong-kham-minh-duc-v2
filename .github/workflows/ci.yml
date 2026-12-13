@@ -60,7 +60,7 @@ jobs:
           dotnet-version: '10.0.405'
       - name: Build WinUI 3 (x64)
         run: dotnet build client/Shell/Shell.csproj --configuration Release -p:Platform=x64
-      - name: Run K5 and K6 tests
+      - name: Run client regression tests
         run: dotnet run --project client/Tests/Tests.csproj --configuration Release
 
   windows-packages:
@@ -94,7 +94,7 @@ jobs:
           ./deploy/windows/tests/Test-ReadOnly.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: minhduc-k12-windows-x64-unsigned
+          name: minhduc-k13-windows-x64-unsigned
           path: ${{ runner.temp }}/md-packages/
           if-no-files-found: error
           compression-level: 0

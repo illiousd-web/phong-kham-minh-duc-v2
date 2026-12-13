@@ -1,0 +1,7 @@
+{
+  "version": 0,
+  "items": [
+    { "code": "KHAM", "name": "Khám bệnh", "price": 12345 },
+    { "code": "FAKE", "name": "Dịch vụ giả lập", "price": 23456 }
+  ]
+}
