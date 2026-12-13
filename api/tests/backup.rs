@@ -24,11 +24,11 @@ fn key() -> String {
     hex::encode(buf)
 }
 
-// Keep the driver handle so restore can start after a real disconnect instead
-// of racing a background task still holding the test database open.
+// A finished client task does not imply the PostgreSQL backend has exited.
 struct Fixture {
     db: Client,
     driver: JoinHandle<Result<(), tokio_postgres::Error>>,
+    config: Config,
 }
 
 impl Fixture {
@@ -51,12 +51,37 @@ impl Fixture {
         db.batch_execute("SET TIME ZONE 'UTC'; SET bytea_output='hex'")
             .await
             .unwrap();
-        Self { db, driver }
+        Self { db, driver, config }
     }
 
-    async fn close(self) {
+    async fn close(mut self) {
         drop(self.db);
         self.driver.await.unwrap().unwrap();
+        // On Windows in particular, the server can still be cleaning up this
+        // connection and the per-request clients. Observe from a *different*
+        // database; never terminate a session or retry the restore command.
+        let (observer, connection) = self.config.dbname("postgres").connect(NoTls).await.unwrap();
+        let driver = tokio::spawn(connection);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                poll.tick().await;
+                let row = observer.query_one(
+                    "SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_stat_activity WHERE datid=d.oid)
+                        AND NOT EXISTS (SELECT FROM pg_catalog.pg_locks WHERE locktype='object'
+                            AND classid='pg_catalog.pg_database'::regclass AND objid=d.oid)
+                     FROM pg_catalog.pg_database d WHERE d.datname=$1",
+                    &[&DB],
+                ).await.unwrap();
+                if row.get::<_, bool>(0) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("PostgreSQL did not finish disconnecting the isolated backup fixture");
+        drop(observer);
+        driver.await.unwrap().unwrap();
     }
 
     async fn seed(&mut self, url: &str) {
@@ -81,6 +106,9 @@ impl Fixture {
             .await
             .unwrap();
         self.db.batch_execute(r#"
+            -- Freeze the posting day in this private test DB only.
+            CREATE OR REPLACE FUNCTION v2.clinic_now() RETURNS timestamptz LANGUAGE sql STABLE
+                AS $$ SELECT TIMESTAMPTZ '2030-01-01 04:00:00+00' $$;
             INSERT INTO v2.user_roles VALUES (1,'doctor');
             INSERT INTO v2.sessions(user_id,token_hash) VALUES (1,decode(repeat('01',32),'hex'));
             INSERT INTO v2.patients(full_name,search_name) VALUES ('Giả lập B','gia lap b');
@@ -125,6 +153,16 @@ impl Fixture {
                 VALUES (1,'billing.refund',1,1,110,10,'Hoàn giả');
             INSERT INTO v2.audit_log(actor_id,action,visit_id,bill_id,print_number)
                 VALUES (1,'billing.reprint',1,1,2);
+            -- A second, unadjusted cash receipt for the next day's correction.
+            INSERT INTO v2.visits(patient_id,status,queue_number,doctor_id)
+                VALUES (1,'completed',1,1);
+            INSERT INTO v2.audit_log(actor_id,action,visit_id) VALUES (1,'queue.complete',3);
+            INSERT INTO v2.queue_counters VALUES ('2030-01-01',1);
+            INSERT INTO v2.bills(visit_id,patient_id,patient_code,patient_name,price_version,version,total,actor_id)
+                SELECT 3,id,code,full_name,2,1,456,1 FROM v2.patients WHERE id=1;
+            INSERT INTO v2.bill_items VALUES(2,1,'KHAM','Khám bệnh',456);
+            INSERT INTO v2.payments(visit_id,bill_id,amount,method,collector_id,collector_name)
+                VALUES(3,2,456,'cash',1,'Người thu giả');
             SELECT setval('v2.bills_id_seq',89,false);
             SELECT setval('v2.patients_id_seq',77,false);
         "#).await.unwrap();
@@ -175,7 +213,7 @@ impl Fixture {
                     .await
                     .unwrap();
                 let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(status, 200, "stock backup fixture: {:?}", result["code"]);
+                assert_eq!(status, 200, "backup fixture: {:?}", result["code"]);
                 result
             }
         };
@@ -282,6 +320,8 @@ impl Fixture {
         .await;
         let after = send(&keeper_token, "GET", "stock/lots?drug_code=FAKE01", j).await;
         assert_eq!(after["items"][0]["balance"], 10);
+        self.seed_settlement(&keeper_token, &manager_token, send)
+            .await;
         self.db
             .execute(
                 "DELETE FROM v2.sessions WHERE token_hash IN ($1,$2)",
@@ -289,6 +329,88 @@ impl Fixture {
             )
             .await
             .unwrap();
+    }
+
+    async fn seed_settlement<Fut>(
+        &self,
+        reception: &str,
+        manager: &str,
+        send: impl Fn(&str, &str, &str, serde_json::Value) -> Fut,
+    ) where
+        Fut: std::future::Future<Output = serde_json::Value>,
+    {
+        // Exercise real K16 routes: historical handovers, one manual match,
+        // a closed snapshot, immutable audit and a linked next-day correction.
+        use serde_json::{Value, json};
+        let read = || send(manager, "GET", "settlement", Value::Null);
+        let post = |actor: &str, op: &str, day: &Value, mut args: Value| {
+            args["day"] = day["day"].clone();
+            args["version"] = day["version"].clone();
+            send(actor, "POST", &format!("settlement/{op}"), args)
+        };
+        let first = read().await;
+        assert_eq!(first["day"], "2030-01-01");
+        post(
+            reception,
+            "match",
+            &first,
+            json!({"code_key":"k13backupgia","matched":true}),
+        )
+        .await;
+        let day = read().await;
+        post(reception, "handover", &day, json!({"counted_cash":350})).await;
+        let day = read().await;
+        post(
+            manager,
+            "return",
+            &day,
+            json!({"handover_id":day["handover_id"],"reason":"Đếm lại tiền mẫu"}),
+        )
+        .await;
+        let day = read().await;
+        post(reception, "handover", &day, json!({"counted_cash":355})).await;
+        self.db
+            .batch_execute(
+                "SELECT setval('v2.settlement_assignments_id_seq',73,false);
+                 CREATE OR REPLACE FUNCTION v2.clinic_now() RETURNS timestamptz LANGUAGE sql STABLE
+                 AS $$ SELECT TIMESTAMPTZ '2030-01-02 04:00:00+00' $$",
+            )
+            .await
+            .unwrap();
+        let previous = || send(manager, "GET", "settlement?day=2030-01-01", Value::Null);
+        let day = previous().await;
+        post(
+            manager,
+            "close",
+            &day,
+            json!({"handover_id":day["handover_id"],"reason":"Lệch giả, còn mã thử chưa khớp"}),
+        )
+        .await;
+        let closed = previous().await;
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(closed["unmatched"], 2);
+        assert_eq!(closed["cash_difference"], -1);
+        // No collector on the new day: only an explicit assignment gives
+        // reception access. The decision must survive a restore as well.
+        let today = read().await;
+        post(
+            manager,
+            "assign",
+            &today,
+            json!({"receptionist_id":1,"reason":"Phân công bàn giao ngày thử"}),
+        )
+        .await;
+        let today = read().await;
+        assert_eq!(today["assigned_to"], 1);
+        post(
+            manager,
+            "correct",
+            &today,
+            json!({"original_day":first["day"],"source":"service",
+            "record_id":2,"amount":-1,"reason":"Điều chỉnh phiếu giả"}),
+        )
+        .await;
+        assert_eq!(read().await["correction"], -1);
     }
 
     // Independent digest of every persistent table (including generated columns)
@@ -336,6 +458,12 @@ impl Fixture {
             "stock_sale_issues",
             "stock_return_disposals",
             "stock_disposal_acknowledgments",
+            "settlement_assignments",
+            "settlement_handovers",
+            "settlement_returns",
+            "settlement_matches",
+            "settlement_closures",
+            "settlement_corrections",
             "audit_log",
         ] {
             hash.update(table);
@@ -358,6 +486,10 @@ impl Fixture {
             "drug_sales",
             "drug_return_requests",
             "drug_refunds",
+            "settlement_assignments",
+            "settlement_handovers",
+            "settlement_matches",
+            "settlement_corrections",
             "audit_log",
         ] {
             let sql = format!("SELECT last_value,is_called FROM v2.{table}_id_seq");
@@ -644,12 +776,45 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
 
     let restored = Fixture::open(&cli.url).await;
     restored.check(&original, 0).await;
-    let error = restored
+    // The audit reference is the assignment ID, not either participant.
+    let assignment = restored
         .db
-        .batch_execute("DELETE FROM v2.audit_log")
+        .query_one(
+            "SELECT s.id FROM v2.audit_log a
+             JOIN v2.settlement_assignments s ON s.id=a.settlement_id
+             WHERE a.action='settlement.assign' AND a.actor_id=s.actor_id AND s.receptionist_id=1",
+            &[],
+        )
+        .await
+        .expect("one restored audit record must identify the assignment");
+    assert_eq!(assignment.get::<_, i64>(0), 73);
+    // The restored closure is still effective even for direct SQL writes.
+    let blocked = restored
+        .db
+        .batch_execute(
+            "INSERT INTO v2.bill_adjustments(visit_id,bill_id,kind,actor_id,
+                amount_before,amount_after,reason,created_at)
+             VALUES (3,2,'cancel',2,456,0,'Thử ghi ngược',TIMESTAMPTZ '2030-01-01 10:00:00+07')",
+        )
         .await
         .unwrap_err();
-    assert_eq!(error.code().unwrap().code(), "42501");
+    assert_eq!(blocked.code().unwrap().code(), "MD016");
+    for table in [
+        "audit_log",
+        "settlement_assignments",
+        "settlement_handovers",
+        "settlement_returns",
+        "settlement_matches",
+        "settlement_closures",
+        "settlement_corrections",
+    ] {
+        let error = restored
+            .db
+            .batch_execute(&format!("DELETE FROM v2.{table}"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code().unwrap().code(), "42501", "{table}");
+    }
     // Advance the live database beyond the source, including the next ID.
     let id:i64 = restored.db.query_one(
         "INSERT INTO v2.patients(full_name,search_name) VALUES ('Giả lập C','gia lap c') RETURNING id",

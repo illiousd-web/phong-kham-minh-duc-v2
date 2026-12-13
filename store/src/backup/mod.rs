@@ -81,6 +81,8 @@ async fn layout(client: &Client) -> Result<bool, String> {
                     coalesce(pg_catalog.to_regprocedure('v2.reject_audit_change()')::oid,0),
                     coalesce(pg_catalog.to_regprocedure('v2.phone_key(text)')::oid,0),
                     coalesce(pg_catalog.to_regprocedure('v2.clinic_now()')::oid,0),
+                    coalesce(pg_catalog.to_regprocedure('v2.settlement_gate(date)')::oid,0),
+                    coalesce(pg_catalog.to_regprocedure('v2.guard_settlement_write()')::oid,0),
                     coalesce(pg_catalog.to_regprocedure('v2.require_transfer()')::oid,0),
                     coalesce(pg_catalog.to_regprocedure('v2.require_stock_postings()')::oid,0))))",
         &[],
@@ -256,8 +258,12 @@ async fn under_fence(
         *safety = Some(saved);
     }
     verify_fenced(fence.maintenance, fence.database, fence.target).await?;
+    // K16 day guards rely on a fresh snapshot after their lock. Keep the
+    // database fenced throughout the restore, including deferred checks.
     let tx = client
-        .transaction()
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
         .await
         .map_err(|_| "Không mở được giao dịch khôi phục.")?;
     if let Err(e) = apply_restore(&tx, archive, populated).await {

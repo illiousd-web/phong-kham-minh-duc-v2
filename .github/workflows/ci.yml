@@ -14,6 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
@@ -26,7 +27,10 @@ jobs:
           V2_API_TEST_URL: postgresql://postgres@127.0.0.1:55432/v2_api_test
         run: |
           set -euo pipefail
-          options="-h 127.0.0.1 -p 55432"
+          # Disposable fixture only: K10 must refuse a busy database. Keep
+          # automatic maintenance and query workers out of the CLI race
+          # tests; the suite explicitly creates the competing sessions.
+          options="-h 127.0.0.1 -p 55432 -c autovacuum=off -c max_parallel_workers_per_gather=0"
           if [[ "$RUNNER_OS" == Windows ]]; then
             bin=$(ls -d "/c/Program Files/PostgreSQL"/*/bin | sort -V | tail -1)
           else
@@ -40,7 +44,10 @@ jobs:
           trap 'pg_ctl -D "$db" -m fast -w stop' EXIT
           createdb -h 127.0.0.1 -p 55432 -U postgres v2_store_test
           createdb -h 127.0.0.1 -p 55432 -U postgres v2_api_test
-          cargo test --workspace --locked
+          if ! cargo test --workspace --locked; then
+            tail -n 120 "$RUNNER_TEMP/postgres.log" || true
+            exit 1
+          fi
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-audit,cargo-deny
@@ -94,7 +101,7 @@ jobs:
           ./deploy/windows/tests/Test-ReadOnly.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: minhduc-k15-windows-x64-unsigned
+          name: minhduc-k16-windows-x64-unsigned
           path: ${{ runner.temp }}/md-packages/
           if-no-files-found: error
           compression-level: 0
@@ -106,6 +113,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Gitleaks 8.24.3

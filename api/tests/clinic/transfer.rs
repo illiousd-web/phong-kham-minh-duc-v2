@@ -100,10 +100,20 @@ async fn k15_upgrade_backfills_cancelled_and_refunded_and_rejects_unregistered_t
     ).await.unwrap_err();
     assert_eq!(err.code().unwrap().code(), "23503");
     a.check("SELECT count(*)=2 FROM v2.payments").await;
-    for sql in [
-        "UPDATE v2.transfer_references SET code_key='other'",
-        "DELETE FROM v2.transfer_references",
-        "TRUNCATE v2.transfer_references",
+    for (sql, sql_state) in [
+        (
+            "UPDATE v2.transfer_references SET code_key='other'",
+            "42501",
+        ),
+        ("DELETE FROM v2.transfer_references", "42501"),
+        // K16 adds an inbound FK for manual reconciliation. Truncating the
+        // registry alone fails at the FK check; the append-only trigger must
+        // still refuse a truncation that explicitly includes its dependent.
+        ("TRUNCATE v2.transfer_references", "0A000"),
+        (
+            "TRUNCATE v2.transfer_references, v2.settlement_matches",
+            "42501",
+        ),
     ] {
         assert_eq!(
             a.db.batch_execute(sql)
@@ -112,9 +122,11 @@ async fn k15_upgrade_backfills_cancelled_and_refunded_and_rejects_unregistered_t
                 .code()
                 .unwrap()
                 .code(),
-            "42501"
+            sql_state
         );
     }
+    a.check("SELECT count(*)=3 FROM v2.transfer_references")
+        .await;
 }
 
 async fn selected(a: &App, r: &str, d: &str, prices: i64) -> Value {

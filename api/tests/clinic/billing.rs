@@ -705,3 +705,6 @@ async fn billing_completed_before_upgrade_is_not_assumed_unpaid() {
 
 #[path = "transfer.rs"]
 mod transfer;
+
+#[path = "settlement.rs"]
+mod settlement;

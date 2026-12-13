@@ -11,6 +11,14 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Endpoint {
+    SettlementDay,
+    SettlementReports,
+    AssignCashier,
+    Handover,
+    MatchTransfer,
+    ReturnHandover,
+    CloseDay,
+    CorrectReceipt,
     SalePrices,
     SaleOrders,
     SaleReceipts,
@@ -91,6 +99,11 @@ impl Endpoint {
     fn access(self) -> Access {
         use Permission::*;
         match self {
+            SettlementDay | MatchTransfer => Access::Required(BillRead),
+            Handover => Access::Required(Reception),
+            AssignCashier | SettlementReports | ReturnHandover | CloseDay | CorrectReceipt => {
+                Access::Required(BillManage)
+            }
             SalePrices => Access::Required(StockAvailable),
             SaleOrders => Access::Required(BillRead),
             SaleReceipts => Access::Required(BillRead),
@@ -135,6 +148,14 @@ impl Endpoint {
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (MethodFilter::GET, "settlement", SettlementDay),
+    (MethodFilter::GET, "settlement/reports", SettlementReports),
+    (MethodFilter::POST, "settlement/assign", AssignCashier),
+    (MethodFilter::POST, "settlement/handover", Handover),
+    (MethodFilter::POST, "settlement/match", MatchTransfer),
+    (MethodFilter::POST, "settlement/return", ReturnHandover),
+    (MethodFilter::POST, "settlement/close", CloseDay),
+    (MethodFilter::POST, "settlement/correct", CorrectReceipt),
     (MethodFilter::GET, "drug-sales/prices", SalePrices),
     (MethodFilter::GET, "drug-sales/orders", SaleOrders),
     (MethodFilter::GET, "drug-sales/receipts", SaleReceipts),
@@ -283,6 +304,51 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
 fn failure(e: Error) -> Response {
     use Error::*;
     let (status, code, message) = match e {
+        SettlementNotEnded => (
+            StatusCode::CONFLICT,
+            "SETTLEMENT_NOT_ENDED",
+            "Chỉ chốt sau 00:00 ngày hôm sau theo giờ Việt Nam",
+        ),
+        SettlementClosed => (
+            StatusCode::CONFLICT,
+            "SETTLEMENT_CLOSED",
+            "Ngày đã chốt. Không thể ghi lùi; hãy lập điều chỉnh vào ngày hiện tại",
+        ),
+        SettlementCheck => (
+            StatusCode::CONFLICT,
+            "SETTLEMENT_CHECK",
+            "Cần kiểm tra số liệu nguồn, giới hạn báo cáo hoặc điều chỉnh đang có trên phiếu",
+        ),
+        SettlementState => (
+            StatusCode::CONFLICT,
+            "SETTLEMENT_STATE",
+            "Bàn giao hoặc đối chiếu không còn phù hợp. Hãy tải lại; trả bàn giao nếu sổ đã thay đổi",
+        ),
+        SettlementDay => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SETTLEMENT_DAY",
+            "Kiểm tra ngày Việt Nam, không chọn ngày tương lai hoặc khoảng quá 31 ngày",
+        ),
+        SettlementReason => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SETTLEMENT_REASON_REQUIRED",
+            "Cần lý do rõ ràng từ 1 đến 500 ký tự",
+        ),
+        SettlementAmount(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SETTLEMENT_AMOUNT",
+            "Số tiền không hợp lệ hoặc vượt giới hạn điều chỉnh phiếu",
+        ),
+        SettlementReference("receptionist_id") => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SETTLEMENT_REFERENCE",
+            "Hãy chọn một lễ tân khác đang hoạt động",
+        ),
+        SettlementReference(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SETTLEMENT_REFERENCE",
+            "Kiểm tra mã đối chiếu hoặc phiếu thu đã chốt, chưa hủy, chưa hoàn",
+        ),
         SaleRxLocked => (
             StatusCode::CONFLICT,
             "SALE_RX_LOCKED",
@@ -542,7 +608,9 @@ fn failure(e: Error) -> Response {
             body["drug_code"] = json!(drug_code);
             body["field"] = json!(field);
         }
-        BillReason => body["field"] = json!("reason"),
+        SettlementDay => body["field"] = json!("day"),
+        SettlementReason | BillReason => body["field"] = json!("reason"),
+        SettlementAmount(field) | SettlementReference(field) => body["field"] = json!(field),
         BillTransaction | TransferDuplicate => body["field"] = json!("transaction_code"),
         BillAmount | BillFullAmount => body["field"] = json!("amount"),
         StockShortage => body["field"] = json!("quantity"),
@@ -658,10 +726,10 @@ async fn dispatch(
         return Err(Error::Unauthorized);
     }
     let mut client = store::connect(url).await.map_err(|_| Error::Unavailable)?;
-    // Only prescription writes need a fresh statement snapshot after waiting
-    // on patient/catalog locks. This connection is per request; no other
-    // Examine routes or authentication behavior are changed.
-    if op == PrescriptionSave {
+    // Fresh snapshots after waiting on K8 patient/catalog locks or the K16
+    // posting fence (both ways into pending). Other Examine operations
+    // retain the database isolation policy. One connection per request.
+    if matches!(op, PrescriptionSave | QueueProgress | ExamFinish) {
         client
             .batch_execute("SET default_transaction_isolation TO 'read committed'")
             .await?;
@@ -796,7 +864,7 @@ async fn perform(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<Value> {
-    use store::clinic::{Creation, sales, stock};
+    use store::clinic::{Creation, sales, settlement, stock};
     match op {
         Health | Login => return Err(Error::Forbidden),
         Current => return Ok(profile(session.current().await?)),
@@ -932,6 +1000,22 @@ async fn perform(
                 )
                 .await;
         }
+        SettlementDay => return session.settlement_day(query(uri)?).await,
+        SettlementReports => return session.settlement_reports(query(uri)?).await,
+        AssignCashier | Handover | MatchTransfer | ReturnHandover | CloseDay | CorrectReceipt => {
+            let command = match op {
+                AssignCashier => settlement::Command::Assign(parse(body)?),
+                Handover => settlement::Command::Handover(parse(body)?),
+                MatchTransfer => settlement::Command::Match(parse(body)?),
+                ReturnHandover => settlement::Command::Return(parse(body)?),
+                CloseDay => settlement::Command::Close(parse(body)?),
+                CorrectReceipt => settlement::Command::Correct(parse(body)?),
+                _ => return Err(Error::Forbidden),
+            };
+            return session
+                .create_record(key(headers)?, Creation::Settlement(command))
+                .await;
+        }
         SalePrices => return session.drug_prices().await,
         SaleOrders => return session.sale_orders(query(uri)?).await,
         SaleReceipts => return session.sale_receipts(query(uri)?).await,
@@ -1065,6 +1149,10 @@ fn every_route_has_an_explicit_policy() {
             "icd" | "drugs" | "prescriptions" | "exams" | "exams/finish" | "exams/corrections" => {
                 Access::Required(Permission::Examine)
             }
+            "settlement" | "settlement/match" => Access::Required(Permission::BillRead),
+            "settlement/handover" => Access::Required(Permission::Reception),
+            "settlement/assign" | "settlement/reports" | "settlement/return"
+            | "settlement/close" | "settlement/correct" => Access::Required(Permission::BillManage),
             "drug-sales/prices" if method == MethodFilter::GET => {
                 Access::Required(Permission::StockAvailable)
             }
@@ -1120,7 +1208,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 71);
+    assert_eq!(keys.len(), 79);
 }
 
 #[tokio::test]

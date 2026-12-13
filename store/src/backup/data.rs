@@ -166,8 +166,35 @@ const TABLES: &[Table] = &[
         "refund_id:int8 actor_id:int8 reason:text created_at:timestamptz",
     ),
     Table(
+        "settlement_assignments",
+        "!id:int8 day:date receptionist_id:int8 actor_id:int8 created_at:timestamptz reason:text",
+    ),
+    Table(
+        "settlement_handovers",
+        "!id:int8 day:date actor_id:int8 created_at:timestamptz counted_cash:int8 snapshot:jsonb",
+    ),
+    Table(
+        "settlement_returns",
+        "handover_id:int8 actor_id:int8 created_at:timestamptz reason:text",
+    ),
+    Table(
+        "settlement_matches",
+        "!id:int8 day:date code_key:text matched:bool actor_id:int8 created_at:timestamptz",
+    ),
+    Table(
+        "settlement_corrections",
+        "!id:int8 day:date original_day:date source:text record_id:int8 amount:int8 reason:text actor_id:int8 created_at:timestamptz",
+    ),
+    Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8",
+    ),
+    // Install closed-day fences last: old receipts, completion events and
+    // adjustments load with their original timestamps and guards enabled.
+    // The correction -> original_day FK is checked before restore commits.
+    Table(
+        "settlement_closures",
+        "day:date handover_id:int8 actor_id:int8 created_at:timestamptz cash_difference:int8 unmatched:int8 reason:text snapshot:jsonb",
     ),
 ];
 
@@ -326,7 +353,8 @@ pub(super) async fn drop_schema(tx: &Transaction<'_>) -> Result<()> {
         "DROP TABLE {tables} RESTRICT;
          DROP FUNCTION v2.reject_audit_change(), v2.reject_record_change(),
                        v2.phone_key(text), v2.clinic_now(),
-                       v2.require_transfer(), v2.require_stock_postings() RESTRICT;
+                       v2.require_transfer(), v2.require_stock_postings(),
+                       v2.settlement_gate(date), v2.guard_settlement_write() RESTRICT;
          DROP SCHEMA v2 RESTRICT;"
     ))
     .await
