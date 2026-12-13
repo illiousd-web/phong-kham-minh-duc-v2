@@ -23,6 +23,7 @@ fn api() -> Command {
     cmd
 }
 
+#[track_caller]
 fn success(out: Output) -> String {
     assert!(
         out.status.success(),
@@ -31,10 +32,14 @@ fn success(out: Output) -> String {
     );
     String::from_utf8(out.stdout).unwrap()
 }
+#[track_caller]
 fn rejected(cmd: &mut Command, reason: &str) {
     let out = cmd.output().unwrap();
     assert!(!out.status.success());
     let error = String::from_utf8_lossy(&out.stderr);
+    if !error.contains(reason) {
+        eprintln!("K2_CHECK_line{}", std::panic::Location::caller().line());
+    }
     assert!(error.contains(reason), "expected {reason}, got {error}");
 }
 
