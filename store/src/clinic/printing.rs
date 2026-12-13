@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod extra;
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -14,6 +16,12 @@ pub enum Kind {
     Imaging,
     ServiceReceipt,
     DrugReceipt,
+    ClsOrder,
+    ClsReceipt,
+    Refund,
+    ServiceRefund,
+    DrugRefund,
+    Settlement,
 }
 impl Kind {
     fn code(self) -> &'static str {
@@ -24,6 +32,12 @@ impl Kind {
             Self::Imaging => "imaging",
             Self::ServiceReceipt => "service_receipt",
             Self::DrugReceipt => "drug_receipt",
+            Self::ClsOrder => "cls_order",
+            Self::ClsReceipt => "cls_receipt",
+            Self::Refund => "refund",
+            Self::ServiceRefund => "service_refund",
+            Self::DrugRefund => "drug_refund",
+            Self::Settlement => "settlement",
         }
     }
     fn title(self) -> &'static str {
@@ -34,6 +48,10 @@ impl Kind {
             Self::Imaging => "PHIẾU KẾT QUẢ CHẨN ĐOÁN HÌNH ẢNH",
             Self::ServiceReceipt => "BIÊN LAI DỊCH VỤ",
             Self::DrugReceipt => "BIÊN LAI BÁN THUỐC",
+            Self::ClsOrder => "PHIẾU CHỈ ĐỊNH CẬN LÂM SÀNG",
+            Self::ClsReceipt => "BIÊN LAI CẬN LÂM SÀNG",
+            Self::Refund | Self::ServiceRefund | Self::DrugRefund => "PHIẾU HOÀN",
+            Self::Settlement => "BẢNG QUYẾT TOÁN",
         }
     }
     fn permission(self) -> Permission {
@@ -41,9 +59,49 @@ impl Kind {
             Self::Exam | Self::Prescription => Permission::Examine,
             Self::Lab => Permission::LabEntry,
             Self::Imaging => Permission::ImagingEntry,
-            Self::ServiceReceipt | Self::DrugReceipt => Permission::Reception,
+            Self::ServiceReceipt | Self::DrugReceipt | Self::ClsReceipt => Permission::Reception,
+            Self::ClsOrder => Permission::Examine,
+            Self::Refund | Self::ServiceRefund | Self::DrugRefund | Self::Settlement => {
+                Permission::BillManage
+            }
         }
     }
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub enum Paper {
+    A4,
+    A5,
+    F4,
+}
+impl Paper {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::A4 => "A4",
+            Self::A5 => "A5",
+            Self::F4 => "F4",
+        }
+    }
+
+    pub fn size_mm(self) -> (f32, f32) {
+        match self {
+            Self::A4 => (210.0, 297.0),
+            Self::A5 => (148.0, 210.0),
+            Self::F4 => (210.0, 330.0),
+        }
+    }
+
+    fn checked(raw: &str) -> Result<Self> {
+        match raw {
+            "A4" => Ok(Self::A4),
+            "A5" => Ok(Self::A5),
+            "F4" => Ok(Self::F4),
+            _ => Err(Error::Field("paper")),
+        }
+    }
+}
+fn default_paper() -> String {
+    "F4".into()
 }
 
 #[derive(Deserialize)]
@@ -51,12 +109,16 @@ impl Kind {
 pub struct Target {
     pub kind: Kind,
     pub id: i64,
+    #[serde(default = "default_paper")]
+    pub paper: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Issue {
     pub kind: Kind,
     pub id: i64,
+    #[serde(default = "default_paper")]
+    pub paper: String,
     pub expected_count: i64,
     pub preview_version: String,
     pub reprint: bool,
@@ -67,13 +129,14 @@ pub struct Document {
     pub lines: Vec<String>,
 }
 pub struct Packet {
+    pub paper: Paper,
     pub document: Document,
     pub count: i64,
     pub preview_version: String,
     pub printed_at: Option<String>,
 }
 struct Source {
-    visit: i64,
+    visit: Option<i64>,
     revision: String,
     lines: Vec<String>,
     receipt: Option<Value>,
@@ -83,7 +146,14 @@ struct Source {
 impl Source {
     fn new(visit: i64, revision: String) -> Self {
         Self {
-            visit,
+            visit: Some(visit),
+            ..Self::without_visit(revision)
+        }
+    }
+
+    fn without_visit(revision: String) -> Self {
+        Self {
+            visit: None,
             revision,
             lines: vec![],
             receipt: None,
@@ -313,7 +383,11 @@ impl Session<'_> {
             "SELECT o.visit_id,jsonb_build_object('code',p.code,'full_name',p.full_name,'birth_date',p.birth_date),
              o.name,o.code FROM v2.cls_orders o JOIN v2.cls_performed f ON f.order_id=o.id
              JOIN v2.visits v ON v.id=o.visit_id JOIN v2.patients p ON p.id=v.patient_id
-             WHERE o.id=$1 AND v.status <> 'cancelled' FOR UPDATE OF o", &[&id])
+             WHERE o.id=$1 AND v.status <> 'cancelled'
+               AND NOT EXISTS (SELECT FROM v2.cls_adjustment_requests r
+                 JOIN v2.cls_adjustment_decisions d ON d.request_id=r.id AND d.decision='approve'
+                 WHERE r.order_id=o.id AND r.kind='cancel')
+             FOR UPDATE OF o", &[&id])
             .await?.ok_or_else(not_ready)?;
         let mut s = Source::new(head.get(0), String::new());
         if matches!(kind, Kind::Imaging) {
@@ -397,7 +471,6 @@ impl Session<'_> {
     }
 
     async fn print_source(&self, target: &Target) -> Result<Source> {
-        self.require(target.kind.permission())?;
         let id = target.id;
         if id < 1 {
             return Err(Error::Field("id"));
@@ -415,7 +488,10 @@ impl Session<'_> {
                 format_receipt(&mut s, r, true)?;
                 Ok(s)
             }
-            _ => self.clinical_print_source(target.kind, id).await,
+            Kind::Exam | Kind::Prescription | Kind::Lab | Kind::Imaging => {
+                self.clinical_print_source(target.kind, id).await
+            }
+            _ => self.extra_print_source(target.kind, id).await,
         }
     }
 
@@ -459,12 +535,66 @@ impl Session<'_> {
     }
 
     pub async fn document_print(&self, target: Target, issue: Option<Issue>) -> Result<Packet> {
-        // All print and source mutation paths serialize on the same visit,
-        // CLS order or sale row. Use READ COMMITTED for fresh reads after locks.
-        if issue.is_some() && matches!(target.kind, Kind::ServiceReceipt | Kind::DrugReceipt) {
+        let paper = Paper::checked(&target.paper)?;
+        if !(matches!(target.kind, Kind::Lab | Kind::Imaging)
+            && Permission::Reception.allows(&self.user.roles))
+        {
+            self.require(target.kind.permission())?;
+        }
+        if target.id < 1 {
+            return Err(Error::Field("id"));
+        }
+        // Financial writers acquire the ledger fence before any visit/source
+        // lock. Only look up an immutable FK to resolve the visit; do not
+        // evaluate source state until AFTER acquiring the visit row lock.
+        if matches!(
+            target.kind,
+            Kind::ServiceReceipt
+                | Kind::DrugReceipt
+                | Kind::ClsReceipt
+                | Kind::Refund
+                | Kind::ServiceRefund
+                | Kind::DrugRefund
+                | Kind::Settlement
+        ) {
             self.enter_ledger().await?;
         }
+        let id = target.id;
+        let visit = match target.kind {
+            Kind::Exam | Kind::Prescription | Kind::ServiceReceipt => Some(id),
+            Kind::Lab | Kind::Imaging => Some(
+                self.tx
+                    .query_opt("SELECT visit_id FROM v2.cls_orders WHERE id=$1", &[&id])
+                    .await?
+                    .ok_or_else(not_ready)?
+                    .get(0),
+            ),
+            Kind::DrugReceipt => Some(
+                self.tx
+                    .query_opt("SELECT visit_id FROM v2.drug_sales WHERE id=$1", &[&id])
+                    .await?
+                    .ok_or(Error::MissingRecord)?
+                    .get(0),
+            ),
+            _ => self.extra_print_visit(target.kind, id).await?,
+        };
+        if let Some(visit) = visit {
+            let state = self
+                .tx
+                .query_opt(
+                    "SELECT status FROM v2.visits WHERE id=$1 FOR NO KEY UPDATE",
+                    &[&visit],
+                )
+                .await?
+                .ok_or(Error::MissingRecord)?;
+            if state.get::<_, &str>(0) == "cancelled" {
+                return Err(not_ready());
+            }
+        }
         let src = self.print_source(&target).await?;
+        if src.visit != visit {
+            return Err(not_ready());
+        }
         let code = target.kind.code();
         let id = target.id;
         let prior: i64 = if let Some(r) = &src.receipt {
@@ -507,6 +637,7 @@ impl Session<'_> {
                 code,
                 id,
                 src.revision,
+                paper.code(),
                 prior,
                 document
             ]))
@@ -529,10 +660,10 @@ impl Session<'_> {
                 _ => (),
             }
             let row = self.tx.query_one(
-                "INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot)
-                 VALUES($1,$2,$3,$4,$5,$6,$7)
+                "INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot,paper)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8)
                  RETURNING id,to_char(printed_at AT TIME ZONE 'Asia/Ho_Chi_Minh','DD/MM/YYYY HH24:MI:SS')",
-                &[&code,&id,&src.visit,&src.revision,&n,&self.user.id,&canonical]).await?;
+                &[&code,&id,&src.visit,&src.revision,&n,&self.user.id,&canonical,&paper.code()]).await?;
             let action = if n == 1 {
                 "print.issue"
             } else {
@@ -550,6 +681,7 @@ impl Session<'_> {
             (prior, None)
         };
         Ok(Packet {
+            paper,
             document,
             count,
             preview_version: fingerprint,

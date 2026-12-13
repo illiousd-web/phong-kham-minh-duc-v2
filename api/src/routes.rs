@@ -541,10 +541,13 @@ fn failure(e: Error) -> Response {
                 _ => "Giá trị trường hành chính không hợp lệ",
             },
         ),
-        Field(_) => (
+        Field(field) => (
             StatusCode::BAD_REQUEST,
             "INVALID_FIELD",
-            "Giá trị trường không hợp lệ hoặc còn thiếu",
+            match field {
+                "paper" => "Chỉ hỗ trợ khổ giấy A4, A5 hoặc F4.",
+                _ => "Giá trị trường không hợp lệ hoặc còn thiếu",
+            },
         ),
         BillReason => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1214,6 +1217,7 @@ async fn perform(
                 Target {
                     kind: r.kind,
                     id: r.id,
+                    paper: r.paper.clone(),
                 }
             } else {
                 query(uri)?
@@ -1235,10 +1239,10 @@ async fn perform(
                 )
             };
             // Rendering happens before commit: a failed PDF never consumes a number.
-            let bytes = render(&packet.document, mark, &heading)?;
+            let bytes = render(&packet.document, packet.paper, mark, &heading)?;
             return Ok(
                 json!({"media_type":"application/pdf","data_base64":STANDARD.encode(bytes),
-                "print_count":packet.count,"preview_version":packet.preview_version,
+                "print_count":packet.count,"preview_version":packet.preview_version,"paper":packet.paper,
                 "issued":packet.printed_at.is_some(),"reprint":packet.printed_at.is_some() && packet.count>1}),
             );
         }

@@ -77,6 +77,17 @@ public sealed class BillingDesk(ClinicApi api)
     private static Bill AsAnomaly(Bill bill) => bill with { Status = "anomaly", Items = [],
         Total = null, Discount = null, Due = null, Paid = null, Refund = null };
 
+    public IReadOnlyList<PrintChoice> Printable(Bill bill)
+    {
+        if (NeedsReload || bill.Anomaly || bill.VisitStatus == "cancelled") return [];
+        var choices = new List<PrintChoice>();
+        if (Allows(bill, BillAction.Print) && (bill.Status == "paid" || bill.PrintCount > 0))
+            choices.Add(new(PrintKind.ServiceReceipt, bill.VisitId, "Biên lai dịch vụ"));
+        if (Manager && bill.Status == "refunded" && bill.ReceiptId is > 0 && bill.Refund is { Dong: > 0 })
+            choices.Add(new(PrintKind.ServiceRefund, bill.ReceiptId.Value, "Phiếu hoàn dịch vụ"));
+        return choices;
+    }
+
     public bool Allows(Bill bill, BillAction action) => !bill.Anomaly && action switch
     {
         BillAction.Select => Reception && bill.CanSelect,

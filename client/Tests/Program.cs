@@ -194,7 +194,9 @@ static void VerifyShell()
     Check(shellCode.Contains("new PrescriptionPage(") &&
           shellCode.Contains("new ExamPage(") &&
           shellCode.Contains("VirtualKey.F2, 2") && shellCode.Contains("VirtualKey.F4, 4") &&
-          shellCode.Contains("Xem trước khi in"), "page-scoped banner and wired keys");
+          shellCode.Contains("DocumentPdfPreview.ShowAsync") &&
+          shell.Descendants().Any(n => (string?)n.Attribute(x + "Name") == "PaperChoice"),
+          "page-scoped banner and wired PDF preview");
     Check(shellCode.Contains("TitleLogo.Source = LoginLogo.Source = logo;"), "shared logo source");
 }
 

@@ -10,6 +10,7 @@ namespace MinhDuc.Shell.Pages;
 
 internal sealed class ClsPage : UserControl, IDisposable
 {
+    private readonly Action<IReadOnlyList<PrintChoice>> showDocuments;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationToken scope;
     private readonly ClsDesk desk;
@@ -22,8 +23,10 @@ internal sealed class ClsPage : UserControl, IDisposable
     private long? after;
     public bool IsWorking { get; private set; }
 
-    public ClsPage(ClinicApi api, DialogGate dialogs, CancellationToken workspace, long? visitId)
+    public ClsPage(ClinicApi api, DialogGate dialogs, CancellationToken workspace, long? visitId,
+        Action<IReadOnlyList<PrintChoice>> showDocuments)
     {
+        this.showDocuments = showDocuments;
         lifetime = CancellationTokenSource.CreateLinkedTokenSource(workspace);
         scope = lifetime.Token;
         desk = new ClsDesk(api, (title, text, action) =>
@@ -65,6 +68,7 @@ internal sealed class ClsPage : UserControl, IDisposable
 
     private void Clear()
     {
+        showDocuments([]);
         errors.Clear();
         orders.Children.Clear();
         detail.Children.Clear();
@@ -113,6 +117,7 @@ internal sealed class ClsPage : UserControl, IDisposable
 
     private void ResetDetail()
     {
+        showDocuments([]);
         errors.Clear();
         detail.Children.Clear();
         detailScroll.ChangeView(null, 0, null, true);
@@ -144,6 +149,7 @@ internal sealed class ClsPage : UserControl, IDisposable
         detail.Children.Add(Title(Status(order)));
         detail.Children.Add(Text(order.Summary));
         detail.Children.Add(Text(order.Balance));
+        showDocuments(desk.Printable(order));
     }
 
     private void Select(ClsOrder order)

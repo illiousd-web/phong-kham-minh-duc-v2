@@ -14,6 +14,7 @@ internal sealed class SettlementPage : UserControl, IDisposable
     private readonly ClinicApi api;
     private readonly DialogGate dialogs;
     private readonly bool reports;
+    private readonly Action<IReadOnlyList<PrintChoice>> showDocuments;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationToken scope;
     private readonly InfoBar notice = new() { IsClosable = false };
@@ -22,12 +23,13 @@ internal sealed class SettlementPage : UserControl, IDisposable
     private readonly ScrollViewer left, right;
     private readonly Dictionary<string, (Control Input, TextBlock Error)> fields = [];
     private SettlementDesk desk;
-    private SettlementReport? displayed;
     private TextBox? count;
     public bool IsWorking { get; private set; }
 
-    internal SettlementPage(ClinicApi api, DialogGate dialogs, bool reports, CancellationToken workspace)
+    internal SettlementPage(ClinicApi api, DialogGate dialogs, bool reports, CancellationToken workspace,
+        Action<IReadOnlyList<PrintChoice>> showDocuments)
     {
+        this.showDocuments = showDocuments;
         this.api = api;
         this.dialogs = dialogs;
         this.reports = reports;
@@ -44,7 +46,7 @@ internal sealed class SettlementPage : UserControl, IDisposable
         if (reports) bar.Children.Add(Field("to", to));
         bar.Children.Add(ButtonFor("Tải lại", () => ReloadAsync()));
         bar.Children.Add(ButtonFor("Hôm nay", () => ReloadAsync(today: true)));
-        bar.Children.Add(Text(reports ? "Tối đa 31 ngày · F4 xem trước A4" : "00:00 đến 24:00 · Giờ Việt Nam", "ClinicQuiet"));
+        bar.Children.Add(Text(reports ? "Chọn ngày đã chốt để in · F4" : "00:00 đến 24:00 · Giờ Việt Nam", "ClinicQuiet"));
         layout.Children.Add(bar);
         AutomationProperties.SetLiveSetting(notice, AutomationLiveSetting.Polite);
         Grid.SetRow(notice, 1);
@@ -86,7 +88,7 @@ internal sealed class SettlementPage : UserControl, IDisposable
     private void ClearView()
     {
         count = null;
-        displayed = null;
+        showDocuments([]);
         foreach (var name in fields.Keys.Where(x => x != "day" && x != "to").ToArray()) fields.Remove(name);
         summary.Children.Clear();
         detail.Children.Clear();
@@ -125,11 +127,11 @@ internal sealed class SettlementPage : UserControl, IDisposable
             summary.Children.Add(open);
         }
         RenderReportDay(data.Days[0]);
-        displayed = data;
     }
 
     private void RenderReportDay(SettlementDay d)
     {
+        showDocuments(desk.Printable(d));
         detail.Children.Clear();
         right.ChangeView(null, 0, null, true);
         foreach (var line in SettlementReport.Detail(d))
@@ -142,6 +144,7 @@ internal sealed class SettlementPage : UserControl, IDisposable
 
     private void RenderDay(SettlementDay d)
     {
+        showDocuments(desk.Printable(d));
         Title(summary, SettlementDesk.Date(d.Day) + " · " + d.State);
         foreach (var line in d.Handover()) summary.Children.Add(Text(line));
         if (desk.Manager && d.Status == "open" && d.AssignedTo is null &&
@@ -242,22 +245,6 @@ internal sealed class SettlementPage : UserControl, IDisposable
         PrescriptionWarningDialog.SuppressEnter(button);
         return button;
     }
-
-    internal Task PreviewAsync(Window window) => RunAsync(async () =>
-    {
-        if (!reports || displayed is null) throw new SettlementError("Tải báo cáo trước khi nhấn F4.");
-        var paper = await desk.PreviewAsync(displayed, scope);
-        if (paper is null) return;
-        var submitted = false;
-        try
-        {
-            using var printer = new ReceiptPrint(window, paper);
-            submitted = await printer.ShowAsync(scope);
-        }
-        catch (Exception) { /* Printer details can contain private data. */ }
-        if (submitted) Notify("Đã gửi báo cáo vào hàng đợi in. Kiểm tra bản giấy hoặc tệp PDF.", InfoBarSeverity.Success);
-        else Notify("Chưa xác nhận gửi báo cáo. Kiểm tra máy in và khổ A4 dọc.", InfoBarSeverity.Warning);
-    });
 
     private Task<bool> ConfirmAsync(string title, string details, string action) =>
         AccountConfirmation.ShowAsync(dialogs, XamlRoot, title, details, action, scope);

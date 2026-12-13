@@ -11,10 +11,9 @@ namespace MinhDuc.Shell.Pages;
 // The warehouse projection has no patient or payment information.
 internal sealed partial class DrugSalesPage : UserControl, IDisposable
 {
-    internal long? PrintId => !IsWorking && selected is { } d ? d.SaleId : null;
-
     private readonly ClinicApi api;
     private readonly DialogGate dialogs;
+    private readonly Action<IReadOnlyList<PrintChoice>> showDocuments;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationToken scope;
     private readonly ComboBox view = new() { MinWidth = 204 };
@@ -28,8 +27,10 @@ internal sealed partial class DrugSalesPage : UserControl, IDisposable
     private DrugSale? selected;
     public bool IsWorking { get; private set; }
 
-    internal DrugSalesPage(ClinicApi api, DialogGate dialogs, CancellationToken workspace)
+    internal DrugSalesPage(ClinicApi api, DialogGate dialogs, CancellationToken workspace,
+        Action<IReadOnlyList<PrintChoice>> showDocuments)
     {
+        this.showDocuments = showDocuments;
         this.api = api;
         this.dialogs = dialogs;
         lifetime = CancellationTokenSource.CreateLinkedTokenSource(workspace);
@@ -164,6 +165,7 @@ internal sealed partial class DrugSalesPage : UserControl, IDisposable
 
     private void ResetDetail()
     {
+        showDocuments([]);
         selected = null;
         fields.Clear();
         detail.Children.Clear();
@@ -189,6 +191,7 @@ internal sealed partial class DrugSalesPage : UserControl, IDisposable
         catch (Exception error)
         {
             if (scope.IsCancellationRequested) return;
+            if (desk.NeedsReload || error is ClinicProblem { Status: 401 or 403 }) showDocuments([]);
             var failure = SaleRules.Explain(error);
             var field = failure.Field;
             if (field.StartsWith("quantity:") && fields.ContainsKey("price")) field = "price";

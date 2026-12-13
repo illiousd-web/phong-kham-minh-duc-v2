@@ -17,7 +17,8 @@ public sealed record ClsOrder(long Id, long VisitId, string VisitStatus, string 
     string Code, string Name, [property: JsonRequired] Money Total, [property: JsonRequired] Money Paid,
     [property: JsonRequired] Money Due, [property: JsonRequired] Money Remaining,
     [property: JsonRequired] Money Refunded, [property: JsonRequired] bool Performed,
-    string Status, ClsAdjustment? PendingAdjustment)
+    string Status, ClsAdjustment? PendingAdjustment, bool LabApproved = false, bool ImagingApproved = false,
+    long? ApprovedRefundId = null)
 {
     public string Summary => $"#{Id} · Lượt #{VisitId} · {PatientCode} · {PatientName}\n{Code} · {Name}";
     public string Balance => $"Giá gốc {Total} · Phải thu {Due} · Đã thu {Paid} · Đã hoàn {Refunded} · Còn {Remaining}";
@@ -149,6 +150,28 @@ public sealed partial class ClsDesk(ClinicApi api, Func<string, string, string, 
 
     private static bool ValidCode(string? code) => code is { Length: 7 } && code.All(char.IsAsciiDigit);
     private bool Current(ClsOrder row) => !NeedsReload && Orders.Any(order => ReferenceEquals(order, row));
+    // Reception sees availability, never a draft or the editors. These are
+    // menu hints only; both HTTP operations re-check the source and role.
+    public IReadOnlyList<PrintChoice> Printable(ClsOrder row)
+    {
+        if (!Current(row) || row.VisitStatus == "cancelled" || row.Status == "cancelled") return [];
+        var choices = new List<PrintChoice>();
+        if (Doctor && ownedVisit == row.VisitId && row.VisitStatus == "in_progress")
+            choices.Add(new(PrintKind.ClsOrder, row.Id, "Phiếu chỉ định"));
+        if (Reception)
+        {
+            if (row.Paid.Dong > 0 && row.Status is "paid" or "refunded")
+                choices.Add(new(PrintKind.ClsReceipt, row.Id, "Biên lai CLS"));
+            if (row.Performed && row.LabApproved)
+                choices.Add(new(PrintKind.Lab, row.Id, "Kết quả xét nghiệm đã duyệt"));
+            if (row.Performed && row.ImagingApproved)
+                choices.Add(new(PrintKind.Imaging, row.Id, "Kết quả CĐHA đã duyệt"));
+        }
+        if (Manager && row.Status == "refunded" && row.ApprovedRefundId is > 0)
+            choices.Add(new(PrintKind.Refund, row.ApprovedRefundId.Value, "Phiếu hoàn CLS"));
+        return choices;
+    }
+
     public bool CanPay(ClsOrder row) => Reception && Current(row) && row.VisitStatus != "cancelled" &&
         row.Status == "open" && row.Remaining.Dong > 0;
     public bool CanPerform(ClsOrder row) => Doctor && Current(row) && activeVisit == row.VisitId &&

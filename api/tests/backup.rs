@@ -218,8 +218,8 @@ impl Fixture {
             INSERT INTO v2.audit_log(actor_id,action,imaging_import_id) VALUES(1,'imaging.import',1);
             INSERT INTO v2.audit_log(actor_id,action,visit_id,imaging_image_id)
               VALUES(1,'imaging.view',2,repeat('a',32));
-            INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot)
-              VALUES('imaging',1,2,'1',1,1,'{"title":"K21 GIẢ","lines":["Phiếu GIẢ"]}');
+            INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot,paper)
+              VALUES('imaging',1,2,'1',1,1,'{"title":"K21 GIẢ","lines":["Phiếu GIẢ"]}','A5');
             INSERT INTO v2.audit_log(actor_id,action,visit_id,document_print_id) VALUES(1,'print.issue',2,1);
         "#).await.unwrap();
     }

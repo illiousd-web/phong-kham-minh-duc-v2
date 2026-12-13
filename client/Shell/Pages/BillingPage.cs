@@ -11,11 +11,10 @@ namespace MinhDuc.Shell.Pages;
 // with payment references. No writes run on selection, navigation or timers.
 internal sealed partial class BillingPage : UserControl, IDisposable
 {
-    internal long? PrintId => !IsWorking && !desk.NeedsReload && selected is { } b && desk.Allows(b, BillAction.Print) ? b.VisitId : null;
-
     private readonly ClinicApi api;
     private BillingDesk desk;
     private readonly DialogGate dialogs;
+    private readonly Action<IReadOnlyList<PrintChoice>> showDocuments;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationToken scope;
     private readonly bool pricesOnly;
@@ -29,12 +28,13 @@ internal sealed partial class BillingPage : UserControl, IDisposable
     private readonly Button previous = new() { Content = "Trước", IsEnabled = false };
     private readonly Button next = new() { Content = "Tiếp", IsEnabled = false };
     private long? nextCursor;
-    private Bill? selected;
     private string Filter => (string)((ComboBoxItem)filter.SelectedItem).Tag;
     public bool IsWorking { get; private set; }
 
-    internal BillingPage(ClinicApi api, DialogGate dialogs, bool pricesOnly, CancellationToken workspace)
+    internal BillingPage(ClinicApi api, DialogGate dialogs, bool pricesOnly, CancellationToken workspace,
+        Action<IReadOnlyList<PrintChoice>> showDocuments)
     {
+        this.showDocuments = showDocuments;
         this.api = api;
         desk = new BillingDesk(api);
         this.dialogs = dialogs;
@@ -95,7 +95,7 @@ internal sealed partial class BillingPage : UserControl, IDisposable
     private async Task ReloadAsync()
     {
         desk = new BillingDesk(api);
-        selected = null;
+        showDocuments([]);
         detail.Children.Clear();
         if (pricesOnly) RenderPrices(await desk.PricesAsync(scope));
         else
@@ -108,7 +108,7 @@ internal sealed partial class BillingPage : UserControl, IDisposable
 
     private async Task ListAsync()
     {
-        selected = null;
+        showDocuments([]);
         directory.Children.Clear();
         detail.Children.Clear();
         previous.IsEnabled = cursors.Count > 1;
@@ -137,14 +137,14 @@ internal sealed partial class BillingPage : UserControl, IDisposable
 
     private async Task OpenAsync(long visitId)
     {
-        selected = null;
+        showDocuments([]);
         detail.Children.Clear();
         Display(await desk.ReadAsync(visitId, scope));
     }
 
     private void Display(Bill bill)
     {
-        selected = bill;
+        showDocuments(desk.Printable(bill));
         detail.Children.Clear();
         detailScroll.ChangeView(null, 0, null, true);
         detail.Children.Add(Title(bill.Label));
@@ -175,7 +175,8 @@ internal sealed partial class BillingPage : UserControl, IDisposable
             }
             detail.Children.Add(Note(bill.PrintCount == 0 ? "Chưa cấp bản in." :
                 $"Đã cấp {bill.PrintCount} bản · Lần cuối: {BillingRules.Time(bill.PrintedAt)}"));
-            if (desk.Reception) detail.Children.Add(Note("Nhấn In · F4 để xem trước PDF biên lai F4."));
+            if (desk.Printable(bill).Count > 0)
+                detail.Children.Add(Note("Chọn chứng từ ở thanh trên rồi nhấn F4 để xem trước PDF và chọn khổ giấy."));
         }
         if (desk.Allows(bill, BillAction.Select))
         {
@@ -214,7 +215,7 @@ internal sealed partial class BillingPage : UserControl, IDisposable
             if (scope.IsCancellationRequested) return;
             if (desk.NeedsReload)
             {
-                selected = null;
+                showDocuments([]);
                 detail.Children.Clear();
                 detail.Children.Add(Label("Tải lại và kiểm tra trạng thái trước khi thực hiện thao tác mới."));
                 directory.Children.Clear();
@@ -266,7 +267,7 @@ internal sealed partial class BillingPage : UserControl, IDisposable
         Loaded -= FirstLoad;
         lifetime.Cancel();
         lifetime.Dispose();
-        selected = null;
+        showDocuments([]);
         detail.Children.Clear();
         directory.Children.Clear();
     }

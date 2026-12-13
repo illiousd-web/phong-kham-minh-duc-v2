@@ -1,9 +1,11 @@
 -- K21. Immutable issue log; failed/preview requests do not reserve a number.
 CREATE TABLE v2.document_prints (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    kind text NOT NULL CHECK(kind IN ('exam','prescription','lab','imaging','service_receipt','drug_receipt')),
+    kind text NOT NULL CHECK(kind IN ('exam','prescription','lab','imaging','service_receipt','drug_receipt','cls_order','cls_receipt','refund','service_refund','drug_refund','settlement')),
     document_id bigint NOT NULL CHECK(document_id > 0),
-    visit_id bigint NOT NULL REFERENCES v2.visits,
+    visit_id bigint REFERENCES v2.visits,
+    CHECK ((visit_id IS NULL) = (kind = 'settlement')),
+    paper text NOT NULL DEFAULT 'F4' CHECK(paper IN ('A4','A5','F4')),
     revision text NOT NULL CHECK(length(revision) BETWEEN 1 AND 1024),
     print_number bigint NOT NULL CHECK(print_number > 0),
     actor_id bigint NOT NULL REFERENCES v2.users,

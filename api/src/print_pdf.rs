@@ -1,17 +1,15 @@
-//! K21: deterministic, offline F4 PDF from trusted server-only document lines.
+//! K21: deterministic, offline PDF from trusted server-only document lines.
 use pdf_writer::{
     Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr,
     types::{CidFontType, FontFlags, SystemInfo},
 };
 use std::collections::BTreeMap;
 use store::auth::{Error, Result};
-use store::clinic::printing::Document;
+use store::clinic::printing::{Document, Paper};
 use ttf_parser::{Face, GlyphId};
 use unicode_normalization::UnicodeNormalization;
 
 const FONT: &[u8] = include_bytes!("../assets/clinic-print-latin.ttf");
-const W: f32 = 210.0 * 72.0 / 25.4;
-const H: f32 = 330.0 * 72.0 / 25.4;
 const MARGIN: f32 = 35.0;
 const TEXT: Name<'static> = Name(b"F1");
 const FONT_NAME: Name<'static> = Name(b"NotoSans-Regular");
@@ -21,7 +19,10 @@ const CMAP: SystemInfo<'static> = SystemInfo {
     supplement: 0,
 };
 const MAX_PAGES: usize = 48;
-const LINES_PER_PAGE: usize = 53;
+const BODY_SIZE: f32 = 10.5;
+const LINE_HEIGHT: f32 = 14.0;
+const FIRST_LINE: f32 = 112.0;
+const LAST_LINE: f32 = 51.0;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mark {
@@ -50,9 +51,9 @@ fn units(face: &Face<'_>, g: GlyphId) -> f32 {
         / f32::from(face.units_per_em())
 }
 
-fn wrap(face: &Face<'_>, lines: &[String]) -> Result<Vec<String>> {
+fn wrap(face: &Face<'_>, lines: &[String], width: f32, max_lines: usize) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    let limit = (W - 2.0 * MARGIN) / 10.5;
+    let limit = (width - 2.0 * MARGIN) / BODY_SIZE;
     for source in lines {
         let mut line = String::new();
         let mut width = 0.0;
@@ -60,7 +61,7 @@ fn wrap(face: &Face<'_>, lines: &[String]) -> Result<Vec<String>> {
             let advance = units(face, glyph(face, ch).0);
             if ch == '\n' || width + advance > limit {
                 out.push(std::mem::take(&mut line));
-                if out.len() > LINES_PER_PAGE * MAX_PAGES {
+                if out.len() > max_lines {
                     return Err(Error::Print("PRINT_TOO_LONG"));
                 }
                 width = 0.0;
@@ -103,35 +104,40 @@ fn text(
         .end_text();
 }
 
-pub(crate) fn render(doc: &Document, mark: Mark, issue: &str) -> Result<Vec<u8>> {
+pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> Result<Vec<u8>> {
+    let (w, h) = paper.size_mm();
+    let (width, height) = (w * 72.0 / 25.4, h * 72.0 / 25.4);
+    let lines_per_page = ((height - FIRST_LINE - LAST_LINE) / LINE_HEIGHT).floor() as usize + 1;
     let f = Face::parse(FONT, 0).map_err(|_| Error::Unavailable)?;
-    let lines = wrap(&f, &doc.lines)?;
+    let lines = wrap(&f, &doc.lines, width, lines_per_page * MAX_PAGES)?;
+    let title_width: f32 = doc.title.nfc().map(|ch| units(&f, glyph(&f, ch).0)).sum();
+    let title_size = 17.0_f32.min((width - 2.0 * MARGIN) / title_width);
     let mut pdf = Pdf::new();
     let [root, pages, font, cid, descriptor, font_data, unicode] =
         [1, 2, 3, 4, 5, 6, 7].map(Ref::new);
     pdf.catalog(root).pages(pages).lang(TextStr("vi"));
-    let n = lines.len().div_ceil(LINES_PER_PAGE) as i32;
+    let n = lines.len().div_ceil(lines_per_page) as i32;
     pdf.pages(pages)
         .kids((0..n).map(|i| Ref::new(8 + 2 * i)))
         .count(n);
     let mut used = BTreeMap::new();
-    for (i, rows) in lines.chunks(LINES_PER_PAGE).enumerate() {
+    for (i, rows) in lines.chunks(lines_per_page).enumerate() {
         let page = Ref::new(8 + 2 * i as i32);
         let body = Ref::new(9 + 2 * i as i32);
         pdf.page(page)
             .parent(pages)
-            .media_box(Rect::new(0.0, 0.0, W, H))
+            .media_box(Rect::new(0.0, 0.0, width, height))
             .contents(body)
             .resources()
             .fonts()
             .pair(TEXT, font);
         let mut c = Content::new();
         c.set_fill_rgb(0.04, 0.22, 0.28);
-        text(&mut c, &f, &mut used, H - 45.0, 17.0, &doc.title);
-        text(&mut c, &f, &mut used, H - 64.0, 10.5, issue);
+        text(&mut c, &f, &mut used, height - 45.0, title_size, &doc.title);
+        text(&mut c, &f, &mut used, height - 64.0, BODY_SIZE, issue);
         if !mark.label().is_empty() {
             c.set_fill_rgb(0.58, 0.10, 0.12);
-            text(&mut c, &f, &mut used, H - 83.0, 14.0, mark.label());
+            text(&mut c, &f, &mut used, height - 83.0, 14.0, mark.label());
         }
         c.set_fill_rgb(0.05, 0.08, 0.11);
         for (row, line) in rows.iter().enumerate() {
@@ -139,8 +145,8 @@ pub(crate) fn render(doc: &Document, mark: Mark, issue: &str) -> Result<Vec<u8>>
                 &mut c,
                 &f,
                 &mut used,
-                H - 112.0 - row as f32 * 14.0,
-                10.5,
+                height - FIRST_LINE - row as f32 * LINE_HEIGHT,
+                BODY_SIZE,
                 line,
             );
         }
@@ -150,7 +156,7 @@ pub(crate) fn render(doc: &Document, mark: Mark, issue: &str) -> Result<Vec<u8>>
             &mut used,
             30.0,
             9.0,
-            &format!("Trang {}/{} · F4", i + 1, n),
+            &format!("Trang {}/{} · {}", i + 1, n, paper.code()),
         );
         pdf.stream(body, &c.finish());
     }

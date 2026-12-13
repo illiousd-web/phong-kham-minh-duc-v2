@@ -32,7 +32,7 @@ public sealed record DrugSale(long SaleId, long VisitId, long PatientId, string 
 public sealed record ReturnLine(string DrugCode, string Name, long Quantity, [property: JsonRequired] Money Amount,
     SaleLot[] Lots, string? Unit = null);
 public sealed record SaleReturn(long RequestId, long SaleId, ReturnLine[] Lines, [property: JsonRequired] Money Amount,
-    string Reason, string Status, long ActorId, string? Method = null, string? TransactionCode = null);
+    string Reason, string Status, long ActorId, string? Method = null, string? TransactionCode = null, long? RefundId = null);
 public sealed record ReturnDisposal(long RefundId, long SaleId, string DrugCode, string Name, string Unit,
     long LotId, string LotNumber, DateOnly ExpiresOn, long Quantity, string Reason, DateTimeOffset CreatedAt,
     [property: JsonRequired] bool Acknowledged, DateTimeOffset? AcknowledgedAt, string? AcknowledgedBy,

@@ -476,8 +476,12 @@ impl Session<'_> {
     }
 
     pub(super) async fn service_receipt_for_print(&self, visit: i64) -> Result<Value> {
-        self.checked_visit(visit, None, VisitAction::BillReception)
+        let row = self
+            .checked_visit(visit, None, VisitAction::BillReception)
             .await?;
+        if row.get::<_, &str>("status") == "cancelled" {
+            return Err(Error::Print("PRINT_NOT_READY"));
+        }
         let bill = self.bill_detail(visit).await?;
         if bill.amounts.is_none()
             || bill.data["paid_at"].is_null()
@@ -539,8 +543,12 @@ impl Session<'_> {
         };
         // Cross-actor serialization. The second statement under READ COMMITTED
         // sees any winner even if it did not mutate the clinical row itself.
-        self.checked_visit(r.visit_id, Some(r.visit_version), visit_action)
+        let row = self
+            .checked_visit(r.visit_id, Some(r.visit_version), visit_action)
             .await?;
+        if action == Print && row.get::<_, &str>("status") == "cancelled" {
+            return Err(Error::BillLocked);
+        }
         let bill = self.bill_detail(r.visit_id).await?;
         let amounts = bill.amounts.ok_or(Error::BillCheck)?;
         if bill.version != r.version {

@@ -59,14 +59,24 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
-                <Grid Margin="0,0,0,14">
+                <Grid Margin="0,0,0,14" ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
                     <StackPanel Spacing="4">
                         <TextBlock x:Name="PageTitle" FontSize="{StaticResource ClinicTitleSize}" FontWeight="SemiBold"
                                    AutomationProperties.HeadingLevel="Level1" />
                         <TextBlock x:Name="IdentityLabel" Foreground="{StaticResource ClinicQuiet}" />
                     </StackPanel>
-                    <Button x:Name="PrintButton" Content="In  ·  F4" Click="PrintClicked" HorizontalAlignment="Right"
-                            VerticalAlignment="Center" AutomationProperties.AcceleratorKey="F4" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Spacing="8">
+                        <ComboBox x:Name="DocumentChoice" AutomationProperties.Name="Chứng từ cần in"
+                                  MaxWidth="295" Visibility="Collapsed" />
+                        <ComboBox x:Name="PaperChoice" AutomationProperties.Name="Khổ giấy in PDF"
+                                  MinWidth="80" Visibility="Collapsed" />
+                        <Button x:Name="PrintButton" Content="In  ·  F4" Click="PrintClicked"
+                                VerticalAlignment="Center" AutomationProperties.AcceleratorKey="F4" />
+                    </StackPanel>
                 </Grid>
                 <ContentControl x:Name="PageContent" Grid.Row="1" HorizontalContentAlignment="Stretch"
                                 VerticalContentAlignment="Stretch" />

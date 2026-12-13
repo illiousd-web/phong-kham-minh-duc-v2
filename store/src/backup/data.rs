@@ -287,7 +287,7 @@ const TABLES: &[Table] = &[
     ),
     Table(
         "document_prints",
-        "!id:int8 kind:text document_id:int8 visit_id:int8 revision:text print_number:int8 actor_id:int8 printed_at:timestamptz snapshot:jsonb",
+        "!id:int8 kind:text document_id:int8 visit_id:int8 paper:text revision:text print_number:int8 actor_id:int8 printed_at:timestamptz snapshot:jsonb",
     ),
     Table(
         "audit_log",

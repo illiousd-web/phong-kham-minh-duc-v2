@@ -19,6 +19,8 @@ internal static class K18Cases
         yield return ("K18: stale or lost response never replays; refresh invalidates old row", Stale);
         yield return ("K18: inconsistent totals and cancelled visits block payment", Invalid);
         yield return ("K18: K13 reserved codes, K16 labels, no correction of CLS", Integration);
+        yield return ("K21: reception prints approved CLS results only, no editor access", ApprovedResults);
+        yield return ("K21: CLS print picker scopes order, payment and approved refund separately", Documents);
     }
 
     private static void Check(bool condition, string why)
@@ -82,7 +84,7 @@ internal static class K18Cases
         var row = desk.Orders.Single();
         await Reject<ClsError>(() => desk.PayAsync(row, "cash", "", default));
         await Reject<ClsError>(() => desk.PerformAsync(row, default));
-        Check(desk.Available.Count == 0 && !NavigationPolicy.CanPrint(Screen.Cls, ["manager"]), "no manager collection");
+        Check(desk.Available.Count == 0 && desk.Printable(row).Count == 0, "no manager collection");
         using var lab = new Server();
         await Reject<ClsError>(async () => await (await lab.Open("lab")).LoadAsync(7, null, default));
         using var cashier = new Server();
@@ -272,6 +274,61 @@ internal static class K18Cases
         Check(!desk.CanPay(desk.Orders.Single()), "cancelled");
     }
 
+    private static async Task ApprovedResults()
+    {
+        using var server = new Server { Performed = true };
+        var desk = await server.Open("reception");
+        Check(!NavigationPolicy.Allows(Screen.Lab, ["reception"]) &&
+            !NavigationPolicy.Allows(Screen.Imaging, ["reception"]) &&
+            NavigationPolicy.Resolve(true, ["reception"], Screen.Cls, 4) == Shortcut.PrintPreview,
+            "reception stays on the CLS desk");
+        async Task<IReadOnlyList<PrintChoice>> Load()
+        {
+            await desk.LoadAsync(null, null, default);
+            return desk.Printable(desk.Orders.Single());
+        }
+        Check((await Load()).Count == 0, "no draft results");
+        var before = desk.Orders.Single();
+        server.LabApproved = true;
+        Check((await Load()).Single() is { Kind: PrintKind.Lab, Id: 11 } && desk.Printable(before).Count == 0,
+            "approved unpaid lab, no stale rows");
+        server.ImagingApproved = true;
+        server.LabApproved = false;
+        Check((await Load()).Single() is { Kind: PrintKind.Imaging, Id: 11 }, "approved unpaid imaging");
+        server.LabApproved = true;
+        server.Performed = false;
+        Check((await Load()).Count == 0, "no unperformed order");
+        server.Performed = server.Cancelled = true;
+        Check((await Load()).Count == 0, "cancelled visit wins over both approved flags");
+        server.Cancelled = false;
+        server.State = "cancelled";
+        server.Due = 0;
+        Check((await Load()).Count == 0 && server.Writes == 0, "cancelled order and no automatic issue");
+    }
+
+    private static async Task Documents()
+    {
+        using var server = new Server { State = "paid", Paid = 1520 };
+        var owner = await server.Open("doctor");
+        await owner.LoadAsync(7, null, default);
+        Check(owner.Printable(owner.Orders.Single()).Single() is { Kind: PrintKind.ClsOrder, Id: 11 }, "owner order only");
+        var reception = await server.Open("reception");
+        await reception.LoadAsync(null, null, default);
+        Check(reception.Printable(reception.Orders.Single()).Single() is { Kind: PrintKind.ClsReceipt, Id: 11 },
+            "payment by order foreign key, no order form");
+        server.State = "refunded";
+        server.Refunded = 80;
+        var manager = await server.Open("manager");
+        await manager.LoadAsync(null, null, default);
+        Check(manager.Printable(manager.Orders.Single()).Count == 0, "no invented refund ID");
+        server.ApprovedRefundId = 77;
+        await manager.LoadAsync(null, null, default);
+        Check(manager.Printable(manager.Orders.Single()).Single() is { Kind: PrintKind.Refund, Id: 77 },
+            "manager, by approved adjustment ID only");
+        await reception.LoadAsync(null, null, default);
+        Check(reception.Printable(reception.Orders.Single()).Single().Kind == PrintKind.ClsReceipt, "no refund at reception");
+    }
+
     private static async Task Integration()
     {
         var prices = new PriceList(1, null, null, [new("KHAM", "Khám bệnh", new(1)), new("CLS_9000001", "Giả", new(10))]);
@@ -296,7 +353,8 @@ internal static class K18Cases
         private readonly HashSet<string> keys = [];
         public long Paid, Due = 1520, Refunded;
         public string State = "open";
-        public bool Performed;
+        public bool Performed, LabApproved, ImagingApproved;
+        public long? ApprovedRefundId;
         private ClsAdjustment? pending, decided;
         public int Writes, Confirms, Fail;
         public bool Accept = true, Owner = true, Cancelled, WrongBalance;
@@ -338,7 +396,7 @@ internal static class K18Cases
                     "cls/orders" or "cls/orders?visit_id=7" => Reply(new { items = new[] { new { id = 11, visit_id = 7,
                         patient_code = "BN-GIA", patient_name = "Tên giả", code = "9000002", name = "Giả",
                         visit_status = Cancelled ? "cancelled" : "in_progress", total = 1520, Paid, Due,
-                        status = State, pending_adjustment = pending, Refunded,
+                        status = State, pending_adjustment = pending, Refunded, LabApproved, ImagingApproved, ApprovedRefundId,
                         remaining = WrongBalance ? 0 : State == "open" ? Due : 0, Performed } } }),
                     _ => throw new Exception("unexpected GET")
                 };

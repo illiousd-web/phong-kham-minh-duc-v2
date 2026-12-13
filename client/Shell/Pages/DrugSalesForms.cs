@@ -105,6 +105,7 @@ internal sealed partial class DrugSalesPage
     {
         ResetDetail();
         selected = sale;
+        showDocuments(desk.Printable(sale));
         var preview = ReceiptText.Preview(sale);
         Title($"Phiếu bán thuốc #{sale.SaleId} · {SaleRules.Status(sale.Status)}");
         foreach (var text in preview.Lines) detail.Children.Add(Text(text));
@@ -112,7 +113,7 @@ internal sealed partial class DrugSalesPage
             detail.Children.Add(Text($"Đề nghị trả thuốc #{pending} đang chờ duyệt. Không hủy phiếu hoặc gửi thêm đề nghị."));
         if (desk.Reception)
         {
-            detail.Children.Add(Text($"Đã cấp {sale.PrintCount} bản · F4 xem trước PDF biên lai thuốc F4.", "ClinicQuiet"));
+            detail.Children.Add(Text($"Đã cấp {sale.PrintCount} bản · F4 xem trước PDF và chọn khổ giấy.", "ClinicQuiet"));
             if (!sale.PendingId.HasValue && sale.Status is ("paid" or "partial_return"))
             {
                 Title("Trả thuốc · Chờ quản lý duyệt");
@@ -139,6 +140,7 @@ internal sealed partial class DrugSalesPage
 
     private void Return(SaleReturn row)
     {
+        showDocuments(desk.Printable(row));
         Title(SaleRules.Status(row.Status));
         detail.Children.Add(Text(DrugSaleDesk.ReturnDetails(row)));
         if (row.Status == "approved")

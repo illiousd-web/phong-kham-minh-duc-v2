@@ -40,7 +40,7 @@ pub(super) enum VisitAction {
 }
 
 impl Session<'_> {
-    fn authorize_visit(&self, action: VisitAction, row: Option<&Row>) -> Result<()> {
+    pub(super) fn authorize_visit(&self, action: VisitAction, row: Option<&Row>) -> Result<()> {
         use VisitAction::*;
         let doctor = Permission::Examine.allows(&self.user.roles);
         let manager = Permission::ManageVisit.allows(&self.user.roles);

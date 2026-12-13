@@ -108,13 +108,29 @@ impl Session<'_> {
     // A single serialization point covers requests, decisions, cancellation
     // and print numbering. Reread the projection *after* waiting on the lock.
     pub(in crate::clinic) async fn lock_sale(&self, id: i64) -> Result<Value> {
+        let visit: i64 = self
+            .tx
+            .query_opt("SELECT visit_id FROM v2.drug_sales WHERE id=$1", &[&id])
+            .await?
+            .ok_or(Error::MissingRecord)?
+            .get(0);
+        // Align legacy sale print/cancel/return with K21: visit before sale.
+        let state = self
+            .tx
+            .query_one(
+                "SELECT status FROM v2.visits WHERE id=$1 FOR NO KEY UPDATE",
+                &[&visit],
+            )
+            .await?;
+        if state.get::<_, &str>(0) == "cancelled" {
+            return Err(Error::BillLocked);
+        }
         self.tx
-            .query_opt(
+            .query_one(
                 "SELECT id FROM v2.drug_sales WHERE id=$1 FOR NO KEY UPDATE",
                 &[&id],
             )
-            .await?
-            .ok_or(Error::MissingRecord)?;
+            .await?;
         self.receipt(id).await
     }
 

@@ -32,10 +32,13 @@ public static class NavigationPolicy
     public static bool CanPrint(Screen screen, IReadOnlyCollection<string> roles) =>
         screen switch
         {
-            Screen.Billing or Screen.DrugSales => roles.Contains("reception"),
-            Screen.Settlement or Screen.Cls or Screen.Prices or Screen.Stock or Screen.Accounts or Screen.Catalogs
-                or Screen.ClinicProfile or Screen.Practitioners or Screen.MyPassword => false,
-            _ => Allows(screen, roles)
+            // Screen-level eligibility only. Each desk supplies the specific
+            // closed documents for the selected source and the session roles.
+            Screen.Billing or Screen.DrugSales => roles.Contains("reception") || roles.Contains("manager"),
+            Screen.Settlement => roles.Contains("manager"),
+            Screen.Exam or Screen.Prescription or Screen.Lab or Screen.Imaging or Screen.Cls or Screen.Reports =>
+                Allows(screen, roles),
+            _ => false
         };
 
     public static Shortcut Resolve(bool signedIn, IReadOnlyCollection<string> roles, Screen? screen, int key)
