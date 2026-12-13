@@ -301,7 +301,7 @@ impl Session<'_> {
         ).await?.get(0);
         self.log_clinic(
             if adjusting { "lab.adjust" } else { "lab.enter" },
-            Some(patient),
+            None,
             Some(visit),
         )
         .await?;
@@ -349,7 +349,7 @@ impl Session<'_> {
                 &[&input.version_id, &entered, &self.user.id],
             )
             .await?;
-        self.log_clinic("lab.approve", Some(order.get(1)), Some(order.get(2)))
+        self.log_clinic("lab.approve", None, Some(order.get(2)))
             .await?;
         // This immutable event makes the displayed version and its recorded
         // name/unit/reference/flag official without reinterpreting at approval.

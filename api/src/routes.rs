@@ -1406,7 +1406,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 96);
+    assert_eq!(keys.len(), 100);
 }
 
 #[tokio::test]
