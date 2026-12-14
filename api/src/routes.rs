@@ -14,6 +14,8 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Endpoint {
+    GroupExamQuery,
+    GroupExamCommand,
     AppointmentList,
     AppointmentSearch,
     AppointmentPatients,
@@ -146,6 +148,7 @@ impl Endpoint {
     fn access(self) -> Access {
         use Permission::*;
         match self {
+            GroupExamQuery | GroupExamCommand => Access::Required(GroupExam),
             AppointmentList
             | AppointmentSearch
             | AppointmentPatients
@@ -224,6 +227,8 @@ impl Endpoint {
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (MethodFilter::POST, "group-exam/query", GroupExamQuery),
+    (MethodFilter::POST, "group-exam/command", GroupExamCommand),
     (MethodFilter::GET, "appointments", AppointmentList),
     (MethodFilter::POST, "appointments", AppointmentCreate),
     (MethodFilter::POST, "appointments/search", AppointmentSearch),
@@ -449,7 +454,10 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
     for &(method, path, op) in ROUTES {
         // At most 30 service names of 80 Unicode characters; JSON serializers
         // can escape a non-BMP character as two six-byte surrogate sequences.
-        let max_bytes = if op == AppointmentCreate {
+        let max_bytes = if matches!(op, GroupExamQuery | GroupExamCommand) {
+            // Allow a bounded 256 KiB CSV encoded as JSON even if characters are escaped.
+            2 * 1024 * 1024
+        } else if op == AppointmentCreate {
             // WinUI JSON may use two six-byte escapes per Unicode scalar.
             // 500 for reason + 1,000 for preparation, plus IDs, time and syntax.
             use store::clinic::appointments::{PREPARATION_LIMIT, REASON_LIMIT};
@@ -491,6 +499,9 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
                         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
                             let mut r = match op {
                                 EcgUpload => failure(Error::Imaging("ECG_SIZE_LIMIT")),
+                                GroupExamQuery | GroupExamCommand => {
+                                    failure(Error::GroupExam("GROUP_BODY_LIMIT"))
+                                }
                                 AppointmentCreate
                                 | AppointmentCancel
                                 | AppointmentReschedule
@@ -660,6 +671,71 @@ fn failure(e: Error) -> Response {
             "STOCK_REVERSED",
             "Không thể đảo dòng đã đảo hoặc dòng đảo",
         ),
+        GroupRoster(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "GROUP_ROSTER_INVALID",
+            "Danh sách khám đoàn có dòng không hợp lệ. Chưa ghi bất kỳ dòng nào.",
+        ),
+        GroupExam(code) => {
+            let (status, code, message) = match code {
+                "GROUP_BODY_LIMIT" => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    code,
+                    "Nội dung gửi quá lớn. Tệp danh sách CSV tối đa 256 KiB.",
+                ),
+                "GROUP_NOT_FOUND" => (
+                    StatusCode::NOT_FOUND,
+                    code,
+                    "Không tìm thấy hồ sơ khám đoàn.",
+                ),
+                "GROUP_DUPLICATE" => (
+                    StatusCode::CONFLICT,
+                    code,
+                    "Mã hoặc hồ sơ khám đoàn đã tồn tại.",
+                ),
+                "GROUP_STATE" => (
+                    StatusCode::CONFLICT,
+                    code,
+                    "Trạng thái hồ sơ khám đoàn không còn phù hợp. Hãy tải lại.",
+                ),
+                "GROUP_AMOUNT" => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    code,
+                    "Số tiền không hợp lệ hoặc vượt số còn lại.",
+                ),
+                "GROUP_STALE" => (
+                    StatusCode::CONFLICT,
+                    code,
+                    "Dữ liệu khám đoàn đã thay đổi. Hãy tải lại.",
+                ),
+                field if field.starts_with("GROUP_") => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    code,
+                    "Kiểm tra dữ liệu khám đoàn trước khi lưu.",
+                ),
+                field if field.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "KSK_FIELD",
+                    match field {
+                        "date" | "from" | "to" | "birth_date" | "signed_on" | "valid_from"
+                        | "valid_to" | "exam_date" => {
+                            "Kiểm tra ngày hợp lệ và thứ tự ngày của hồ sơ khám đoàn."
+                        }
+                        "code" | "member_code" => {
+                            "Mã chỉ gồm 1–32 chữ không dấu, chữ số, gạch ngang hoặc gạch dưới."
+                        }
+                        "tax_code" => "Mã số thuế cần gồm 10 hoặc 13 chữ số.",
+                        "phone" => "Số điện thoại không hợp lệ.",
+                        "email" => "Địa chỉ email không hợp lệ.",
+                        "name" | "full_name" => "Nhập tên hợp lệ, không vượt độ dài cho phép.",
+                        "csv" => "Chọn tệp CSV UTF-8 hợp lệ trong giới hạn cho phép.",
+                        _ => "Kiểm tra trường dữ liệu của hồ sơ khám đoàn.",
+                    },
+                ),
+                literal => (StatusCode::UNPROCESSABLE_ENTITY, "KSK_FIELD", literal),
+            };
+            (status, code, message)
+        }
         AppointmentField(field) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "APPOINTMENT_FIELD",
@@ -717,6 +793,7 @@ fn failure(e: Error) -> Response {
             match field {
                 "paper" => "Chỉ hỗ trợ khổ giấy A4, A5 hoặc F4.",
                 "appointment_paper" => "Giấy hẹn chỉ hỗ trợ khổ A4 dọc.",
+                "ksk_receipt_paper" => "Biên nhận khám đoàn chỉ hỗ trợ khổ A4 dọc.",
                 _ => "Giá trị trường không hợp lệ hoặc còn thiếu",
             },
         ),
@@ -1037,6 +1114,12 @@ fn failure(e: Error) -> Response {
         StockUnit => body["field"] = json!("unit"),
         StockInvalid(field) | Field(field) => body["field"] = json!(field),
         AdministrativeField(field) | AppointmentField(field) => body["field"] = json!(field),
+        GroupExam(field)
+            if !field.is_empty() && field.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+        {
+            body["field"] = json!(field);
+        }
+        GroupRoster(errors) => body["errors"] = errors,
         RxOverrideReason => body["field"] = json!("override_reason"),
         RxLine { line, field, .. } => {
             body["line"] = json!(line);
@@ -1229,6 +1312,7 @@ async fn dispatch(
             | AppointmentReschedule
             | AppointmentCancel
             | AppointmentStatus
+            | GroupExamCommand
     ) {
         client
             .batch_execute("SET default_transaction_isolation TO 'read committed'")
@@ -1373,6 +1457,12 @@ async fn perform(
 ) -> Result<Value> {
     use store::clinic::{Creation, sales, settlement, stock};
     match op {
+        GroupExamQuery => return session.group_exam_query(parse(body)?).await,
+        GroupExamCommand => {
+            return session
+                .group_exam_command(key(headers)?, parse(body)?)
+                .await;
+        }
         AppointmentList
         | AppointmentSearch
         | AppointmentPatients
@@ -1802,6 +1892,7 @@ fn every_route_has_an_explicit_policy() {
     for &(method, path, op) in ROUTES {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
+            "group-exam/query" | "group-exam/command" => Access::Required(Permission::GroupExam),
             "appointments"
             | "appointments/search"
             | "appointments/patients"
@@ -1899,7 +1990,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 123);
+    assert_eq!(keys.len(), 125);
 }
 
 #[tokio::test]

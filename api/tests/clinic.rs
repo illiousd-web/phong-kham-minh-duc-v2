@@ -747,3 +747,11 @@ mod ecg;
 
 #[path = "clinic/appointments.rs"]
 mod appointments;
+
+#[path = "clinic/group_exam.rs"]
+mod group_exam;
+#[path = "clinic/group_exam_money.rs"]
+mod group_exam_money;
+
+#[path = "clinic/group_exam_print.rs"]
+mod group_exam_print;

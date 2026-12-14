@@ -5,6 +5,8 @@ mod appointments_migration_tests;
 pub mod auth;
 pub mod backup;
 pub mod clinic;
+#[cfg(test)]
+mod group_exam_migration_tests;
 mod local;
 pub mod practitioner;
 pub mod transfer;
@@ -45,6 +47,11 @@ const STEPS: &[&str] = &[
     concat!(
         include_str!("../migrations/025.sql"),
         include_str!("../migrations/025_k22_appointment_prints.sql"),
+    ),
+    concat!(
+        include_str!("../migrations/026.sql"),
+        include_str!("../migrations/026_k25_money.sql"),
+        include_str!("../migrations/026_k25_print.sql"),
     ),
 ];
 

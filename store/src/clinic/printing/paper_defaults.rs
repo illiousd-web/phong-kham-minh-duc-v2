@@ -44,12 +44,16 @@ impl Session<'_> {
         kind: Kind,
         explicit: Option<&str>,
     ) -> Result<Paper> {
-        // K22 giấy hẹn has a fixed A4 portrait layout and is not a
-        // manager-configurable medical/financial document default.
-        if matches!(kind, Kind::Appointment) {
+        // Internal appointment notices and K25 group receipts both have fixed
+        // A4 portrait and do not alter the ten configurable K21 defaults.
+        if matches!(kind, Kind::Appointment | Kind::KskReceipt) {
             return match explicit {
                 None | Some("A4") => Ok(Paper::A4),
-                Some(_) => Err(Error::Field("appointment_paper")),
+                Some(_) => Err(Error::Field(if matches!(kind, Kind::Appointment) {
+                    "appointment_paper"
+                } else {
+                    "ksk_receipt_paper"
+                })),
             };
         }
         if let Some(paper) = explicit {

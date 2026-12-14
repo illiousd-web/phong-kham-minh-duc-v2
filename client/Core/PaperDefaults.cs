@@ -25,7 +25,7 @@ public sealed partial class ClinicApi
     private const string DefaultsPath = "printing/paper-defaults";
     // The three independent refund sources share one configuration entry.
     private static readonly Dictionary<string, PrintKind> PaperKinds = Enum.GetValues<PrintKind>()
-        .Where(k => k is not (PrintKind.ServiceRefund or PrintKind.DrugRefund or PrintKind.Appointment)).ToDictionary(PrintCode);
+        .Where(k => k is not (PrintKind.ServiceRefund or PrintKind.DrugRefund or PrintKind.Appointment or PrintKind.KskReceipt)).ToDictionary(PrintCode);
     private sealed record PaperEntry(string Kind, string Paper);
     private sealed record PaperList(PaperEntry[] Items);
 

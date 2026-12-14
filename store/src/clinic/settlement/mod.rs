@@ -268,6 +268,9 @@ impl Session<'_> {
                     SELECT actor_id FROM v2.cls_payments,bounds
                         WHERE paid_at>=start_at AND paid_at<end_at
                     UNION ALL
+                    SELECT actor_id FROM v2.ksk_postings,bounds
+                        WHERE kind='pay' AND created_at>=start_at AND created_at<end_at
+                    UNION ALL
                     SELECT actor_id FROM v2.drug_sales,bounds
                         WHERE paid_at>=start_at AND paid_at<end_at
                  ) SELECT CASE WHEN min(actor)=max(actor) THEN min(actor) END FROM collectors",

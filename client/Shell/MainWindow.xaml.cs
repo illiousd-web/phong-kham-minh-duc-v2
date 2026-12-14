@@ -23,6 +23,7 @@ public sealed partial class MainWindow : Window
     private readonly DialogGate dialogs = new();
     private ReceptionPage? receptionPage;
     private AppointmentPage? appointmentPage;
+    private GroupExamPage? groupExamPage;
     private QueuePage? queuePage;
     private ExamPage? examPage;
     private PrescriptionPage? prescriptionPage;
@@ -199,7 +200,7 @@ public sealed partial class MainWindow : Window
     {
         if (closed || changingPage || printing || dialogs.IsOpen ||
             session?.User is not Identity user || !NavigationPolicy.Allows(target, user.Roles)) return;
-        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true || appointmentPage?.IsWorking == true ||
+        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true || groupExamPage?.IsWorking == true || appointmentPage?.IsWorking == true ||
             (screen == target && visitId is null && !closeExam && appointment is null)) return;
         changingPage = true;
         try
@@ -243,6 +244,8 @@ public sealed partial class MainWindow : Window
         paperDefaultsPage = null;
         appointmentPage?.Dispose();
         appointmentPage = null;
+        groupExamPage?.Dispose();
+        groupExamPage = null;
         catalogPage?.Dispose();
         catalogPage = null;
         accountPage?.Dispose();
@@ -256,6 +259,7 @@ public sealed partial class MainWindow : Window
         {
             Screen.Queue => queuePage ??= new QueuePage(clinic!, dialogs, workspaceLifetime!.Token, OpenExamAsync, OpenAppointmentAsync),
             Screen.Reception => receptionPage ??= new ReceptionPage(clinic!, dialogs, workspaceLifetime!.Token, OpenAppointmentAsync),
+            Screen.GroupExam => groupExamPage = new GroupExamPage(this, clinic!, dialogs, workspaceLifetime!.Token, SetDocuments),
             Screen.Appointments => appointmentPage = new AppointmentPage(clinic!, dialogs, workspaceLifetime!.Token, appointment),
             Screen.Exam when visitId is long id => examPage = new ExamPage(clinic!, id, dialogs,
                 () => NavigateAsync(Screen.Exam, closeExam: true), workspaceLifetime!.Token, OpenPrescriptionAsync,
@@ -300,7 +304,7 @@ public sealed partial class MainWindow : Window
     private async void WindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         if (allowClose) return;
-        if (billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true || appointmentPage?.IsWorking == true || printing) { args.Cancel = true; return; }
+        if (billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true || groupExamPage?.IsWorking == true || appointmentPage?.IsWorking == true || printing) { args.Cancel = true; return; }
         if (examPage is null && prescriptionPage is null && labPage is null && imagingPage is null && paperDefaultsPage is null) return;
         if (imagingPage?.HasChanges != true && labPage?.HasChanges != true && examPage?.RequiresCloseGuard != true && prescriptionPage?.RequiresCloseGuard != true &&
             paperDefaultsPage?.HasChanges != true && !dialogs.IsOpen && !printing) return;
@@ -320,7 +324,7 @@ public sealed partial class MainWindow : Window
 
     private async void LogoutClicked(object sender, RoutedEventArgs args)
     {
-        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true || appointmentPage?.IsWorking == true) return;
+        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true || groupExamPage?.IsWorking == true || appointmentPage?.IsWorking == true) return;
         if (examPage is not null || prescriptionPage is not null || labPage is not null || imagingPage is not null || paperDefaultsPage is not null)
         {
             changingPage = true;
@@ -405,6 +409,8 @@ public sealed partial class MainWindow : Window
         paperDefaultsPage = null;
         appointmentPage?.Dispose();
         appointmentPage = null;
+        groupExamPage?.Dispose();
+        groupExamPage = null;
         catalogPage?.Dispose();
         catalogPage = null;
         accountPage?.Dispose();
@@ -420,7 +426,7 @@ public sealed partial class MainWindow : Window
     private async void PrintClicked(object sender, RoutedEventArgs args) => await PreviewAsync();
 
     private static bool UsesDocumentChoice(Screen active) =>
-        active is Screen.Cls or Screen.Settlement or Screen.Reports or Screen.Billing or Screen.DrugSales;
+        active is Screen.GroupExam or Screen.Cls or Screen.Settlement or Screen.Reports or Screen.Billing or Screen.DrugSales;
 
     // The list is rebuilt when a row/day is selected, cleared or refreshed.
     // Do not reveal hidden editing pages to print approved results at reception.
@@ -453,7 +459,7 @@ public sealed partial class MainWindow : Window
     {
         if (printing || changingPage || dialogs.IsOpen || prescriptionPage?.IsWorking == true ||
             clsPage?.IsWorking == true || settlementPage?.IsWorking == true || billingPage?.IsWorking == true ||
-            salesPage?.IsWorking == true || appointmentPage?.IsWorking == true || screen is not Screen active || session?.User is not Identity user ||
+            salesPage?.IsWorking == true || groupExamPage?.IsWorking == true || appointmentPage?.IsWorking == true || screen is not Screen active || session?.User is not Identity user ||
             PrintButton.Visibility != Visibility.Visible || !NavigationPolicy.CanPrint(active, user.Roles)) return;
         printing = true;
         try
@@ -488,6 +494,7 @@ public sealed partial class MainWindow : Window
     private string Label(Screen value) => value switch
     {
         Screen.Reception => "Tiếp đón", Screen.Queue => "Hàng chờ", Screen.Appointments => "Lịch hẹn",
+        Screen.GroupExam => "Khám sức khỏe đoàn",
         Screen.Exam => "Phiếu khám", Screen.Prescription => "Kê đơn",
         Screen.Cls => "Cận lâm sàng", Screen.Lab => "Kết quả xét nghiệm",
         Screen.Imaging => "Chẩn đoán hình ảnh", Screen.Billing => "Thu tiền dịch vụ", Screen.Prices => "Bảng giá",

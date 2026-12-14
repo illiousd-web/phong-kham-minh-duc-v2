@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 mod appointment;
 mod extra;
+mod ksk;
 mod paper_defaults;
 pub use paper_defaults::PaperDefaultsPatch;
 
@@ -26,6 +27,7 @@ pub enum Kind {
     DrugRefund,
     Settlement,
     Appointment,
+    KskReceipt,
 }
 impl Kind {
     fn code(self) -> &'static str {
@@ -43,6 +45,7 @@ impl Kind {
             Self::DrugRefund => "drug_refund",
             Self::Settlement => "settlement",
             Self::Appointment => "appointment",
+            Self::KskReceipt => "ksk_receipt",
         }
     }
     fn title(self) -> &'static str {
@@ -58,6 +61,7 @@ impl Kind {
             Self::Refund | Self::ServiceRefund | Self::DrugRefund => "PHIẾU HOÀN",
             Self::Settlement => "BẢNG QUYẾT TOÁN",
             Self::Appointment => "GIẤY HẸN",
+            Self::KskReceipt => "CHỨNG TỪ THANH TOÁN KHÁM ĐOÀN",
         }
     }
     fn is_clinical(self) -> bool {
@@ -74,6 +78,7 @@ impl Kind {
             Self::ServiceReceipt | Self::DrugReceipt | Self::ClsReceipt => Permission::Reception,
             Self::ClsOrder => Permission::Examine,
             Self::Appointment => Permission::ManageAppointments,
+            Self::KskReceipt => Permission::GroupFinance,
             Self::Refund | Self::ServiceRefund | Self::DrugRefund | Self::Settlement => {
                 Permission::BillManage
             }
@@ -593,6 +598,7 @@ impl Session<'_> {
                 | Kind::ServiceRefund
                 | Kind::DrugRefund
                 | Kind::Settlement
+                | Kind::KskReceipt
         ) {
             self.enter_ledger().await?;
         }
@@ -600,11 +606,13 @@ impl Session<'_> {
         // An appointment may be linked to a prior visit, but its lifecycle is
         // independent. Lock its own row as the serialization point before
         // reading status, revision or print count; never lock that prior visit.
-        let (appointment, visit, cancelled, appointment_cancelled) =
+        let (direct_source, visit, cancelled, appointment_cancelled) =
             if matches!(target.kind, Kind::Appointment) {
                 let (src, cancelled) = self.appointment_print_source(id).await?;
                 let visit = src.visit;
                 (Some(src), visit, false, cancelled)
+            } else if matches!(target.kind, Kind::KskReceipt) {
+                (Some(self.ksk_print_source(id).await?), None, false, false)
             } else {
                 let visit = match target.kind {
                     Kind::Exam | Kind::Prescription | Kind::ServiceReceipt => Some(id),
@@ -656,7 +664,7 @@ impl Session<'_> {
         } else {
             None
         };
-        let mut src = match appointment {
+        let mut src = match direct_source {
             Some(src) => src,
             None => self.print_source(&target, cancelled).await?,
         };

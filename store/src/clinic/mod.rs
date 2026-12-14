@@ -6,6 +6,8 @@ pub mod catalogs;
 pub mod cls;
 mod drugs;
 pub mod exam;
+pub mod group_exam;
+pub(crate) mod group_exam_money;
 pub mod imaging;
 pub mod lab;
 mod patients;
@@ -63,6 +65,7 @@ pub struct Assessment {
 
 #[derive(Serialize)]
 pub enum Creation {
+    Group(group_exam::Command),
     Appointment(appointments::Command),
     Settlement(settlement::Command),
     Cls(cls::Command),
@@ -131,6 +134,7 @@ impl Session<'_> {
 
     pub async fn create_record(&self, key: &str, command: Creation) -> Result<Value> {
         let (op, permission) = match &command {
+            Creation::Group(c) => c.policy(),
             Creation::Appointment(c) => c.policy(),
             Creation::Settlement(c) => c.policy(),
             Creation::Cls(c) => c.policy(),
@@ -193,6 +197,7 @@ impl Session<'_> {
             self.enter_ledger().await?;
         }
         let receipt = match command {
+            Creation::Group(c) => self.ksk_change(c).await?,
             Creation::Appointment(c) => self.change_appointment(c).await?,
             Creation::Settlement(c) => self.change_settlement(c).await?,
             Creation::Cls(c) => self.change_cls(c).await?,

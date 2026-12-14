@@ -24,6 +24,7 @@ fn candidate_codes(bytes: &[u8]) -> HashSet<String> {
         .filter_map(|row| row.get(0).filter(|s| digits(s, 7)).map(str::to_owned))
         .collect()
 }
+pub(crate) use input::well_quoted;
 pub use input::{BARE_CR_MESSAGE, MAX_BYTES, bare_cr_line};
 
 #[derive(Deserialize)]

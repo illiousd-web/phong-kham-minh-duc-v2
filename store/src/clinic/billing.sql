@@ -32,7 +32,9 @@ WITH ledger AS (
     LEFT JOIN v2.bill_adjustments d ON d.visit_id=v.id AND d.kind='discount'
     LEFT JOIN v2.bill_adjustments t ON t.visit_id=v.id AND t.kind<>'discount'
     LEFT JOIN LATERAL (SELECT * FROM v2.bill_prints WHERE visit_id=v.id ORDER BY print_number DESC LIMIT 1) pr ON true
-    WHERE NOT v.completed_before_k13 AND ($1::bigint IS NULL OR v.id=$1) AND v.id>$2
+    -- K25 admissions are invoiced to the company, never also via K13.
+    WHERE NOT EXISTS (SELECT FROM v2.ksk_members m WHERE m.visit_id=v.id)
+      AND NOT v.completed_before_k13 AND ($1::bigint IS NULL OR v.id=$1) AND v.id>$2
 )
 SELECT ledger.*,
     coalesce((SELECT jsonb_agg(jsonb_build_object('code',i.code,'name',i.name,'price',i.price)

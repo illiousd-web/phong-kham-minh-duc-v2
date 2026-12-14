@@ -256,6 +256,59 @@ impl Fixture {
               SELECT 2,'print.issue',1,id FROM v2.document_prints WHERE kind='appointment';
 
         "#).await.unwrap();
+        self.seed_group_exam().await;
+    }
+
+    async fn seed_group_exam(&self) {
+        // K25: all names, services, amounts and references are synthetic. The
+        // contract was signed before the current package changed price.
+        self.db.batch_execute(r#"
+            INSERT INTO v2.ksk_companies(code,name,active,search)
+              VALUES('DN_GIA','Doanh nghiệp GIẢ',true,'dn_gia doanh nghiep gia');
+            INSERT INTO v2.ksk_packages(code,name,items,amount,active,search)
+              VALUES('GOI_GIA','Gói GIẢ','[{"code":"DV_GIA","name":"Dịch vụ GIẢ","price":250}]',250,true,'goi gia');
+            INSERT INTO v2.ksk_contracts(company_id,package_id,package_version,number,signed_on,
+                valid_from,valid_to,value,status,snapshot,amount)
+              SELECT 1,id,version,'HD-GIA','2030-01-01','2030-01-01','2030-01-31',250,
+                  'active',jsonb_build_object('code',code,'name',name,'items',items),amount
+              FROM v2.ksk_packages;
+            UPDATE v2.ksk_packages SET amount=333,items=jsonb_set(items,'{0,price}','333'),version=2;
+            INSERT INTO v2.ksk_batches(contract_id,name,exam_date,amount)
+              VALUES(1,'Đợt GIẢ','2030-01-02',250);
+            INSERT INTO v2.visits(patient_id,registered_at) VALUES(1,v2.clinic_now());
+            INSERT INTO v2.ksk_members(batch_id,member_code,full_name,search_name,birth_date,
+                patient_id,visit_id,amount,admitted_at,admitted_by)
+              SELECT 1,'NV_GIA',p.full_name,p.search_name,p.birth_date,p.id,v.id,250,v.registered_at,2
+              FROM v2.patients p JOIN v2.visits v ON v.patient_id=p.id WHERE v.status='registered';
+            INSERT INTO v2.ksk_events(actor_id,action,entity_id,details)
+              SELECT admitted_by,'ksk.admit',id,jsonb_build_object('id',id,'visit_id',visit_id)
+              FROM v2.ksk_members;
+            INSERT INTO v2.transfer_references VALUES
+              ('k25thugia','K25-THU-GIA','ksk_payment',1),('k25hoangia','K25-HOAN-GIA','ksk_refund',2);
+            INSERT INTO v2.ksk_postings(batch_id,kind,original_id,amount,method,transaction_code,
+                note,actor_id,actor_name,due,paid_before,paid_after,company_name,contract_number,batch_name)
+              VALUES(1,'pay',NULL,200,'transfer','K25-THU-GIA',NULL,2,'Quản lý GIẢ',250,0,200,'Doanh nghiệp GIẢ','HD-GIA','Đợt GIẢ'),
+                    (1,'refund',1,50,'transfer','K25-HOAN-GIA','Hoàn GIẢ',2,'Quản lý GIẢ',250,200,150,'Doanh nghiệp GIẢ','HD-GIA','Đợt GIẢ');
+            INSERT INTO v2.audit_log(actor_id,action,ksk_posting_id,amount_before,amount_after)
+              SELECT actor_id,'ksk.'||kind,id,paid_before,paid_after FROM v2.ksk_postings;
+            INSERT INTO v2.settlement_matches(day,code_key,matched,actor_id)
+              VALUES('2030-01-02','k25thugia',true,2),('2030-01-02','k25hoangia',true,2);
+            INSERT INTO v2.document_prints(kind,document_id,revision,print_number,actor_id,snapshot,paper)
+              VALUES('ksk_receipt',1,'1',1,2,'{"title":"K25 GIẢ","lines":["Thu GIẢ"]}','A4');
+            INSERT INTO v2.audit_log(actor_id,action,document_print_id)
+              SELECT 2,'print.issue',id FROM v2.document_prints WHERE kind='ksk_receipt';
+            SELECT setval('v2.ksk_postings_id_seq',81,false);
+        "#).await.unwrap();
+        // Physical order is not a replay order. Rebuild the heap so the
+        // reversal comes before the payment; restore must still replay by ID.
+        self.db
+            .batch_execute(
+                "CREATE INDEX k25_reverse_heap ON v2.ksk_postings(id DESC);
+                 CLUSTER v2.ksk_postings USING k25_reverse_heap;
+                 DROP INDEX v2.k25_reverse_heap;",
+            )
+            .await
+            .unwrap();
     }
 
     async fn seed_stock(&self, url: &str) {
@@ -623,6 +676,13 @@ impl Fixture {
             "visits",
             "appointments",
             "appointment_events",
+            "ksk_companies",
+            "ksk_packages",
+            "ksk_contracts",
+            "ksk_batches",
+            "ksk_members",
+            "ksk_events",
+            "ksk_postings",
             "queue_counters",
             "request_receipts",
             "icd",
@@ -706,6 +766,13 @@ impl Fixture {
             "patients",
             "visits",
             "appointments",
+            "ksk_companies",
+            "ksk_packages",
+            "ksk_contracts",
+            "ksk_batches",
+            "ksk_members",
+            "ksk_events",
+            "ksk_postings",
             "allergy_history",
             "cls_orders",
             "cls_payments",
@@ -1072,6 +1139,31 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         .unwrap()
         .get(0);
     assert!(restored_appointment);
+    restored
+        .db
+        .query_one(
+            "SELECT FROM v2.ksk_members m
+         JOIN v2.visits v ON v.id=m.visit_id AND v.patient_id=m.patient_id
+         JOIN v2.ksk_events e ON e.action='ksk.admit' AND e.entity_id=m.id
+         JOIN v2.ksk_batches b ON b.id=m.batch_id
+         JOIN v2.ksk_contracts c ON c.id=b.contract_id
+         JOIN v2.ksk_companies o ON o.id=c.company_id
+         JOIN v2.ksk_packages k ON k.id=c.package_id
+         JOIN v2.ksk_postings p ON p.batch_id=b.id AND p.kind='pay'
+         JOIN v2.ksk_postings r ON r.original_id=p.id AND r.kind='refund'
+         JOIN v2.transfer_references t ON t.record_id=r.id AND t.source='ksk_refund'
+         JOIN v2.settlement_matches s ON s.code_key=t.code_key AND s.matched
+         JOIN v2.audit_log a ON a.ksk_posting_id=r.id AND a.action='ksk.refund'
+         JOIN v2.document_prints d ON d.kind='ksk_receipt' AND d.document_id=p.id
+         JOIN v2.audit_log l ON l.document_print_id=d.id AND l.action='print.issue'
+         WHERE e.details->>'visit_id'=v.id::text AND o.name=p.company_name AND d.paper='A4'
+           AND c.snapshot#>>'{items,0,price}'='250' AND k.amount=333 AND m.amount=250
+           AND p.due=250 AND p.paid_after=200 AND r.paid_after=150
+           AND a.amount_before=200 AND a.amount_after=150",
+            &[],
+        )
+        .await
+        .expect("K25 must restore admission, frozen package, transfer, reversal, print and audit");
     // The restored closure is still effective even for direct SQL writes.
     let blocked = restored
         .db
@@ -1087,6 +1179,13 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         "audit_log",
         "appointments",
         "appointment_events",
+        "ksk_companies",
+        "ksk_packages",
+        "ksk_contracts",
+        "ksk_batches",
+        "ksk_members",
+        "ksk_events",
+        "ksk_postings",
         "cls_orders",
         "cls_payments",
         "cls_performed",

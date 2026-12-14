@@ -18,6 +18,8 @@ pub enum Error {
     Field(&'static str),
     AdministrativeField(&'static str),
     AppointmentField(&'static str),
+    GroupExam(&'static str),
+    GroupRoster(serde_json::Value),
     AppointmentMissing,
     AppointmentDuplicate,
     AppointmentState,
@@ -293,6 +295,11 @@ pub struct User {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Permission {
     ManageAppointments,
+    GroupExam,
+    GroupAdmin,
+    GroupCollect,
+    GroupFinance,
+    GroupAdjust,
     CatalogRead,
     ClsRead,
     LabEntry,
@@ -326,6 +333,12 @@ impl Permission {
         let has = |r: &str| roles.iter().any(|s| s == r);
         match self {
             Self::ManageAppointments => has("reception") || has("manager"),
+            Self::GroupExam => Self::GroupAdmin.allows(roles) || Self::GroupFinance.allows(roles),
+            Self::GroupAdmin => has("ksk") || has("manager"),
+            Self::GroupCollect | Self::GroupFinance => {
+                !has("reception") && (has("cashier") || has("manager"))
+            }
+            Self::GroupAdjust => has("manager") && !has("reception"),
             Self::LabEntry => has("doctor") || has("lab_tech"),
             Self::LabApprove => has("doctor"),
             Self::ImagingEntry => has("doctor") || has("imaging_tech"),
@@ -490,6 +503,11 @@ impl<'a> Session<'a> {
                 &tx,
                 Some(id),
                 match permission {
+                    Permission::GroupExam
+                    | Permission::GroupAdmin
+                    | Permission::GroupCollect
+                    | Permission::GroupFinance
+                    | Permission::GroupAdjust => "ksk.access.denied",
                     Permission::StockAvailable
                     | Permission::StockRead
                     | Permission::StockWrite

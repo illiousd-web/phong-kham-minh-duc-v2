@@ -7,7 +7,7 @@ namespace MinhDuc.Core;
 public enum PrintKind
 {
     Exam, Prescription, Lab, Imaging, ServiceReceipt, DrugReceipt, ClsOrder, ClsReceipt,
-    Refund, ServiceRefund, DrugRefund, Settlement, Appointment
+    Refund, ServiceRefund, DrugRefund, Settlement, Appointment, KskReceipt
 }
 
 public enum PrintPaper { F4, A4, A5 }
@@ -76,7 +76,7 @@ public sealed partial class ClinicApi
         PrintKind.ClsOrder => "cls_order", PrintKind.ClsReceipt => "cls_receipt",
         PrintKind.Refund => "refund", PrintKind.ServiceRefund => "service_refund",
         PrintKind.DrugRefund => "drug_refund", PrintKind.Settlement => "settlement",
-        PrintKind.Appointment => "appointment",
+        PrintKind.Appointment => "appointment", PrintKind.KskReceipt => "ksk_receipt",
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
@@ -102,9 +102,9 @@ public sealed partial class ClinicApi
     public async Task<PrintTicket> PreviewPrintAsync(PrintKind kind, long id, CancellationToken ct, PrintPaper? paper = null)
     {
         if (id < 1) throw new DocumentPrintError("Chọn chứng từ đã chốt trước khi in.");
-        if (kind == PrintKind.Appointment)
+        if (kind is PrintKind.Appointment or PrintKind.KskReceipt)
         {
-            if (paper is not (null or PrintPaper.A4)) throw new DocumentPrintError("Giấy hẹn chỉ dùng khổ A4.");
+            if (paper is not (null or PrintPaper.A4)) throw new DocumentPrintError("Chứng từ này chỉ dùng khổ A4.");
             paper = PrintPaper.A4;
         }
         // Omission asks the server for this document's current default. Printers

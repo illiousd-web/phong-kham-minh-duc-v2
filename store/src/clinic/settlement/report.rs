@@ -108,7 +108,7 @@ impl Day {
             _ => return Err(Error::SettlementCheck),
         };
         match row["source"].as_str() {
-            Some("service" | "cls") => add(&mut self.service_revenue, delta)?,
+            Some("service" | "cls" | "ksk") => add(&mut self.service_revenue, delta)?,
             Some("drug") => add(&mut self.drug_revenue, delta)?,
             _ => return Err(Error::SettlementCheck),
         }

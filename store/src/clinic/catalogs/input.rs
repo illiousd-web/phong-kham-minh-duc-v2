@@ -55,7 +55,7 @@ pub(super) fn valid_text(s: &str, max: usize) -> bool {
 
 // The CSV crate accepts some malformed quotes by default. As with K8,
 // enforce one physical record per line and doubled embedded quote marks.
-pub(super) fn well_quoted(line: &str) -> bool {
+pub(crate) fn well_quoted(line: &str) -> bool {
     let mut quoted = false;
     let mut boundary = true;
     let mut closed = false;

@@ -12,6 +12,8 @@ waiting AS (
     SELECT a.visit_id,a.occurred_at,a.actor_id
     FROM v2.audit_log a JOIN v2.visits v ON v.id=a.visit_id CROSS JOIN period p
     WHERE a.action='queue.complete' AND NOT v.completed_before_k13 AND a.occurred_at<p.hi
+      -- Group debts are restricted to K25, not individual pending bills.
+      AND NOT EXISTS (SELECT FROM v2.ksk_members m WHERE m.visit_id=a.visit_id)
       AND NOT EXISTS (SELECT FROM v2.payments x WHERE x.visit_id=a.visit_id AND x.paid_at<p.hi)
       AND NOT EXISTS (SELECT FROM v2.bill_adjustments x WHERE x.visit_id=a.visit_id
                        AND x.kind='no_charge' AND x.created_at<p.hi)
@@ -120,6 +122,21 @@ events(source,record_id,visit_id,kind,amount,method,transaction_code,booked_at,a
     FROM v2.drug_refunds r JOIN v2.drug_sales s ON s.id=r.sale_id CROSS JOIN period
     WHERE r.created_at>=lo AND r.created_at<hi
     UNION ALL
+    -- Real K25 cash movements are services. The batch's outstanding balance
+    -- and company identifiers never enter a receptionist's K16 handover.
+    SELECT 'ksk',coalesce(k.original_id,k.id),NULL,
+           CASE WHEN k.kind='pay' THEN 'payment' ELSE k.kind END,
+           k.amount,k.method,k.transaction_code,k.created_at,k.actor_id,k.id,
+           CASE WHEN k.kind<>'pay' THEN k.note END,
+           (original.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date,
+           CASE WHEN k.kind='pay' THEN 0 END,
+           EXISTS (SELECT FROM v2.ksk_postings rev
+                   WHERE rev.original_id=k.id AND rev.kind='cancel' AND rev.created_at<p.hi),
+           true
+    FROM v2.ksk_postings k CROSS JOIN period p
+    LEFT JOIN v2.ksk_postings original ON original.id=k.original_id
+    WHERE k.created_at>=p.lo AND k.created_at<p.hi
+    UNION ALL
     SELECT a.source,a.record_id,coalesce(b.visit_id,s.visit_id),'correction',a.amount,NULL,NULL,
            a.created_at,a.actor_id,a.id,a.reason,a.original_day,NULL,false,
            coalesce(b.visit_id,s.visit_id) IS NOT NULL
@@ -157,7 +174,7 @@ movements(kind,sale_id,refund_id,document_id,lot_id,quantity,booked_at) AS (
 -- Reconcile the precise K15 namespace (including the refund ID, not the
 -- sale ID). Manual checks may be recorded after midnight until day close.
 bank AS (
-    SELECT e.*,CASE WHEN e.source='cls' OR (e.source='drug' AND e.kind='refund') THEN e.event_id
+    SELECT e.*,CASE WHEN e.source IN ('cls','ksk') OR (e.source='drug' AND e.kind='refund') THEN e.event_id
                     ELSE e.record_id END AS ref_id,
            CASE WHEN e.source='drug' AND e.kind='payment' THEN 'drug_sale'
                 ELSE e.source||'_'||e.kind END AS ref_source
