@@ -89,6 +89,30 @@ const TABLES: &[Table] = &[
         "appointment_events",
         "appointment_id:int8 version:int8 actor_id:int8 occurred_at:timestamptz action:text old_scheduled_at:timestamptz new_scheduled_at:timestamptz old_status:text new_status:text cancel_reason:text",
     ),
+    Table(
+        "ksk_companies",
+        "!id:int8 code:text name:text tax_code:text address:text contact:text phone:text email:text active:bool search:text version:int8",
+    ),
+    Table(
+        "ksk_packages",
+        "!id:int8 code:text name:text items:jsonb amount:int8 active:bool search:text version:int8",
+    ),
+    Table(
+        "ksk_contracts",
+        "!id:int8 company_id:int8 package_id:int8 package_version:int8 number:text signed_on:date valid_from:date valid_to:date value:int8 terms:text status:text snapshot:jsonb amount:int8 version:int8",
+    ),
+    Table(
+        "ksk_batches",
+        "!id:int8 contract_id:int8 name:text exam_date:date amount:int8",
+    ),
+    Table(
+        "ksk_members",
+        "!id:int8 batch_id:int8 member_code:text full_name:text search_name:text birth_date:date patient_id:int8 visit_id:int8 amount:int8 admitted_at:timestamptz admitted_by:int8",
+    ),
+    Table(
+        "ksk_events",
+        "!id:int8 actor_id:int8 occurred_at:timestamptz action:text entity_id:int8 details:jsonb",
+    ),
     Table("queue_counters", "service_date:date last_number:int8"),
     Table(
         "request_receipts",
@@ -279,6 +303,10 @@ const TABLES: &[Table] = &[
         "handover_id:int8 actor_id:int8 created_at:timestamptz reason:text",
     ),
     Table(
+        "ksk_postings",
+        "!id:int8 batch_id:int8 kind:text original_id:int8 amount:int8 method:text transaction_code:text note:text actor_id:int8 actor_name:text created_at:timestamptz due:int8 paid_before:int8 paid_after:int8 company_name:text contract_number:text batch_name:text",
+    ),
+    Table(
         "settlement_matches",
         "!id:int8 day:date code_key:text matched:bool actor_id:int8 created_at:timestamptz",
     ),
@@ -309,7 +337,7 @@ const TABLES: &[Table] = &[
     ),
     Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8 imaging_import_id:int8 imaging_image_id:text document_print_id:int8 print_paper_change_id:int8 ultrasound_event:jsonb ecg_file_id:text",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8 imaging_import_id:int8 imaging_image_id:text document_print_id:int8 print_paper_change_id:int8 ultrasound_event:jsonb ecg_file_id:text ksk_posting_id:int8",
     ),
     // Install closed-day fences last: old receipts, completion events and
     // adjustments load with their original timestamps and guards enabled.
@@ -347,7 +375,7 @@ impl Table {
         let order = match self.0 {
             "schema_migrations" => "ORDER BY version",
             // The assignment trigger validates each transition against its predecessor.
-            "settlement_assignments" => "ORDER BY id",
+            "settlement_assignments" | "ksk_postings" => "ORDER BY id",
             _ => "",
         };
         // Limit the encoded row in the server before transferring it to RAM.
@@ -478,7 +506,8 @@ pub(super) async fn drop_schema(tx: &Transaction<'_>) -> Result<()> {
          DROP FUNCTION v2.reject_audit_change(), v2.reject_record_change(),
                        v2.phone_key(text), v2.clinic_now(),
                        v2.require_transfer(), v2.require_stock_postings(), v2.guard_cls_payment(),
-                       v2.guard_cls_adjustment_decision(),
+                       v2.guard_cls_adjustment_decision(), v2.guard_ksk_posting(),
+                       v2.guard_settlement_match(),
                        v2.settlement_gate(date), v2.guard_settlement_write(), v2.guard_settlement_assignment() RESTRICT;
          DROP SCHEMA v2 RESTRICT;"
     ))
@@ -602,6 +631,8 @@ impl<'a> Rows<'a> {
                         | "drug_refund"
                         | "cls_payment"
                         | "cls_refund"
+                        | "ksk_payment"
+                        | "ksk_refund"
                 )
                 || id <= 0
             {

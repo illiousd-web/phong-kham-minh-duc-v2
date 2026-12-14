@@ -13,7 +13,7 @@ public sealed record SettlementEntry(string Source, long? RecordId, long? VisitI
 {
     public string Label => (Source switch
     {
-        "service" => "Dịch vụ", "cls" => "Chỉ định CLS", "drug" => "Thuốc", _ => throw new JsonException()
+        "ksk" => "Khám đoàn", "service" => "Dịch vụ", "cls" => "Chỉ định CLS", "drug" => "Thuốc", _ => throw new JsonException()
     }) + (RecordId.HasValue ? $" #{RecordId}" : "") + (VisitId.HasValue ? $" · Lượt #{VisitId}" : "");
 
     [JsonIgnore]
@@ -47,6 +47,7 @@ public sealed record TransferCheck(string Source, long RecordId, string Transact
     {
         var kind = Source switch
         {
+            "ksk_payment" => "Thu khám đoàn", "ksk_refund" => "Hoàn khám đoàn",
             "service_payment" => "Thu dịch vụ", "service_refund" => "Hoàn dịch vụ",
             "cls_payment" => "Thu CLS", "cls_refund" => "Hoàn CLS",
             "drug_sale" => "Bán thuốc", "drug_refund" => "Hoàn thuốc", _ => throw new JsonException()
@@ -192,7 +193,7 @@ public sealed record SettlementReport(SettlementDay[] Days)
         // last day belongs on the headline; each day retains its own details.
         var services = Days.Sum(d => d.ServiceRevenue);
         var sales = Days.Sum(d => d.DrugRevenue);
-        yield return $"DOANH THU THUẦN {Dong(checked(services + sales))} · Dịch vụ (gồm CLS) {Dong(services)} · Thuốc {Dong(sales)}";
+        yield return $"DOANH THU THUẦN {Dong(checked(services + sales))} · Dịch vụ (gồm CLS, khám đoàn) {Dong(services)} · Thuốc {Dong(sales)}";
         yield return $"Giảm khi thu {Dong(Days.Sum(d => d.Discount))} · Hủy {Dong(Days.Sum(d => d.Cancel))}" +
             $" · Hoàn {Dong(Days.Sum(d => d.Refund))} · Điều chỉnh {Dong(Days.Sum(d => d.Correction))}";
         yield return $"Không thu {Days.Sum(d => d.NoChargeCount)} khoản · {Dong(Days.Sum(d => d.NoCharge))} · {Pending(Days[^1])}";
@@ -204,7 +205,7 @@ public sealed record SettlementReport(SettlementDay[] Days)
     public static IEnumerable<string> Detail(SettlementDay d)
     {
         yield return $"NGÀY {d.Day:dd/MM/yyyy} · {d.State}";
-        yield return $"Dịch vụ (gồm CLS) {Dong(d.ServiceRevenue)} · Thuốc {Dong(d.DrugRevenue)} · Giảm khi thu {Dong(d.Discount)}";
+        yield return $"Dịch vụ (gồm CLS, khám đoàn) {Dong(d.ServiceRevenue)} · Thuốc {Dong(d.DrugRevenue)} · Giảm khi thu {Dong(d.Discount)}";
         yield return $"Hủy {Dong(d.Cancel)} · Hoàn {Dong(d.Refund)} · Điều chỉnh {Dong(d.Correction)}" +
             $" · Không thu {d.NoChargeCount} khoản ({Dong(d.NoCharge)})";
         foreach (var line in d.Handover()) yield return line;

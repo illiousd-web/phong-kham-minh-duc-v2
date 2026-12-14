@@ -345,6 +345,7 @@ fn settlement_detail(lines: &mut Vec<String>, ledger: &Value) -> Result<()> {
             Some("service") => "Dịch vụ",
             Some("drug") => "Thuốc",
             Some("cls") => "CLS",
+            Some("ksk") => "Khám đoàn",
             _ => return Err(not_ready()),
         };
         let action = match row["kind"].as_str() {
@@ -357,10 +358,14 @@ fn settlement_detail(lines: &mut Vec<String>, ledger: &Value) -> Result<()> {
             Some("correction") => "Điều chỉnh",
             _ => return Err(not_ready()),
         };
+        let visit = if row["visit_id"].is_null() {
+            String::new()
+        } else {
+            format!(" · Lượt #{}", show(&row["visit_id"]))
+        };
         lines.push(format!(
-            "{source} #{} · Lượt #{} · {action} · {}",
+            "{source} #{}{visit} · {action} · {}",
             show(&row["record_id"]),
-            show(&row["visit_id"]),
             value(&row["amount"]).unwrap_or_else(|| "Chưa có giá".into())
         ));
         if !row["method"].is_null() {
@@ -394,6 +399,8 @@ fn settlement_detail(lines: &mut Vec<String>, ledger: &Value) -> Result<()> {
             Some("drug_refund") => "Hoàn thuốc",
             Some("cls_payment") => "Thu CLS",
             Some("cls_refund") => "Hoàn CLS",
+            Some("ksk_payment") => "Thu khám đoàn",
+            Some("ksk_refund") => "Hoàn khám đoàn",
             _ => return Err(not_ready()),
         };
         lines.push(format!(

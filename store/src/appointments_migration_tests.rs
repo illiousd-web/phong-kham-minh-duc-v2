@@ -15,7 +15,6 @@ async fn k22_upgrade_025_preserves_existing_patient_and_visit_and_rolls_back_on_
     db.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
         .await
         .unwrap();
-    assert_eq!(LATEST, 25);
     apply(&mut db, &STEPS[..24]).await.unwrap();
     assert_eq!(version(&db).await.unwrap(), 24);
     db.batch_execute(
@@ -27,7 +26,7 @@ async fn k22_upgrade_025_preserves_existing_patient_and_visit_and_rolls_back_on_
     .await
     .unwrap();
     let broken = format!("{}\nSELECT 1/0;", STEPS[24]);
-    let mut steps = STEPS.to_vec();
+    let mut steps = STEPS[..25].to_vec();
     steps[24] = &broken;
     assert!(apply(&mut db, &steps).await.is_err());
     assert_eq!(version(&db).await.unwrap(), 24);
@@ -37,8 +36,8 @@ async fn k22_upgrade_025_preserves_existing_patient_and_visit_and_rolls_back_on_
             .unwrap()
             .get::<_, bool>(0)
     );
-    migrate(&mut db).await.unwrap();
-    migrate(&mut db).await.unwrap();
+    apply(&mut db, &STEPS[..25]).await.unwrap();
+    apply(&mut db, &STEPS[..25]).await.unwrap();
     assert_eq!(version(&db).await.unwrap(), 25);
     assert!(
         db.query_one(

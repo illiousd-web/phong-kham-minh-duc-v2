@@ -23,6 +23,7 @@ fn visit_data(row: &Row) -> Value {
 #[derive(Clone, Copy)]
 pub(super) enum VisitAction {
     Register,
+    RegisterGroup,
     Enqueue,
     Start,
     QueueFinish,
@@ -62,6 +63,8 @@ impl Session<'_> {
             BillManage if manager => Ok(()),
             BillReception if reception => Ok(()),
             BillManage | BillReception => Err(Error::Forbidden),
+            RegisterGroup if row.is_none() => self.require(Permission::GroupAdmin),
+            RegisterGroup => Err(Error::Forbidden),
             Register | Enqueue if !reception => Err(Error::Forbidden),
             Register if row.is_none() => Ok(()),
             Enqueue if can_move("waiting") => Ok(()),
@@ -119,7 +122,15 @@ impl Session<'_> {
     }
 
     pub(super) async fn register(&self, patient: i64) -> Result<Value> {
-        self.authorize_visit(VisitAction::Register, None)?;
+        self.register_as(patient, VisitAction::Register).await
+    }
+
+    pub(super) async fn register_group(&self, patient: i64) -> Result<Value> {
+        self.register_as(patient, VisitAction::RegisterGroup).await
+    }
+
+    async fn register_as(&self, patient: i64, action: VisitAction) -> Result<Value> {
+        self.authorize_visit(action, None)?;
         self.check_patient(patient).await?;
         let row = loop {
             if let Some(row) = self

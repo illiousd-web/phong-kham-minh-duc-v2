@@ -1,6 +1,6 @@
 namespace MinhDuc.Core;
 
-public enum Screen { Reception, Queue, Exam, Prescription, Cls, Lab, Imaging, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, PaperDefaults, Appointments, MyPassword }
+public enum Screen { Reception, Queue, Exam, Prescription, Cls, Lab, Imaging, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, PaperDefaults, Appointments, GroupExam, MyPassword }
 public enum Shortcut { None, Reception, PrintPreview }
 
 /// <summary>Navigation only. The API makes all actual authorization decisions.</summary>
@@ -18,6 +18,7 @@ public static class NavigationPolicy
         Screen.Billing or Screen.Settlement or Screen.Appointments => roles.Contains("reception") || roles.Contains("manager"),
         Screen.Cls or Screen.Prices => roles.Contains("reception") || roles.Contains("manager") || roles.Contains("doctor"),
         Screen.Stock or Screen.DrugSales => roles.Any(r => r is "stockkeeper" or "manager" or "doctor" or "reception"),
+        Screen.GroupExam => GroupRules.Operations(roles) || GroupRules.Finance(roles),
         Screen.Accounts => roles.Contains("admin"),
         Screen.Catalogs => roles.Any(r => r is "admin" or "manager" or "reception" or "doctor" or "lab" or "stockkeeper"),
         Screen.ClinicProfile or Screen.Practitioners or Screen.PaperDefaults => roles.Contains("manager"),
@@ -35,6 +36,7 @@ public static class NavigationPolicy
             // Screen-level eligibility only. Each desk supplies the specific
             // closed documents for the selected source and the session roles.
             Screen.Billing or Screen.DrugSales or Screen.Appointments => roles.Contains("reception") || roles.Contains("manager"),
+            Screen.GroupExam => GroupRules.Finance(roles),
             Screen.Settlement => roles.Contains("manager"),
             Screen.Exam or Screen.Prescription or Screen.Lab or Screen.Imaging or Screen.Cls or Screen.Reports =>
                 Allows(screen, roles),

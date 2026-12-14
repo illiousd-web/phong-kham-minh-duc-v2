@@ -29,6 +29,7 @@ public sealed class ApiProblem
     public string? Code { get; init; }
     public string? Field { get; init; }
     public string? Message { get; init; }
+    public GroupIssue[]? Errors { get; init; }
     public DuplicateCandidate[]? Candidates { get; init; }
     public string? ConfirmationToken { get; init; }
     public Visit? ActiveVisit { get; init; }

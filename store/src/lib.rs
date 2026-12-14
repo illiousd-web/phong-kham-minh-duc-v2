@@ -5,6 +5,8 @@ mod appointments_migration_tests;
 pub mod auth;
 pub mod backup;
 pub mod clinic;
+#[cfg(test)]
+mod group_exam_migration_tests;
 mod local;
 pub mod practitioner;
 pub mod transfer;
@@ -45,6 +47,11 @@ const STEPS: &[&str] = &[
     concat!(
         include_str!("../migrations/025.sql"),
         include_str!("../migrations/025_k22_appointment_prints.sql"),
+    ),
+    concat!(
+        include_str!("../migrations/026.sql"),
+        include_str!("../migrations/026_k25_money.sql"),
+        include_str!("../migrations/026_k25_print.sql"),
     ),
 ];
 
@@ -274,7 +281,7 @@ mod tests {
         let existing = "SELECT jsonb_build_array(
             (SELECT jsonb_agg(to_jsonb(v) ORDER BY id) FROM v2.visits v),
             (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM v2.patients p),
-            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id'-'imaging_import_id'-'imaging_image_id'-'document_print_id'-'print_paper_change_id'-'ultrasound_event'-'ecg_file_id' ORDER BY action,id) FROM v2.audit_log c))";
+            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id'-'imaging_import_id'-'imaging_image_id'-'document_print_id'-'print_paper_change_id'-'ultrasound_event'-'ecg_file_id'-'ksk_posting_id' ORDER BY action,id) FROM v2.audit_log c))";
         let before: serde_json::Value = a.query_one(existing, &[]).await.unwrap().get(0);
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
         assert_eq!(version(&a).await.unwrap(), LATEST);
@@ -295,7 +302,7 @@ mod tests {
            AND NOT EXISTS (SELECT FROM v2.document_prints)
            AND NOT EXISTS (SELECT FROM v2.print_paper_changes)
            AND (SELECT count(*) FROM v2.print_paper_defaults)=10
-           AND NOT EXISTS (SELECT FROM v2.audit_log WHERE document_print_id IS NOT NULL OR print_paper_change_id IS NOT NULL)",
+           AND NOT EXISTS (SELECT FROM v2.audit_log WHERE document_print_id IS NOT NULL OR print_paper_change_id IS NOT NULL OR ksk_posting_id IS NOT NULL)",
                 &[]
             )
             .await
@@ -455,9 +462,10 @@ mod tests {
             INSERT INTO v2.audit_log(actor_id,action,visit_id,document_print_id)
             VALUES(1,'print.issue',1,1);
         "#).await.unwrap();
-        let issue = "SELECT to_jsonb(d), to_jsonb(a)-'print_paper_change_id'-'ultrasound_event'-'ecg_file_id'
+        let issue = "SELECT to_jsonb(d), to_jsonb(a)-'print_paper_change_id'-'ultrasound_event'-'ecg_file_id'-'ksk_posting_id'
                      FROM v2.document_prints d JOIN v2.audit_log a ON a.document_print_id=d.id";
-        // In 021 the new column is absent; subtracting a missing JSON key is a no-op.
+        // Later migrations add nullable audit references. Compare the historical payload;
+        // subtracting a missing JSON key at schema 021 is a no-op.
         let pack = |row: tokio_postgres::Row| {
             (
                 row.get::<_, serde_json::Value>(0),

@@ -13,3 +13,4 @@
 [K19](docs/XET_NGHIEM_K19.md) thêm nhập, duyệt độc lập, điều chỉnh kết quả và nạp danh mục xét nghiệm trên máy chủ.
 [K20](docs/CHAN_DOAN_HINH_ANH_K20.md) thêm ảnh CĐHA đã loại metadata và phiếu kết quả có duyệt độc lập.
 [K22](docs/LICH_HEN_K22.md) thêm lịch hẹn nội bộ cho lễ tân/quản lý và giấy hẹn A4; không gửi SMS/Zalo.
+[K25](docs/KSK_DOAN_K25.md) thêm doanh nghiệp, hợp đồng, đợt khám đoàn, nhập danh sách, tiếp nhận và thanh toán theo gói giá đã chốt.

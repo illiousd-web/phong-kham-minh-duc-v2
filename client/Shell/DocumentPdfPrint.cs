@@ -20,7 +20,7 @@ internal static class DocumentPdfPreview
         Func<bool> stillSelected, CancellationToken ct)
     {
         PrintPaper? paperOverride = null; // Scoped to this dialog, never to a different document.
-        if (kind == PrintKind.Appointment) paperOverride = PrintPaper.A4;
+        if (kind is PrintKind.Appointment or PrintKind.KskReceipt) paperOverride = PrintPaper.A4;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -29,12 +29,14 @@ internal static class DocumentPdfPreview
             var pages = await ReadPagesAsync(preview, ct);
             if (!stillSelected()) throw new DocumentPrintError("Chứng từ đã đổi. Hãy chọn lại trước khi in.");
             var body = new StackPanel { Spacing = 10 };
-            PrintPaper[] sizes = kind == PrintKind.Appointment ? [PrintPaper.A4] : Enum.GetValues<PrintPaper>();
+            PrintPaper[] sizes = kind is PrintKind.Appointment or PrintKind.KskReceipt ? [PrintPaper.A4] : Enum.GetValues<PrintPaper>();
             var choice = new ComboBox { Header = "Khổ giấy cho lần in này · đổi để xem trước lại" };
             foreach (var size in sizes) choice.Items.Add(size.Label());
             choice.SelectedIndex = Array.IndexOf(sizes, paper);
             if (kind == PrintKind.Appointment)
                 body.Children.Add(new TextBlock { Text = "Giấy hẹn · A4 dọc (210 × 297 mm)" });
+            else if (kind == PrintKind.KskReceipt)
+                body.Children.Add(new TextBlock { Text = "Chứng từ đoàn · A4 dọc (210 × 297 mm)" });
             else body.Children.Add(choice);
             body.Children.Add(new TextBlock { Text = "Chỉ cấp bản in khi chọn nút bên dưới. " +
                 "Nếu hủy ở cửa sổ Windows sau khi cấp, lần sau vẫn là in lại.", TextWrapping = TextWrapping.Wrap });
