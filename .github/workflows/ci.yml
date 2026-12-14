@@ -51,6 +51,26 @@ jobs:
             tail -n 120 "$RUNNER_TEMP/postgres.log" || true
             exit 1
           fi
+      - name: Check out exact KN2 rollback baseline
+        if: runner.os == 'Linux'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 85fa2758247dd1b00fd94e1c21fb8130fa3a66dc
+          path: .ci-kn2-baseline
+          persist-credentials: false
+      - name: Rehearse rollback through K10 to the actual KN2 binary
+        if: runner.os == 'Linux'
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .ci-kn2-baseline rev-parse HEAD)" = 85fa2758247dd1b00fd94e1c21fb8130fa3a66dc
+          cargo build --locked -p api
+          cp target/debug/api "$RUNNER_TEMP/api-ke1"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          cargo build --locked --manifest-path .ci-kn2-baseline/Cargo.toml -p api
+          bin=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)
+          python3 deploy/windows/tests/test_kn2_rollback.py --ke1 "$RUNNER_TEMP/api-ke1" --kn2 ./target/debug/api --pg-bin "$bin"
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-audit,cargo-deny

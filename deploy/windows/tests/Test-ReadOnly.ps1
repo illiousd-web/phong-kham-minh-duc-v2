@@ -74,10 +74,13 @@ try {
             $Settings['V2_INTEGRITY_KEY'] -cne ('CD' * 32))) { throw 'Expected isolated app settings' }
         $script:queries++
         if ($null -eq $state.schema) { throw 'PRIVATE_FIXTURE_VALUE' }
-        return $state.schema
+        if (!$Uat -or $state.LegacyCli) { return [pscustomobject]@{schema=$state.schema} }
+        return [pscustomobject]@{schema=$state.schema; challenge=('ef' * 64); expected=('cd' * 32)}
     }
     $state = @{
         schema = 9L
+        LegacyCli = $false
+        Proof = 'cd' * 32
         service = [pscustomobject]@{ StartName='NT SERVICE\MinhDucApi'; State='Running'; ProcessId=777
             PathName='"{0}" windows-service' -f (Join-Path $serverDir 'api.exe') }
         rule = [pscustomobject]@{ Enabled='True'; Direction='Inbound'; Action='Allow'; Profile='Private, Domain' }
@@ -102,9 +105,17 @@ try {
     function Read-Addresses { foreach ($address in $state.Dns) { [ipaddress]::Parse($address) } }
     function Read-FreeGB { $state.free }
     function Read-Health {
-        param($Origin)
+        param($Origin, $Challenge)
         $script:probes++
         if ($Origin.AbsoluteUri -ne "$endpoint/" -or !$state.health) { throw 'PRIVATE_FIXTURE_VALUE' }
+        if ($Uat -and $Mode -eq 'Server') {
+            if ($Challenge -cne ('ef' * 64)) { throw 'Expected authenticated CLI challenge.' }
+            if ($state.Proof) {
+                $reply = $state.health.PSObject.Copy()
+                $reply | Add-Member -NotePropertyName runtime_proof -NotePropertyValue $state.Proof
+                return $reply
+            }
+        } elseif ($Challenge) { throw 'Unexpected runtime challenge outside UAT server.' }
         $state.health
     }
     function Snapshot {
@@ -119,7 +130,7 @@ try {
         $before = Snapshot
         $out = @(Invoke-DeploymentChecks 6>&1)
         if ((Snapshot) -cne $before) { throw "Changed state in $Label" }
-        if (($out -join ' ') -match 'PRIVATE_FIXTURE_VALUE|postgresql://|(?:AB|CD){16}') { throw 'Unexpected private output' }
+        if (($out -join ' ') -match 'PRIVATE_FIXTURE_VALUE|postgresql://|(?:AB|CD|EF){16}') { throw 'Unexpected private output' }
         if ($out[-1] -ne $ExitCode) { throw "$Label returned $($out -join '|')" }
         if ($ExitCode -ne 0 -and ($out -join ' ') -notmatch ('\[FAIL\] ' + [regex]::Escape($Label))) {
             throw "Missing failure report for $Label"
@@ -219,10 +230,15 @@ try {
     if ($script:queries -ne $baseQueryCount -or $script:probes -ne $baseProbeCount) {
         throw 'No DB or HTTPS probe permitted until UAT isolation is established.'
     }
+    [IO.File]::WriteAllText($filePath, $fixture.Replace(('AB' * 32), ('ab' * 32)))
+    $reused = Read-UatSettings ([uri]$endpoint)
+    if (!$reused['V2_DATABASE_URL'].Contains(('ab' * 32))) { throw 'Do not change the case of a reused password.' }
+    $script:cases++
     [IO.File]::WriteAllText($filePath, $fixture)
     $uatFields = Read-UatSettings ([uri]$endpoint)
     $probe = New-ReadOnlyProbe $uatFields
-    if ($probe.ArgumentList.Count -ne 1 -or $probe.ArgumentList[0] -cne 'runtime-readiness' -or
+    if ($probe.ArgumentList.Count -ne 2 -or $probe.ArgumentList[0] -cne 'runtime-readiness' -or
+        $probe.ArgumentList[1] -cne '--challenge' -or
         $probe.FileName -ine (Join-Path $serverDir 'api.exe') -or $probe.UseShellExecute -or
         !$probe.RedirectStandardOutput -or !$probe.RedirectStandardError -or
         $probe.Environment['V2_DATABASE_URL'] -cne $uatFields['V2_DATABASE_URL'] -or
@@ -233,6 +249,16 @@ try {
     $script:cases++
     Check 0 'UAT server'
     if ($script:queries -ne $baseQueryCount + 1) { throw 'UAT requires the KN2 integrity probe.' }
+    # Identical package, schema, CLI readiness and HTTPS 200 are not enough.
+    # Refuse a mismatched proof, a legacy listener with no proof, and a
+    # legacy CLI which supplies no challenge. No fallback to a plain GET.
+    $state.Proof = 'ab' * 32; Check 1 'UAT: dịch vụ đang chạy'
+    $state.Proof = $null; Check 1 'UAT: dịch vụ đang chạy'
+    $state.Proof = 'cd' * 32; $state.LegacyCli = $true
+    $healthyProbes = $script:probes
+    Check 1 'UAT: phiên đối chiếu'
+    if ($script:probes -ne $healthyProbes) { throw 'No fallback to schema-only HTTPS.' }
+    $state.LegacyCli = $false
     $state.Scope = 'Any'; Check 1 'UAT: tường lửa'; $state.Scope = '127.0.0.1'
     $state.schema = $null; Check 1 'Schema CLI'; $state.schema = 30L
     $state.health.database_ok = $false; Check 1 'Schema HTTPS'; $state.health.database_ok = $true

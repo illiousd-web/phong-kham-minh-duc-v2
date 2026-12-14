@@ -206,6 +206,103 @@ cũ, còn 3 XA và 0 GẦN. Không còn đề nghị đó trong danh sách chờ
 **Đạt/không đạt:** Đạt khi chỉ xác nhận chủ động mới đổi tồn đúng một lần;
 không đạt nếu Enter tự duyệt, mất lịch sử, sai người hoặc hai vai thấy số dư khác nhau.
 
+## Quay lại gói KN2 khi thử KE1
+
+**Không thay riêng `api.exe`.** KN2 tại
+`85fa2758247dd1b00fd94e1c21fb8130fa3a66dc` cũng dùng schema 030 nhưng
+[`local.rs` của bản cũ](https://github.com/illiousd-web/phong-kham-minh-duc-v2/blob/85fa2758247dd1b00fd94e1c21fb8130fa3a66dc/store/src/local.rs)
+không nhận DB `minhduc_uat`. Chỉ đổi tên DB cũng làm sai dấu KN2. Dùng
+**hai VM Win11 cô lập**: A giữ nguyên KE1; B sạch, chỉ chạy KN2 và dữ liệu
+GIẢ đã chốt. Không nối hai VM vào mạng vận hành, không cho ghi hai nơi.
+
+1. **Chốt nguồn A.** Lưu riêng hai ZIP của từng bản, đối chiếu SHA-256
+   theo đúng commit (không chỉ nhìn số phiên bản). Lưu cấu hình, chứng thư
+   và khóa của A trong kho UAT có kiểm soát, tách khỏi bản sao. Dừng nhập,
+   đăng xuất, đóng WinUI và mọi tác vụ ghi, chạy `Stop-Service MinhDucApi`,
+   kiểm `Get-Service MinhDucApi` báo `Stopped`. Ghi mốc giờ, số hồ sơ,
+   mã hồ sơ GIẢ, lượt, tồn hai lô và số dòng audit. Trong phiên bảo trì
+   K10 nạp riêng `V2_DATABASE_URL` của **owner A**, `V2_BACKUP_KEY` và
+   `V2_INTEGRITY_KEY` của UAT từ kho bí mật. Bằng binary KE1:
+
+   ```powershell
+   $api = "$env:ProgramFiles\MinhDuc\Server\api.exe"
+   & $api backup '<KHO_A>\UAT-Backups'
+   if ($LASTEXITCODE) { throw 'Dừng: chưa có bản sao cuối.' }
+   & $api backup-verify '<KHO_A>\UAT-Backups\<TEN_BAN_VUA_TAO>'
+   if ($LASTEXITCODE) { throw 'Dừng: bản sao không hợp lệ.' }
+   ```
+
+   Đóng phiên bảo trì, giữ A ngoại tuyến. Không lấy checkpoint trước đợt
+   thử thay cho bản sao cuối. Nếu A không thể xác thực bản sao thì dừng,
+   không xóa hay dựng lại A.
+
+2. **Chuẩn bị B.** Từ ZIP Server **KN2** chạy
+   `.\Install-Server.ps1 -HttpsPort 8443` (bản này không có `-Uat`),
+   giữ dịch vụ dừng. Dùng cụm mới chỉ nghe `127.0.0.1:55446`, SCRAM, song
+   song về cấu hình chứ không dùng chung ổ hoặc dữ liệu với A. DBA tạo DB
+   **trống** `minhduc_v2` của `minhduc_v2_owner`, vai `minhduc_v2_app`
+   riêng, mật khẩu mới, đúng [quyền KN2](ROLES_KN2.md) gồm quyền đọc định
+   danh cụm; owner kết nối được DB bảo trì `postgres`. Không tạo vai
+   `minhduc_uat_*`, không mang dấu cụm, biến môi trường hay `service.env`
+   của A sang B. **Không chạy migrate, bootstrap-admin hoặc cấp quyền
+   bổ sung cho qua lỗi.**
+
+3. **Phục hồi bằng KN2.** Tại B, trong phiên bảo trì riêng chỉ tới owner B,
+   dùng lại **đúng hai khóa** K10 và toàn vẹn UAT của A. Tạo kho mới bằng
+   `api.exe backup-init '<KHO_B>\UAT-Backups'`. Chuyển nguyên thư mục bản
+   sao đã xác thực (`manifest.json`, `data.enc`, không đổi tên) bằng phương
+   tiện ngoại tuyến mã hóa. Bảo vệ ACL thư mục và từng tệp chỉ cho SID chủ
+   kho B theo [K10](SAO_LUU.md). Đối chiếu băm sau chuyển. Chạy:
+
+   ```powershell
+   $api = "$env:ProgramFiles\MinhDuc\Server\api.exe"
+   $ban = '<KHO_B>\UAT-Backups\<TEN_BAN_VUA_TAO>'
+   & $api backup-verify $ban
+   if ($LASTEXITCODE) { throw 'Dừng: KN2 không xác thực được bản sao.' }
+   & $api restore $ban
+   if ($LASTEXITCODE) { throw 'Dừng: chưa xác nhận phục hồi.' }
+   ```
+
+   Không ghi đè, không phục hồi trực tiếp bằng công cụ SQL. K10 xác thực
+   dấu nguồn, gắn lại `legacy_binding` cho B và cấp lại quyền app trong
+   giao dịch. Trước đăng nhập, đối chiếu với số liệu đã chốt, bản ghi và
+   bộ đếm trên A. Phiên đăng nhập không chuyển. Đóng phiên owner.
+
+4. **Khởi động và kiểm.** Tạo mới `service.env` theo mẫu **KN2** trên B:
+   `V2_DATABASE_URL` chỉ của app B vào `minhduc_v2` tại cổng 55446,
+   `V2_INTEGRITY_KEY` đúng khóa UAT, `V2_BIND=127.0.0.1:8443`,
+   `V2_TLS_NAME=minhduc-uat.internal` chỉ trỏ loopback, `V2_TLS_DIR` theo
+   [mục 2 của hướng dẫn](TRIEN_KHAI.md). Cấp TLS UAT riêng cho B, kiểm
+   SAN, CA và ACL. Từ gói KN2 chạy `.\Protect-ServerConfig.ps1`. Trong phiên
+   app B chạy `api.exe verify-integrity`; chỉ khi trả 0 mới
+   `Start-Service MinhDucApi`. Xác minh SCM và HTTPS health trả 200,
+   `database_ok=true`, `migration_version=30`. Dùng gói **Workstation KN2**
+   trên B với `.\Install-Workstation.ps1 -ServerUrl https://minhduc-uat.internal:8443`.
+   Chạy hai lệnh Test-Deployment ở đầu tài liệu bằng **script của KN2**,
+   bỏ `-Uat` vì không có trong bản này và chỉ đúng kho B. Yêu cầu mã 0;
+   đăng nhập mới, đọc lại hồ sơ và sổ đúng vai. Không bỏ qua TLS hay ACL.
+
+5. **Chọn một bên.** Chỉ chuyển buổi thử sang B khi mọi phép đối chiếu
+   đạt và người phụ trách ký nhận. Nếu thất bại trước khi B nhận ghi
+   nghiệp vụ, dừng B, giữ bằng chứng, mở lại A với nguyên cấu hình và gói
+   KE1, chạy `runtime-readiness` bằng app A, bật dịch vụ khi đạt và kiểm
+   lại hai lệnh `-Uat`. Nếu B đã nhận ghi mới, dừng cả hai; phải bảo toàn
+   bản sao cuối của B và đối soát trước khi quyết định, không âm thầm quay
+   về dữ liệu cũ của A. Không coi việc chạy được KN2 là KE1 đạt nghiệm thu.
+
+**Bằng chứng tự động:** [diễn tập Linux](../deploy/windows/tests/test_kn2_rollback.py)
+dùng hai binary, hai cụm PostgreSQL riêng và CA thử. Chạy trên runner trống,
+cổng 55445/55446 chưa dùng, Python 3.10+:
+
+```sh
+python3 deploy/windows/tests/test_kn2_rollback.py --ke1 '<API_KE1>' --kn2 '<API_85fa275>' --pg-bin '<PG_BIN>'
+```
+
+Kiểm cả lỗi sai khóa, đối chiếu băm từng bảng nghiệp vụ và trạng thái bộ đếm,
+phiên không phục hồi, dấu mới đúng cụm, HTTPS và đăng nhập đọc lại hồ sơ GIẢ.
+Bài thử không cài dịch vụ Windows và không thay phần kiểm ZIP, SCM, NTFS,
+tường lửa, CA, WinUI và quyết định chuyển máy ở trên.
+
 ## Biên bản và điều kiện kết thúc
 
 Mỗi ca ghi một dòng: **mã đợt · SHA · ca/vai · thời điểm · thao tác/lỗi ·

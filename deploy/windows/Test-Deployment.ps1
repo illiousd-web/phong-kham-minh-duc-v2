@@ -46,7 +46,7 @@ function Read-UatSettings([uri]$Origin) {
             !$fields.TryAdd($pair[0], $pair[1])) { throw 'field' }
     }
     if ($fields.Count -ne 5 -or
-        ![regex]::IsMatch($fields['V2_DATABASE_URL'], '\Apostgresql://minhduc_uat_app:[A-F0-9]{64}@127\.0\.0\.1:55445/minhduc_uat\z') -or
+        ![regex]::IsMatch($fields['V2_DATABASE_URL'], '\Apostgresql://minhduc_uat_app:[A-Fa-f0-9]{64}@127\.0\.0\.1:55445/minhduc_uat\z') -or
         ![regex]::IsMatch($fields['V2_INTEGRITY_KEY'], '\A[0-9A-Fa-f]{64}\z') -or
         $fields['V2_BIND'] -cne ('127.0.0.1:{0}' -f $Origin.Port) -or
         $fields['V2_TLS_NAME'] -cne 'minhduc-uat.internal' -or
@@ -72,7 +72,10 @@ function New-ReadOnlyProbe($Settings) {
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
-    if ($Uat) { $start.ArgumentList.Add('runtime-readiness') }
+    if ($Uat) {
+        $start.ArgumentList.Add('runtime-readiness')
+        $start.ArgumentList.Add('--challenge')
+    }
     else { $start.ArgumentList.Add('schema-version') }
     foreach ($key in @($start.Environment.Keys)) {
         if ($key -notin 'SystemRoot','WINDIR','V2_DATABASE_URL','V2_INTEGRITY_KEY') { $null = $start.Environment.Remove($key) }
@@ -100,11 +103,11 @@ function Read-LocalSchema($Settings) {
         if ($result.schema -isnot [long] -or $result.schema -lt 0 -or $result.schema -gt [int]::MaxValue) {
             throw 'schema'
         }
-        return $result.schema
+        return $result
     } finally { $process.Dispose() }
 }
 
-function Read-Health([uri]$Origin) {
+function Read-Health([uri]$Origin, [string]$Challenge = '') {
     # No proxy, credentials, redirects or certificate override. K2 returns the
     # remaining life of the very certificate loaded for this HTTPS listener.
     $handler = [Net.Http.HttpClientHandler]::new()
@@ -118,6 +121,7 @@ function Read-Health([uri]$Origin) {
         if ($Uat) {
             # Pin TCP to this VM even if DNS changes. Keep the expected HTTPS
             # Host (TLS SNI/certificate verification) and do not follow redirects.
+            if ($Challenge) { $client.DefaultRequestHeaders.Add('X-MinhDuc-Runtime-Challenge', $Challenge) }
             $client.DefaultRequestHeaders.Host = $Origin.Authority
             $Origin = [uri]::new(('https://127.0.0.1:{0}' -f $Origin.Port))
         }
@@ -349,9 +353,38 @@ function Invoke-DeploymentChecks {
         if ($gb -lt $MinFreeGB) { return $false }
         return [string]$gb
     }
+    $probeResult = $null
+    $challenge = ''
+    if ($SchemaViaCli -or ($Uat -and $server)) {
+        # UAT must pass local runtime readiness first. Never accept an old
+        # binary which only returns the schema version, even if health is 200.
+        $label = if ($Uat) { 'Schema CLI / yêu cầu (vai app, quyền và toàn vẹn KN2, chỉ đọc)' }
+                 else { 'Schema CLI / yêu cầu (SELECT chỉ đọc)' }
+        if ($null -ne $package -and $server) {
+            try { $probeResult = Read-LocalSchema $settings } catch {}
+        }
+        Report $label {
+            if ($null -eq $probeResult -or $probeResult.schema -ne $package.schema) { return $false }
+            return "$($probeResult.schema)/$($package.schema)"
+        }
+        if ($Uat) {
+            Report 'UAT: phiên đối chiếu mới từ CLI' {
+                $probeResult.challenge -is [string] -and $probeResult.challenge -cmatch '\A[0-9a-f]{128}\z' -and
+                $probeResult.expected -is [string] -and $probeResult.expected -cmatch '\A[0-9a-f]{64}\z'
+            }
+            if ($results.Contains($false)) { return 1 }
+            $challenge = $probeResult.challenge
+        }
+    }
     $health = $null
     if ($null -ne $origin) {
-        try { $health = Read-Health $origin } catch {}
+        try { $health = Read-Health $origin $challenge } catch {}
+    }
+    if ($Uat -and $server) {
+        Report 'UAT: dịch vụ đang chạy dùng đúng CSDL và cấu hình đã kiểm' {
+            $null -ne $health -and $health.runtime_proof -is [string] -and
+                [string]::Equals($health.runtime_proof, $probeResult.expected, [StringComparison]::Ordinal)
+        }
     }
     Report 'Kết nối HTTPS /api/v2/health và phiên bản máy chủ' {
         $null -ne $health -and $health.version -is [string] -and $health.version -ceq $package.version
@@ -359,18 +392,6 @@ function Invoke-DeploymentChecks {
     Report 'Chứng chỉ HTTPS còn hạn (ngày)' {
         if ($health.tls.days_remaining -isnot [long] -or $health.tls.days_remaining -le 0) { return $false }
         return [string]$health.tls.days_remaining
-    }
-    if ($SchemaViaCli -or ($Uat -and $server)) {
-        # Also compare against health when available. A down service remains a
-        # separate failure, even if the explicit local schema query succeeds.
-        $label = if ($Uat) { 'Schema CLI / yêu cầu (vai app, quyền và toàn vẹn KN2, chỉ đọc)' }
-                 else { 'Schema CLI / yêu cầu (SELECT chỉ đọc)' }
-        Report $label {
-            if ($null -eq $package -or !$server) { return $false }
-            $actual = Read-LocalSchema $settings
-            if ($actual -ne $package.schema) { return $false }
-            return "$actual/$($package.schema)"
-        }
     }
     if (!$SchemaViaCli -or $null -ne $health) {
         Report 'Schema HTTPS / yêu cầu (SELECT chỉ đọc)' {

@@ -50,6 +50,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
         return Ok(());
     }
+    if args.as_slice() == ["runtime-readiness", "--challenge"] {
+        let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
+        let (challenge, expected) = store::integrity::deployment::challenge(&url).await?;
+        println!(
+            "{}",
+            serde_json::json!({"schema":store::LATEST, "challenge":challenge, "expected":expected})
+        );
+        return Ok(());
+    }
     if matches!(args.as_slice(), [command] if matches!(command.as_str(), "schema-version" | "verify-integrity" | "runtime-readiness"))
     {
         let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
@@ -215,8 +224,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // Retain a dedicated PG session for the entire service lifetime,
             // including when the HTTP listener is idle. Never serve without it.
             let expires = tls.as_ref().map(|tls| tls.expires);
+            let client = store::integrity::deployment::RuntimeLease::new(client);
             let api = match expires {
-                Some(expires) => api::https_router(url.clone(), expires),
+                Some(expires) => {
+                    api::https_router(url.clone(), expires).layer(axum::Extension(client.clone()))
+                }
                 None => api::router(url.clone()),
             };
             let (api, integrity) = api::IntegrityGate::protect(api, expires);

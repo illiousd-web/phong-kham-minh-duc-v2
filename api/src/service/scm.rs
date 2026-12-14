@@ -210,7 +210,9 @@ async fn serve(
     let listener = TcpListener::bind(settings.bind).map_err(|_| Event::Listen)?;
     listener.set_nonblocking(true).map_err(|_| Event::Listen)?;
     let handle = axum_server::Handle::new();
-    let router = api::https_router(settings.url.clone(), tls.expires);
+    let db = store::integrity::deployment::RuntimeLease::new(db);
+    let router =
+        api::https_router(settings.url.clone(), tls.expires).layer(axum::Extension(db.clone()));
     let (router, integrity) = api::IntegrityGate::protect(router, Some(tls.expires));
     let monitor = integrity.monitor(&settings.url, |healthy| {
         let _ = log(

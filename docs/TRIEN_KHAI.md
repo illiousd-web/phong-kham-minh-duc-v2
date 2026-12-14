@@ -130,18 +130,33 @@ từ nguồn phát hành đáng tin, không tắt kiểm tra TLS hoặc chính s
    .\Install-Server.ps1 -Uat -HttpsPort 8443 -PgBin $pgBin -UatClusterDir $uatCluster
    ```
 
-   `-Uat` chỉ dùng cho lần cài đầu: từ chối VM đã có dịch vụ/thư mục
-   MinhDuc hoặc cụm không đúng thư mục, port, loopback, SCRAM, không
-   còn trống. Bộ cài hỏi ẩn mật khẩu bootstrap, mật khẩu owner UAT
-   và khóa toàn vẹn UAT (mỗi giá trị sau dài 64 ký tự hex, sinh ngẫu
-   nhiên và lưu riêng trong kho UAT). Mật khẩu app được sinh riêng,
-   chỉ lưu trong `service.env` có ACL. Bộ cài tạo CSDL `minhduc_uat`,
-   vai sở hữu `minhduc_uat_owner` và vai runtime tối thiểu
-   `minhduc_uat_app`, không yêu cầu thao tác cấp vai thủ công.
-   Bộ cài **không migrate**, không bật dịch vụ, không cấp cho app
-   quyền owner, không lưu DSN owner vào cấu hình dịch vụ. Nếu cài
-   dở, kiểm log đã lược bí mật và quay checkpoint VM trắng; không
-   dùng lại cụm dở dang, không sửa tay dấu KN2 để cho qua.
+   Bộ cài chỉ nhận cụm UAT đúng thư mục, cổng 55445, loopback và SCRAM.
+   Cài mới: dùng mật khẩu bootstrap của cụm mới; chuẩn bị riêng mật khẩu
+   owner, app và khóa toàn vẹn UAT (mỗi giá trị 64 ký tự hex sinh ngẫu
+   nhiên) trong kho bí mật. Bộ cài hỏi ẩn, tạo CSDL `minhduc_uat` và
+   hai vai `minhduc_uat_owner` / `minhduc_uat_app`; chỉ ghi cấu hình app
+   vào `service.env` có ACL. Không migrate, không bật dịch vụ, không
+   cấp quyền owner cho app và không ghi DSN owner vào cấu hình.
+
+   Chạy lại: dừng dịch vụ, dùng cùng thư mục cụm, cổng HTTPS và bí mật
+   UAT. Bộ cài kiểm quyền/vai, đăng nhập, và dấu định danh cụm đã ghi
+   dưới thư mục trạng thái; cụm lạ, role thừa/sai, nhầm thư mục hoặc
+   sai cấu hình đều phải dừng. Cấu hình UAT hiện có được đọc để kiểm
+   và **giữ nguyên từng byte**; DB, vai, mật khẩu, khóa và dữ liệu có
+   sẵn không bị thay. Bản UAT đầu tiên chưa có dấu cụm được ghi dấu
+   một lần sau khi kiểm cấu hình, thư mục, vai và đăng nhập thành công.
+
+   Nếu chỉ mới tạo đúng cặp vai mà chưa tạo DB/cấp quyền, chạy lại
+   với mật khẩu đã có trong kho UAT. Nếu bộ cài cũ đã để lại dịch vụ
+   Disabled/thư mục cài nhưng **chưa có** `service.env` hoặc dấu cụm, thêm
+   `-ResumeIncompleteUat` sau khi xác nhận đây đúng là VM UAT đang
+   cài dở, không phải máy vận hành. Có dấu cụm thì bộ cài tự tiếp tục
+   sau khi khớp dấu; có dấu vết đã vận hành mà không có dấu cụm thì dừng. Bản cũ có thể sinh mật khẩu app
+   rồi dừng trước khi ghi tệp; chỉ khi đã xác nhận mật khẩu thất lạc,
+   không có cấu hình, không có kết nối đang dùng DB và có đúng khóa
+   tích hợp cũ từ kho UAT, mới dùng thêm `-RecoverOrphanedAppCredential`
+   để đặt lại riêng mật khẩu app. Không đổi mật khẩu owner, khóa
+   toàn vẹn hay dữ liệu. Không cấp lại dấu KN2, không xóa DB để thử.
 
 3. Trong phiên bảo trì riêng, dùng kho bí mật UAT để nạp
    `V2_OWNER_DATABASE_URL` của `minhduc_uat_owner` và
@@ -178,12 +193,20 @@ từ nguồn phát hành đáng tin, không tắt kiểm tra TLS hoặc chính s
    ```
 
    Chế độ `-Uat` trên máy chủ chỉ đọc cấu hình app đã bảo vệ, kiểm
-   đúng endpoint UAT rồi chạy `runtime-readiness` bằng vai app trong
-   tiến trình con. Không dùng DSN owner hoặc in giá trị cấu hình;
-   máy trạm không đọc DB. Dừng nếu có mục FAIL/mã thoát khác 0. Kiểm tra gói CI dùng PostgreSQL
+   đúng endpoint UAT và gọi `runtime-readiness --challenge` bằng
+   vai app trong tiến trình con. Checker đối chiếu phản hồi gắn với
+   thử thách ngẫu nhiên qua HTTPS với kết nối DB **thực tế của dịch vụ
+   đang chạy**, không suy ra từ riêng `service.env`. Nếu sửa file
+   sang DB/khóa khác nhưng dịch vụ vẫn đang chạy cấu hình cũ, chỉ thấy
+   health 200 hoặc probe tệp đúng cũng **không đạt**. Không in DSN,
+   khóa, thử thách hoặc định danh cụm; bản cũ chưa có bằng chứng này
+   không thể đạt chế độ checker UAT KE1. Máy trạm không đọc DB.
+   Dừng nếu có mục FAIL/mã thoát khác 0. Kiểm tra gói CI dùng PostgreSQL
    thật trên runner Windows với dữ liệu tổng hợp, không thay cho kiểm
    SCM, firewall, ACL, TLS, bàn phím/máy in và đối chiếu nghiệp vụ trên
    máy Windows 11 đích. Chạy đủ [bảy kịch bản nghiệm thu E](NGHIEM_THU_E.md)
-   và lưu bằng chứng đã loại bí mật. Khi xong, cô lập/tắt VM, xử lý bản
+   và lưu bằng chứng đã loại bí mật. Khi cần quay lại đúng gói KN2, dùng
+   [quy trình K10 trên VM dự phòng](NGHIEM_THU_E.md#quay-lại-gói-kn2-khi-thử-ke1),
+   không thay riêng EXE trên cấu hình KE1. Khi xong, cô lập/tắt VM, xử lý bản
    sao và thông tin đăng nhập thử theo quy trình nội bộ; không chuyển
    CSDL/CA/DSN UAT sang production.

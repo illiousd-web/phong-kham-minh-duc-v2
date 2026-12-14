@@ -122,9 +122,55 @@ BEGIN
 END $guard$;
 '@
     Assert-Uat $true 'created real isolated OWNER/app roles without applying schema'
+    Invoke-UatPostgres $psql 'minhduc_uat' $dba @'
+CREATE TABLE public.ke1_retry_fixture (marker text NOT NULL, owner_oid oid, app_oid oid, db_oid oid);
+INSERT INTO public.ke1_retry_fixture SELECT 'SYNTHETIC-ONLY',
+    (SELECT oid FROM pg_roles WHERE rolname='minhduc_uat_owner'),
+    (SELECT oid FROM pg_roles WHERE rolname='minhduc_uat_app'),
+    (SELECT oid FROM pg_database WHERE datname='minhduc_uat');
+'@
+    $identity = Initialize-UatDatabase $PgBin $cluster $dba $owner $app -ReturnIdentity
+    $same = @'
+DO $same$
+BEGIN
+    IF (SELECT count(*) FROM public.ke1_retry_fixture) <> 1 OR NOT EXISTS (
+        SELECT FROM public.ke1_retry_fixture WHERE marker='SYNTHETIC-ONLY'
+        AND owner_oid=(SELECT oid FROM pg_roles WHERE rolname='minhduc_uat_owner')
+        AND app_oid=(SELECT oid FROM pg_roles WHERE rolname='minhduc_uat_app')
+        AND db_oid=(SELECT oid FROM pg_database WHERE datname='minhduc_uat'))
+    THEN RAISE EXCEPTION 'Changed UAT data or identities'; END IF;
+END $same$;
+'@
+    Invoke-UatPostgres $psql 'minhduc_uat' $dba $same
+    Assert-Uat $true 'retry keeps existing data, DB and exact roles'
+    Assert-Uat ($identity -cmatch '\A[0-9a-f]{64}\z') 'generated cluster identity'
     $rejected = $false
-    try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app } catch { $rejected = $true }
-    Assert-Uat $rejected 'repeat provisioning rejected without replacing credentials'
+    try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app -RequireExisting -ExpectedIdentity (New-RandomHex).ToLowerInvariant() } catch { $rejected = $true }
+    Assert-Uat $rejected 'rejects a mismatched enrolled cluster identity before changing data'
+    $wrong = ConvertTo-SecureString (New-RandomHex) -AsPlainText -Force
+    try {
+        $rejected = $false
+        try { Initialize-UatDatabase $PgBin $cluster $dba $owner $wrong -RequireExisting } catch { $rejected = $true }
+        Assert-Uat $rejected 'retry refuses incorrect app password without resetting it'
+    } finally { $wrong.Dispose() }
+    Invoke-UatPostgres $psql 'postgres' $dba 'GRANT pg_read_all_data TO minhduc_uat_app;'
+    try {
+        $rejected = $false
+        try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app -RequireExisting } catch { $rejected = $true }
+        Assert-Uat $rejected 'retry refuses app with unexpected membership'
+    } finally { Invoke-UatPostgres $psql 'postgres' $dba 'REVOKE pg_read_all_data FROM minhduc_uat_app;' }
+    Invoke-UatPostgres $psql 'minhduc_uat' $dba $same
+
+    $configPath = Join-Path $testRoot.FullName 'synthetic-service.env'
+    [IO.File]::WriteAllText($configPath, $config)
+    $before = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
+    $existing = Read-UatInstallConfig $configPath 8443 (Join-Path $testRoot.FullName 'tls')
+    try { Initialize-UatDatabase $PgBin $cluster $dba $owner $existing.App -RequireExisting -ExpectedIdentity $identity }
+    finally { $existing.App.Dispose(); $existing.Key.Dispose() }
+    Assert-Uat ((Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash -ceq $before) 'reusing config does not rewrite a byte'
+    $rejected = $false
+    try { $null = Read-UatInstallConfig $configPath 9443 (Join-Path $testRoot.FullName 'tls') } catch { $rejected = $true }
+    Assert-Uat $rejected 'rejects existing config for a different port'
 
     if ($ServerExe) {
         $saved = @{}
@@ -149,10 +195,44 @@ END $guard$;
             Assert-Uat ($LASTEXITCODE -eq 0 -and [string]$schema -match '30') 'runtime app verifies KN2 role/ACL, binding, schema 030'
             & $ServerExe verify-integrity | Out-Null
             Assert-Uat ($LASTEXITCODE -eq 0) 'standalone integrity check runs under UAT app'
+            Invoke-UatPostgres $psql 'minhduc_uat' $dba 'CREATE TABLE public.ke1_binding_before AS SELECT * FROM v2.legacy_binding;'
+            Initialize-UatDatabase $PgBin $cluster $dba $owner $app -RequireExisting -ExpectedIdentity $identity
+            Invoke-UatPostgres $psql 'minhduc_uat' $dba $same
+            Invoke-UatPostgres $psql 'minhduc_uat' $dba @'
+DO $seal$
+BEGIN
+    IF EXISTS (SELECT * FROM public.ke1_binding_before EXCEPT SELECT * FROM v2.legacy_binding)
+       OR EXISTS (SELECT * FROM v2.legacy_binding EXCEPT SELECT * FROM public.ke1_binding_before)
+    THEN RAISE EXCEPTION 'Changed KN2 binding'; END IF;
+END $seal$;
+'@
+            & $ServerExe runtime-readiness | Out-Null
+            Assert-Uat ($LASTEXITCODE -eq 0) 'migrated KE1 retry retains KN2 binding, fixtures, role checks'
+
         } finally {
             foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
         }
     }
+    # Simulate interruption after the pair of roles was committed but before
+    # CREATE DATABASE, without reusing any user data or touching other clusters.
+    Invoke-UatPostgres $psql 'postgres' $dba 'DROP DATABASE minhduc_uat;'
+    $rejected = $false
+    try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app -RequireExisting } catch { $rejected = $true }
+    Assert-Uat $rejected 'existing config cannot bind to replacement empty DB'
+    Initialize-UatDatabase $PgBin $cluster $dba $owner $app
+    Invoke-UatPostgres $psql 'minhduc_uat' $dba 'SELECT 1;'
+    Assert-Uat $true 'continues safely after role creation but before DB creation'
+    $replacement = ConvertTo-SecureString (New-RandomHex) -AsPlainText -Force
+    try {
+        $rejected = $false
+        try { Initialize-UatDatabase $PgBin $cluster $dba $owner $replacement -RequireExisting -RecoverOrphanedApp } catch { $rejected = $true }
+        Assert-Uat $rejected 'cannot reset app credential for an existing installed configuration'
+        Initialize-UatDatabase $PgBin $cluster $dba $owner $replacement -RecoverOrphanedApp -ExpectedIdentity $identity
+        Invoke-UatPostgres $psql 'minhduc_uat' $replacement 'SELECT 1;' -Role 'minhduc_uat_app'
+        Assert-Uat $true 'explicit orphan recovery restores only the app login in the isolated fixture'
+    } finally { $replacement.Dispose() }
+
+
 } finally {
     try {
         if ($started -or (Test-Path -LiteralPath (Join-Path $cluster 'postmaster.pid'))) {

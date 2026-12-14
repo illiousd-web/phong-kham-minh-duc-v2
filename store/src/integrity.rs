@@ -1,5 +1,6 @@
 //! KN2. The secret never goes to PostgreSQL. Only migration 030 can create
 //! an anchor; only an authenticated K10 replay can rebind it to a new schema.
+pub mod deployment;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::sync::OnceLock;
