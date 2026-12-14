@@ -29,7 +29,12 @@ impl Session<'_> {
         ))
     }
 
-    pub(super) async fn extra_print_source(&self, kind: Kind, id: i64) -> Result<Source> {
+    pub(super) async fn extra_print_source(
+        &self,
+        kind: Kind,
+        id: i64,
+        cancelled: bool,
+    ) -> Result<Source> {
         match kind {
             Kind::ClsOrder | Kind::ClsReceipt | Kind::Refund => {
                 // Same serialization point as K18 collection, performance and
@@ -59,7 +64,14 @@ impl Session<'_> {
                             &[&visit],
                         )
                         .await?;
-                    self.authorize_visit(VisitAction::ClsRead, Some(&current))?;
+                    self.authorize_visit(
+                        if cancelled {
+                            VisitAction::ReprintCancelledClsOrder
+                        } else {
+                            VisitAction::ClsRead
+                        },
+                        Some(&current),
+                    )?;
                 }
                 self.cls_print(kind, id, order, visit).await
             }
@@ -212,6 +224,25 @@ impl Session<'_> {
         }
         refund_details(&mut s, "bán thuốc", id, &refund)?;
         Ok(s)
+    }
+
+    pub(super) async fn settlement_has_cancelled_visits(&self, id: i64) -> Result<bool> {
+        // Settlement has no one visit: use only the IDs pinned by the immutable
+        // K16 closure. Lock them in ID order before locking the closing row.
+        let linked = self
+            .tx
+            .query(
+                "SELECT v.status FROM v2.visits v
+             WHERE v.id IN (
+               SELECT (entry->>'visit_id')::bigint FROM v2.settlement_closures c
+               CROSS JOIN LATERAL jsonb_array_elements(c.snapshot->'rows') entry
+               WHERE c.handover_id=$1
+             )
+             ORDER BY v.id FOR NO KEY UPDATE OF v",
+                &[&id],
+            )
+            .await?;
+        Ok(linked.iter().any(|r| r.get::<_, &str>(0) == "cancelled"))
     }
 
     async fn settlement_print(&self, id: i64) -> Result<Source> {

@@ -27,7 +27,7 @@ public sealed record DrugSale(long SaleId, long VisitId, long PatientId, string 
     long PriceVersion, [property: JsonRequired] Money Gross, [property: JsonRequired] Money Discount,
     [property: JsonRequired] Money Total, string Method, string? TransactionCode, string Seller,
     DateTimeOffset PaidAt, [property: JsonRequired] Money Refunded, string Status,
-    [property: JsonRequired] long PrintCount, DateTimeOffset? PrintedAt, SaleLine[] Lines, long? PendingId = null, string? PatientCode = null);
+    [property: JsonRequired] long PrintCount, DateTimeOffset? PrintedAt, SaleLine[] Lines, long? PendingId = null, string? PatientCode = null, string? VisitStatus = null);
 
 public sealed record ReturnLine(string DrugCode, string Name, long Quantity, [property: JsonRequired] Money Amount,
     SaleLot[] Lots, string? Unit = null);

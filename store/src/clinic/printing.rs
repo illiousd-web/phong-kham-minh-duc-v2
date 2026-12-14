@@ -56,6 +56,12 @@ impl Kind {
             Self::Settlement => "BẢNG QUYẾT TOÁN",
         }
     }
+    fn is_clinical(self) -> bool {
+        matches!(
+            self,
+            Self::Exam | Self::Prescription | Self::ClsOrder | Self::Lab | Self::Imaging
+        )
+    }
     fn permission(self) -> Permission {
         match self {
             Self::Exam | Self::Prescription => Permission::Examine,
@@ -133,6 +139,8 @@ pub struct Issue {
 pub struct Document {
     pub title: String,
     pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visit_cancelled: bool,
 }
 pub struct Packet {
     pub paper: Paper,
@@ -286,21 +294,24 @@ fn format_receipt(s: &mut Source, r: Value, drug: bool) -> Result<()> {
 }
 
 impl Session<'_> {
-    async fn clinical_print_source(&self, kind: Kind, id: i64) -> Result<Source> {
+    async fn clinical_print_source(&self, kind: Kind, id: i64, cancelled: bool) -> Result<Source> {
         if matches!(kind, Kind::Exam | Kind::Prescription) {
             let rx = matches!(kind, Kind::Prescription);
+            // The outer transaction holds the visit lock already. Don't
+            // upgrade it here (source FKs can take KEY SHARE).
             let v = self
-                .checked_visit(
-                    id,
-                    None,
-                    if rx {
-                        VisitAction::RxRead
-                    } else {
-                        VisitAction::ReadExam
-                    },
-                )
+                .tx
+                .query_one("SELECT * FROM v2.visits WHERE id=$1", &[&id])
                 .await?;
-            if v.get::<_, &str>("status") != "completed" {
+            self.authorize_visit(
+                if rx {
+                    VisitAction::RxRead
+                } else {
+                    VisitAction::ReadExam
+                },
+                Some(&v),
+            )?;
+            if !cancelled && v.get::<_, &str>("status") != "completed" {
                 return Err(not_ready());
             }
             let exam = self.tx.query_opt(
@@ -328,7 +339,7 @@ impl Session<'_> {
                 exam.get::<_, &str>(3)
             ));
             if rx {
-                let ord = self.read_prescription(id).await?;
+                let ord = self.read_prescription_for_locked_visit(id).await?;
                 if ord["items"].as_array().is_none_or(Vec::is_empty) {
                     return Err(not_ready());
                 }
@@ -389,7 +400,7 @@ impl Session<'_> {
             "SELECT o.visit_id,jsonb_build_object('code',p.code,'full_name',p.full_name,'birth_date',p.birth_date),
              o.name,o.code FROM v2.cls_orders o JOIN v2.cls_performed f ON f.order_id=o.id
              JOIN v2.visits v ON v.id=o.visit_id JOIN v2.patients p ON p.id=v.patient_id
-             WHERE o.id=$1 AND v.status <> 'cancelled'
+             WHERE o.id=$1
                AND NOT EXISTS (SELECT FROM v2.cls_adjustment_requests r
                  JOIN v2.cls_adjustment_decisions d ON d.request_id=r.id AND d.decision='approve'
                  WHERE r.order_id=o.id AND r.kind='cancel')
@@ -476,28 +487,28 @@ impl Session<'_> {
         Ok(s)
     }
 
-    async fn print_source(&self, target: &Target) -> Result<Source> {
+    async fn print_source(&self, target: &Target, cancelled: bool) -> Result<Source> {
         let id = target.id;
         if id < 1 {
             return Err(Error::Field("id"));
         }
         match target.kind {
             Kind::ServiceReceipt => {
-                let r = self.service_receipt_for_print(id).await?;
+                let r = self.service_receipt_for_print(id, cancelled).await?;
                 let mut s = Source::new(id, number(&r["receipt_id"])?.to_string());
                 format_receipt(&mut s, r, false)?;
                 Ok(s)
             }
             Kind::DrugReceipt => {
-                let r = self.lock_sale(id).await?;
+                let r = self.lock_sale_for_document_print(id).await?;
                 let mut s = Source::new(number(&r["visit_id"])?, id.to_string());
                 format_receipt(&mut s, r, true)?;
                 Ok(s)
             }
             Kind::Exam | Kind::Prescription | Kind::Lab | Kind::Imaging => {
-                self.clinical_print_source(target.kind, id).await
+                self.clinical_print_source(target.kind, id, cancelled).await
             }
-            _ => self.extra_print_source(target.kind, id).await,
+            _ => self.extra_print_source(target.kind, id, cancelled).await,
         }
     }
 
@@ -537,6 +548,7 @@ impl Session<'_> {
         Ok(Document {
             title: kind.title().into(),
             lines,
+            visit_cancelled: false,
         })
     }
 
@@ -586,25 +598,43 @@ impl Session<'_> {
             ),
             _ => self.extra_print_visit(target.kind, id).await?,
         };
-        if let Some(visit) = visit {
-            let state = self
-                .tx
+        let cancelled = if let Some(visit) = visit {
+            self.tx
                 .query_opt(
                     "SELECT status FROM v2.visits WHERE id=$1 FOR NO KEY UPDATE",
                     &[&visit],
                 )
                 .await?
-                .ok_or(Error::MissingRecord)?;
-            if state.get::<_, &str>(0) == "cancelled" {
-                return Err(not_ready());
-            }
-        }
-        let src = self.print_source(&target).await?;
+                .ok_or(Error::MissingRecord)?
+                .get::<_, &str>(0)
+                == "cancelled"
+        } else {
+            self.settlement_has_cancelled_visits(id).await?
+        };
+        let code = target.kind.code();
+        // A cancelled visit never authorizes a first clinical print. Pin the
+        // last already-issued official revision, not a newer unseen revision.
+        let previous = if cancelled && target.kind.is_clinical() {
+            Some(
+                self.tx
+                    .query_opt(
+                        "SELECT revision FROM v2.document_prints
+                 WHERE kind=$1 AND document_id=$2 ORDER BY print_number DESC LIMIT 1",
+                        &[&code, &id],
+                    )
+                    .await?
+                    .ok_or_else(not_ready)?,
+            )
+        } else {
+            None
+        };
+        let mut src = self.print_source(&target, cancelled).await?;
         if src.visit != visit {
             return Err(not_ready());
         }
-        let code = target.kind.code();
-        let id = target.id;
+        if let Some(row) = &previous {
+            src.revision = row.get(0);
+        }
         let prior: i64 = if let Some(r) = &src.receipt {
             number(&r["print_count"])?
         } else {
@@ -617,6 +647,14 @@ impl Session<'_> {
                 .await?
                 .get(0)
         };
+        if cancelled
+            && src
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r["status"] == "cancelled")
+        {
+            return Err(not_ready());
+        }
         if prior == 0 && src.receipt.as_ref().is_some_and(|r| r["status"] != "paid") {
             return Err(not_ready());
         }
@@ -632,6 +670,9 @@ impl Session<'_> {
             Some(row) => serde_json::from_value(row.get(0)).map_err(|_| Error::Unavailable)?,
             None => self.print_document(target.kind, &src).await?,
         };
+        // The content stays frozen, but the cancellation label reflects the
+        // latest locked visit state and is recorded in this new issue only.
+        document.visit_cancelled = cancelled;
         let canonical = serde_json::to_value(&document).map_err(|_| Error::Unavailable)?;
         if canonical.to_string().len() > 512 * 1024 {
             return Err(Error::Print("PRINT_TOO_LONG"));
@@ -639,28 +680,40 @@ impl Session<'_> {
         if let Some(state) = &src.state {
             document.lines.push(state.clone());
         }
-        let fingerprint = hex::encode(Sha256::digest(
-            serde_json::to_vec(&json!([
-                self.user.id,
-                code,
-                id,
-                src.revision,
-                paper.code(),
-                prior,
-                document
-            ]))
-            .map_err(|_| Error::Unavailable)?,
-        ));
+        let fingerprint_for = |doc: &Document| -> Result<String> {
+            Ok(hex::encode(Sha256::digest(
+                serde_json::to_vec(&json!([
+                    self.user.id,
+                    code,
+                    id,
+                    src.revision,
+                    paper.code(),
+                    prior,
+                    doc
+                ]))
+                .map_err(|_| Error::Unavailable)?,
+            )))
+        };
+        let fingerprint = fingerprint_for(&document)?;
         let (count, printed_at) = if let Some(req) = issue {
-            if req.expected_count != prior
-                || req.reprint != (prior > 0)
-                || req.preview_version != fingerprint
-            {
+            // A financial document can be issued if cancellation alone won
+            // the race since preview. Never accept other stale source/paper/
+            // count changes; the new PDF always carries the server label.
+            let same_version = req.preview_version == fingerprint
+                || if cancelled && !target.kind.is_clinical() {
+                    document.visit_cancelled = false;
+                    let old_version = fingerprint_for(&document);
+                    document.visit_cancelled = true;
+                    req.preview_version == old_version?
+                } else {
+                    false
+                };
+            if req.expected_count != prior || req.reprint != (prior > 0) || !same_version {
                 return Err(Error::Print("PRINT_CHANGED"));
             }
             let n = prior.checked_add(1).ok_or(Error::Unavailable)?;
             match target.kind {
-                Kind::ServiceReceipt => self.advance_service_print(id).await?,
+                Kind::ServiceReceipt => self.advance_service_print(id, cancelled).await?,
                 Kind::DrugReceipt => {
                     self.advance_drug_print(src.receipt.as_ref().ok_or(Error::Unavailable)?)
                         .await?

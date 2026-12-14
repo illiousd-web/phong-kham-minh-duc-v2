@@ -107,7 +107,8 @@ fn text(
 pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> Result<Vec<u8>> {
     let (w, h) = paper.size_mm();
     let (width, height) = (w * 72.0 / 25.4, h * 72.0 / 25.4);
-    let lines_per_page = ((height - FIRST_LINE - LAST_LINE) / LINE_HEIGHT).floor() as usize + 1;
+    let first_line = FIRST_LINE + if doc.visit_cancelled { 16.0 } else { 0.0 };
+    let lines_per_page = ((height - first_line - LAST_LINE) / LINE_HEIGHT).floor() as usize + 1;
     let f = Face::parse(FONT, 0).map_err(|_| Error::Unavailable)?;
     let lines = wrap(&f, &doc.lines, width, lines_per_page * MAX_PAGES)?;
     let title_width: f32 = doc.title.nfc().map(|ch| units(&f, glyph(&f, ch).0)).sum();
@@ -139,13 +140,17 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
             c.set_fill_rgb(0.58, 0.10, 0.12);
             text(&mut c, &f, &mut used, height - 83.0, 14.0, mark.label());
         }
+        if doc.visit_cancelled {
+            c.set_fill_rgb(0.58, 0.10, 0.12);
+            text(&mut c, &f, &mut used, height - 102.0, 13.0, "LƯỢT ĐÃ HỦY");
+        }
         c.set_fill_rgb(0.05, 0.08, 0.11);
         for (row, line) in rows.iter().enumerate() {
             text(
                 &mut c,
                 &f,
                 &mut used,
-                height - FIRST_LINE - row as f32 * LINE_HEIGHT,
+                height - first_line - row as f32 * LINE_HEIGHT,
                 BODY_SIZE,
                 line,
             );

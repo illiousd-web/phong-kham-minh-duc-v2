@@ -125,6 +125,12 @@ impl Session<'_> {
         if state.get::<_, &str>(0) == "cancelled" {
             return Err(Error::BillLocked);
         }
+        self.lock_sale_for_document_print(id).await
+    }
+
+    // Only callers that already hold the visit lock may bypass the ordinary
+    // visit-state gate for financial document issuance.
+    pub(in crate::clinic) async fn lock_sale_for_document_print(&self, id: i64) -> Result<Value> {
         self.tx
             .query_one(
                 "SELECT id FROM v2.drug_sales WHERE id=$1 FOR NO KEY UPDATE",
@@ -256,12 +262,16 @@ impl Session<'_> {
                 .to_owned(),
             refunded: sale["refunded"].as_i64().ok_or(Error::Unavailable)?,
         };
-        self.print_sale(p).await?;
-        Ok(())
+        self.record_sale_print(&p, sale).await
     }
 
     pub(super) async fn print_sale(&self, p: Print) -> Result<Value> {
         let sale = self.lock_sale(p.sale_id).await?;
+        self.record_sale_print(&p, &sale).await?;
+        self.receipt(p.sale_id).await
+    }
+
+    async fn record_sale_print(&self, p: &Print, sale: &Value) -> Result<()> {
         if sale["print_count"] != p.print_count
             || sale["status"] != p.status
             || sale["refunded"] != p.refunded
@@ -288,7 +298,7 @@ impl Session<'_> {
                 &[&self.user.id, &action, &p.sale_id, &n],
             )
             .await?;
-        self.receipt(p.sale_id).await
+        Ok(())
     }
 }
 

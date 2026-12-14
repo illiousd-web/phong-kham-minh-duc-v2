@@ -154,7 +154,7 @@ public sealed partial class ClsDesk(ClinicApi api, Func<string, string, string, 
     // menu hints only; both HTTP operations re-check the source and role.
     public IReadOnlyList<PrintChoice> Printable(ClsOrder row)
     {
-        if (!Current(row) || row.VisitStatus == "cancelled" || row.Status == "cancelled") return [];
+        if (!Current(row) || row.Status == "cancelled") return [];
         var choices = new List<PrintChoice>();
         if (Doctor && ownedVisit == row.VisitId && row.VisitStatus == "in_progress")
             choices.Add(new(PrintKind.ClsOrder, row.Id, "Phiếu chỉ định"));

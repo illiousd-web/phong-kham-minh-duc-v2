@@ -299,10 +299,21 @@ internal static class K18Cases
         server.Performed = false;
         Check((await Load()).Count == 0, "no unperformed order");
         server.Performed = server.Cancelled = true;
-        Check((await Load()).Count == 0, "cancelled visit wins over both approved flags");
+        server.LabApproved = server.ImagingApproved = false;
+        Check((await Load()).Count == 0, "server does not offer a first clinical print after visit cancellation");
+        server.LabApproved = true;
+        var historicalChoices = await Load();
+        var historical = desk.Orders.Single();
+        Check(historicalChoices.SingleOrDefault() is { Kind: PrintKind.Lab, Id: 11 },
+            $"server allows a previously issued result: performed={historical.Performed}, lab={historical.LabApproved}, status={historical.Status}, canceled={historical.VisitStatus}, count={historicalChoices.Count}");
+        server.LabApproved = false;
+        server.State = "paid";
+        server.Paid = server.Due = 1520;
+        Check((await Load()).Single() is { Kind: PrintKind.ClsReceipt, Id: 11 } &&
+            !desk.CanPay(desk.Orders.Single()), "paid receipt remains printable, not collectible");
         server.Cancelled = false;
         server.State = "cancelled";
-        server.Due = 0;
+        server.Paid = server.Due = 0;
         Check((await Load()).Count == 0 && server.Writes == 0, "cancelled order and no automatic issue");
     }
 

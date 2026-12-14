@@ -23,13 +23,6 @@ impl Kind {
             _ => self.code(),
         }
     }
-
-    fn initial_paper(self) -> Paper {
-        match self {
-            Self::Prescription | Self::ClsOrder => Paper::A5,
-            _ => Paper::A4,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -63,7 +56,7 @@ impl Session<'_> {
             .await?;
         match row {
             Some(row) => Paper::checked(row.get(0)).map_err(|_| Error::Unavailable),
-            None => Ok(kind.initial_paper()),
+            None => Ok(Paper::A4),
         }
     }
 
@@ -80,7 +73,7 @@ impl Session<'_> {
             stored.insert(kind, paper);
         }
         Ok(json!({"items":TYPES.iter().map(|kind| json!({
-            "kind":kind.code(),"paper":stored.get(kind.code()).copied().unwrap_or_else(|| kind.initial_paper())
+            "kind":kind.code(),"paper":stored.get(kind.code()).copied().unwrap_or(Paper::A4)
         })).collect::<Vec<_>>()}))
     }
 

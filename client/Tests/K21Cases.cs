@@ -41,9 +41,8 @@ internal static class K21Cases
         foreach (var kind in Enum.GetValues<PrintKind>())
         {
             using var preview = await api.PreviewPrintAsync(kind, 91, default);
-            var expected = kind is PrintKind.Prescription or PrintKind.ClsOrder ? PrintPaper.A5 : PrintPaper.A4;
             Check(mock.Last == "printing/preview?kind=" + Sources[(int)kind] + "&id=91" &&
-                preview.Paper == expected && !preview.Issued && preview.Data.SequenceEqual(PrintServer.Bytes), "server default");
+                preview.Paper == PrintPaper.A4 && !preview.Issued && preview.Data.SequenceEqual(PrintServer.Bytes), "server default");
         }
         mock.Defaults["refund"] = "F4";
         foreach (var kind in new[] { PrintKind.Refund, PrintKind.DrugRefund, PrintKind.ServiceRefund })
@@ -62,9 +61,7 @@ internal static class K21Cases
         var api = new ClinicApi(session);
         var current = await api.ReadPaperDefaultsAsync(default);
         Check(current.Length == 10 && current.Select(x => x.Label).Distinct().Count() == 10 &&
-            current.Count(x => x.Paper == PrintPaper.A4) == 8 &&
-            current.Where(x => x.Paper == PrintPaper.A5).Select(x => x.Kind)
-                .SequenceEqual([PrintKind.Prescription, PrintKind.ClsOrder]), "two A5, eight A4");
+            current.All(x => x.Paper == PrintPaper.A4), "ten A4 defaults");
         var changed = current.Select(x => x with { Paper = PrintPaper.F4 }).ToArray();
         var saved = await api.SavePaperDefaultsAsync(changed, default);
         Check(mock.SettingsReads == 1 && mock.Patches == 1 && mock.Body.GetProperty("items").GetArrayLength() == 10 &&
@@ -263,7 +260,7 @@ internal static class K21Cases
         internal string Role = "doctor";
         internal readonly Dictionary<string, string> Defaults = Sources
             .Where(code => code is not ("service_refund" or "drug_refund"))
-            .ToDictionary(code => code, code => code is "prescription" or "cls_order" ? "A5" : "A4");
+            .ToDictionary(code => code, _ => "A4");
         internal bool BadPdf, WrongPaper;
 
         private static HttpResponseMessage Reply(object value, int status = 200) => new((HttpStatusCode)status)

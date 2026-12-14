@@ -31,7 +31,8 @@ public sealed class DrugSaleDesk(ClinicApi api, Func<string, string, string, Tas
     private static SaleError Denied() => new("Vai trò hoặc trạng thái hiện tại không cho phép thao tác.");
 
     public IReadOnlyList<PrintChoice> Printable(DrugSale sale) =>
-        !NeedsReload && Reception && (sale.Status == "paid" || sale.PrintCount > 0)
+        !NeedsReload && Reception && (sale.VisitStatus != "cancelled" || sale.Status != "cancelled") &&
+            (sale.Status == "paid" || sale.PrintCount > 0)
             ? [new(PrintKind.DrugReceipt, sale.SaleId, "Biên lai bán thuốc")] : [];
 
     public IReadOnlyList<PrintChoice> Printable(SaleReturn row) =>

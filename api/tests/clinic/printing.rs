@@ -3,6 +3,9 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::HashMap;
 
+#[path = "printing/cancelled.rs"]
+mod cancelled;
+
 fn path(kind: &str, id: i64) -> String {
     format!("printing/preview?kind={kind}&id={id}")
 }
@@ -124,6 +127,10 @@ fn text_from_pdf(reply: &Value) -> String {
         assert_eq!(
             page.matches("XEM TRƯỚC").count(),
             usize::from(reply["issued"] == false)
+        );
+        assert_eq!(
+            page.matches("LƯỢT ĐÃ HỦY").count(),
+            usize::from(reply["visit_cancelled"].as_bool().unwrap())
         );
         page_text = rest;
     }
@@ -392,6 +399,7 @@ struct Results {
     a: App,
     reception: String,
     manager: String,
+    doctor: String,
     lab: String,
     tech: String,
     order: i64,
@@ -485,6 +493,7 @@ async fn approved_results() -> Results {
     Results {
         a,
         manager: m,
+        doctor,
         reception,
         lab,
         tech,
@@ -606,7 +615,7 @@ async fn unsupported_paper_and_switch_after_preview_do_not_issue_or_audit() {
         .unwrap();
     let url = path("cls_order", id);
     let preview = a.get(&d, &url).await;
-    assert_eq!(preview["paper"], "A5");
+    assert_eq!(preview["paper"], "A4");
     let req = issue("cls_order", id, &preview);
     for bad in ["Letter", "a5", ""] {
         let mut invalid = req.clone();
@@ -627,10 +636,10 @@ async fn unsupported_paper_and_switch_after_preview_do_not_issue_or_audit() {
             assert_eq!(err["field"], "paper");
         }
     }
-    let a4 = a.get(&d, &format!("{url}&paper=A4")).await;
-    assert_ne!(a4["preview_version"], preview["preview_version"]);
-    let mut changed = issue("cls_order", id, &a4);
-    changed["paper"] = json!("A5");
+    let a5 = a.get(&d, &format!("{url}&paper=A5")).await;
+    assert_ne!(a5["preview_version"], preview["preview_version"]);
+    let mut changed = issue("cls_order", id, &a5);
+    changed["paper"] = json!("A4");
     assert_eq!(
         a.send(&d, "POST", "printing/issue", "", changed, 409).await["code"],
         "PRINT_CHANGED"
@@ -908,18 +917,14 @@ async fn blocked_request(a: &App, blocker: i32) -> (i32, String) {
     }
 }
 
-#[tokio::test]
-async fn cancel_wins_while_reception_issues_approved_result_no_print_no_audit() {
-    let Results {
-        a,
-        order,
-        manager,
-        reception,
-        ..
-    } = approved_results().await;
-    let preview = a.get(&reception, &path("lab", order)).await;
-    let imaging = a.get(&reception, &path("imaging", order)).await;
-    no_issues(&a).await;
+async fn issue_after_cancel_wins(
+    a: &App,
+    manager: &str,
+    reception: &str,
+    order: i64,
+    request: Value,
+    expected: u16,
+) -> Value {
     // Hold the PATCH in its own AFTER UPDATE trigger: cancellation has the
     // visit lock but is still invisible to ordinary READ COMMITTED queries.
     a.db.batch_execute(
@@ -943,7 +948,7 @@ async fn cancel_wins_while_reception_issues_approved_result_no_print_no_audit() 
         .unwrap()
         .get(0);
     let cancel = a.send(
-        &manager,
+        manager,
         "PATCH",
         "visits",
         "",
@@ -952,17 +957,10 @@ async fn cancel_wins_while_reception_issues_approved_result_no_print_no_audit() 
         200,
     );
     let compete = async {
-        let (cancelling, _) = blocked_request(&a, control).await;
-        let print = a.send(
-            &reception,
-            "POST",
-            "printing/issue",
-            "",
-            issue("lab", order, &preview),
-            409,
-        );
+        let (cancelling, _) = blocked_request(a, control).await;
+        let print = a.send(reception, "POST", "printing/issue", "", request, expected);
         let release = async {
-            let (_, sql) = blocked_request(&a, cancelling).await;
+            let (_, sql) = blocked_request(a, cancelling).await;
             assert!(
                 sql.contains("FROM v2.visits") && sql.contains("UPDATE"),
                 "{sql}"
@@ -976,15 +974,40 @@ async fn cancel_wins_while_reception_issues_approved_result_no_print_no_audit() 
             .unwrap();
             gate.commit().await.unwrap();
         };
-        let (error, ()) = tokio::join!(print, release);
-        assert_eq!(error["code"], "PRINT_NOT_READY");
+        let (reply, ()) = tokio::join!(print, release);
+        reply
     };
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let (cancelled, ()) = tokio::join!(cancel, compete);
+        let (cancelled, reply) = tokio::join!(cancel, compete);
         assert_eq!(cancelled["status"], "cancelled");
+        reply
     })
     .await
-    .expect("print and cancellation must finish without deadlock");
+    .expect("print and cancellation must finish without deadlock")
+}
+
+#[tokio::test]
+async fn cancel_wins_while_reception_issues_approved_result_no_print_no_audit() {
+    let Results {
+        a,
+        order,
+        manager,
+        reception,
+        ..
+    } = approved_results().await;
+    let preview = a.get(&reception, &path("lab", order)).await;
+    let imaging = a.get(&reception, &path("imaging", order)).await;
+    no_issues(&a).await;
+    let err = issue_after_cancel_wins(
+        &a,
+        &manager,
+        &reception,
+        order,
+        issue("lab", order, &preview),
+        409,
+    )
+    .await;
+    assert_eq!(err["code"], "PRINT_NOT_READY");
     for (kind, p) in [("lab", preview), ("imaging", imaging)] {
         assert_eq!(
             a.send(&reception, "GET", &path(kind, order), "", Value::Null, 409)
@@ -1049,8 +1072,8 @@ async fn ten_paper_defaults_audit_each_change_once_and_reseed_preserves_manager_
     assert_eq!(
         initial,
         json!({
-            "exam":"A4", "prescription":"A5", "lab":"A4", "imaging":"A4",
-            "service_receipt":"A4", "drug_receipt":"A4", "cls_order":"A5",
+            "exam":"A4", "prescription":"A4", "lab":"A4", "imaging":"A4",
+            "service_receipt":"A4", "drug_receipt":"A4", "cls_order":"A4",
             "cls_receipt":"A4", "refund":"A4", "settlement":"A4"
         })
     );
@@ -1063,11 +1086,9 @@ async fn ten_paper_defaults_audit_each_change_once_and_reseed_preserves_manager_
     let saved = change_papers(&a, &manager, all_f4.clone()).await;
     assert_eq!(saved, a.get(&manager, PAPER_DEFAULTS).await);
     assert_eq!(change_papers(&a, &manager, all_f4).await, saved);
-    a.db.batch_execute(include_str!(
-        "../../../store/migrations/022_print_paper_seed.sql"
-    ))
-    .await
-    .unwrap();
+    a.db.batch_execute(include_str!("../../../store/migrations/023.sql"))
+        .await
+        .unwrap();
     let updated = papers(&a, &manager).await;
     for kind in initial.as_object().unwrap().keys() {
         assert_eq!(updated[kind], "F4");
@@ -1093,6 +1114,25 @@ async fn ten_paper_defaults_audit_each_change_once_and_reseed_preserves_manager_
             .await
             .is_err()
     );
+    no_issues(&a).await;
+}
+
+#[tokio::test]
+async fn paper_seed_distinguishes_identical_a5_by_each_kinds_own_history() {
+    let (a, manager, _, _) = cls::fixture().await;
+    change_papers(&a, &manager, json!([{"kind":"prescription","paper":"A5"}])).await;
+    // Simulate the other legacy A5 seed, never changed by the manager.
+    a.db.batch_execute("UPDATE v2.print_paper_defaults SET paper='A5' WHERE kind='cls_order'")
+        .await
+        .unwrap();
+    a.db.batch_execute(include_str!("../../../store/migrations/023.sql"))
+        .await
+        .unwrap();
+    let after = papers(&a, &manager).await;
+    assert_eq!(after["prescription"], "A5");
+    assert_eq!(after["cls_order"], "A4");
+    a.check("SELECT count(*)=1 FROM v2.print_paper_changes")
+        .await;
     no_issues(&a).await;
 }
 
@@ -1160,7 +1200,7 @@ async fn paper_priority_and_stale_preview_preserve_issued_copy_and_audit() {
         .unwrap();
     let url = path("cls_order", id);
     let original = a.get(&doctor, &url).await;
-    assert_eq!(original["paper"], "A5");
+    assert_eq!(original["paper"], "A4");
     // No configured row yet: the server still has a per-kind fallback.
     a.db.batch_execute("DELETE FROM v2.print_paper_defaults WHERE kind='cls_order'")
         .await
@@ -1168,12 +1208,12 @@ async fn paper_priority_and_stale_preview_preserve_issued_copy_and_audit() {
     let first = a
         .post(&doctor, "printing/issue", issue("cls_order", id, &original))
         .await;
-    assert_eq!(first["paper"], "A5");
+    assert_eq!(first["paper"], "A4");
     assert!(!text_from_pdf(&first).contains("BẢN IN LẠI"));
-    save_evidence(&first, "cls-order-initial-A5");
+    save_evidence(&first, "cls-order-initial-A4");
     let first_log = "SELECT jsonb_build_array(to_jsonb(d),to_jsonb(l))
         FROM v2.document_prints d JOIN v2.audit_log l ON l.document_print_id=d.id
-        WHERE d.print_number=1 AND d.paper='A5' AND l.action='print.issue'";
+        WHERE d.print_number=1 AND d.paper='A4' AND l.action='print.issue'";
     let frozen: Value = a.db.query_one(first_log, &[]).await.unwrap().get(0);
 
     let stale = a.get(&doctor, &url).await;
@@ -1204,14 +1244,14 @@ async fn paper_priority_and_stale_preview_preserve_issued_copy_and_audit() {
     assert!(text_from_pdf(&second).contains("BẢN IN LẠI"));
     save_evidence(&second, "cls-order-configured-F4");
 
-    let override_preview = a.get(&doctor, &format!("{url}&paper=A4")).await;
-    assert_eq!(override_preview["paper"], "A4");
+    let override_preview = a.get(&doctor, &format!("{url}&paper=A5")).await;
+    assert_eq!(override_preview["paper"], "A5");
     let mut req = issue("cls_order", id, &override_preview);
-    req["paper"] = json!("A4");
+    req["paper"] = json!("A5");
     let third = a.post(&doctor, "printing/issue", req).await;
-    assert_eq!(third["paper"], "A4");
+    assert_eq!(third["paper"], "A5");
     assert!(text_from_pdf(&third).contains("BẢN IN LẠI"));
-    save_evidence(&third, "cls-order-override-A4");
+    save_evidence(&third, "cls-order-override-A5");
     assert_eq!(a.get(&doctor, &url).await["paper"], "F4");
     assert_eq!(
         frozen,
@@ -1221,13 +1261,13 @@ async fn paper_priority_and_stale_preview_preserve_issued_copy_and_audit() {
             .get::<_, Value>(0)
     );
     a.check(
-        "SELECT array_agg(d.paper ORDER BY d.print_number)=ARRAY['A5','F4','A4']
+        "SELECT array_agg(d.paper ORDER BY d.print_number)=ARRAY['A4','F4','A5']
         FROM v2.document_prints d JOIN v2.audit_log l ON l.document_print_id=d.id
         WHERE l.action IN ('print.issue','print.reissue')",
     )
     .await;
     a.check(
-        "SELECT count(*)=1 AND bool_and(kind='cls_order' AND old_paper='A5' AND new_paper='F4')
+        "SELECT count(*)=1 AND bool_and(kind='cls_order' AND old_paper='A4' AND new_paper='F4')
         FROM v2.print_paper_changes",
     )
     .await;

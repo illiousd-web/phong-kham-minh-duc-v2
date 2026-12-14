@@ -33,6 +33,7 @@ const STEPS: &[&str] = &[
         include_str!("../migrations/022.sql"),
         include_str!("../migrations/022_print_paper_seed.sql"),
     ),
+    include_str!("../migrations/023.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -379,7 +380,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn k19_through_k22_upgrade_keeps_performed_orders_and_issued_pdfs() {
+    async fn k19_through_schema_23_upgrade_keeps_performed_orders_and_issued_pdfs() {
         let url = std::env::var("V2_STORE_TEST_URL").unwrap();
         assert_eq!(
             url.parse::<Config>().unwrap().get_dbname(),
@@ -452,6 +453,17 @@ mod tests {
             )
         };
         let issued = pack(db.query_one(issue, &[]).await.unwrap());
+        apply(&mut db, &STEPS[..22]).await.unwrap();
+        assert!(
+            db.query_one(
+                "SELECT array_agg(kind ORDER BY kind)=ARRAY['cls_order','prescription']
+                 FROM v2.print_paper_defaults WHERE paper='A5'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        );
         migrate(&mut db).await.unwrap();
         assert_eq!(version(&db).await.unwrap(), LATEST);
         assert_eq!(pack(db.query_one(issue, &[]).await.unwrap()), issued);
@@ -465,7 +477,7 @@ mod tests {
         assert!(
             db.query_one(
                 "SELECT (SELECT count(*) FROM v2.print_paper_defaults)=10
-                AND (SELECT paper FROM v2.print_paper_defaults WHERE kind='cls_order')='A5'
+                AND NOT EXISTS(SELECT FROM v2.print_paper_defaults WHERE paper<>'A4')
                 AND NOT EXISTS(SELECT FROM v2.print_paper_changes)",
                 &[]
             )
@@ -473,6 +485,51 @@ mod tests {
             .unwrap()
             .get::<_, bool>(0)
         );
+    }
+
+    #[tokio::test]
+    async fn schema_23_preserves_audited_a5_and_f4_on_upgrade_and_reseed() {
+        let url = std::env::var("V2_STORE_TEST_URL").unwrap();
+        assert_eq!(
+            url.parse::<Config>().unwrap().get_dbname(),
+            Some("v2_store_test")
+        );
+        let mut db = connect(&url).await.unwrap();
+        db.query_one("SELECT pg_advisory_lock(20261212,4)", &[])
+            .await
+            .unwrap();
+        db.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
+            .await
+            .unwrap();
+        apply(&mut db, &STEPS[..22]).await.unwrap();
+        // A manager changed the old prescription default away from A5 and
+        // back, and set orders to F4. Neither is an untouched seed.
+        db.batch_execute(
+            "INSERT INTO v2.users(username,display_name,password_hash)
+                VALUES ('manager_fixture','Quản lý GIẢ','$argon2id$fixture');
+             INSERT INTO v2.user_roles(user_id,role_code) VALUES (1,'manager');
+             UPDATE v2.print_paper_defaults SET paper='F4' WHERE kind='cls_order';
+             WITH changes AS (
+                 INSERT INTO v2.print_paper_changes(actor_id,kind,old_paper,new_paper)
+                 VALUES (1,'prescription','A5','A4'), (1,'prescription','A4','A5'),
+                        (1,'cls_order','A5','F4') RETURNING id)
+             INSERT INTO v2.audit_log(actor_id,action,print_paper_change_id)
+                SELECT 1,'print.paper_change',id FROM changes;
+             DELETE FROM v2.print_paper_defaults WHERE kind='lab';",
+        )
+        .await
+        .unwrap();
+        let verify = "SELECT count(*)=10 AND bool_and(paper=CASE kind
+            WHEN 'prescription' THEN 'A5' WHEN 'cls_order' THEN 'F4' ELSE 'A4' END)
+            AND (SELECT count(*) FROM v2.print_paper_changes)=3
+            AND (SELECT count(*) FROM v2.audit_log WHERE action='print.paper_change')=3
+            FROM v2.print_paper_defaults";
+        migrate(&mut db).await.unwrap();
+        assert!(db.query_one(verify, &[]).await.unwrap().get::<_, bool>(0));
+        db.batch_execute(include_str!("../migrations/023.sql"))
+            .await
+            .unwrap();
+        assert!(db.query_one(verify, &[]).await.unwrap().get::<_, bool>(0));
     }
 
     // Continue the occupied synthetic database fixture from the exact K16 boundary.

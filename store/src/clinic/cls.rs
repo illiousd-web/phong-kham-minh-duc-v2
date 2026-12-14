@@ -138,9 +138,11 @@ impl Session<'_> {
                'paid',coalesce(pay.amount,0),'due',balance.due,'refunded',coalesce(refund.amount,0),
                'remaining',CASE WHEN balance.status='open' THEN balance.due ELSE 0 END,
                'performed',f.order_id IS NOT NULL,'status',balance.status,
-               'lab_approved',v.status<>'cancelled' AND balance.status<>'cancelled' AND f.order_id IS NOT NULL
+               'lab_approved',(v.status<>'cancelled' OR EXISTS (SELECT FROM v2.document_prints dp
+                 WHERE dp.kind='lab' AND dp.document_id=o.id)) AND balance.status<>'cancelled' AND f.order_id IS NOT NULL
                  AND EXISTS (SELECT FROM v2.lab_result_versions l JOIN v2.lab_result_approvals a ON a.version_id=l.id WHERE l.order_id=o.id),
-               'imaging_approved',v.status<>'cancelled' AND balance.status<>'cancelled' AND f.order_id IS NOT NULL
+               'imaging_approved',(v.status<>'cancelled' OR EXISTS (SELECT FROM v2.document_prints dp
+                 WHERE dp.kind='imaging' AND dp.document_id=o.id)) AND balance.status<>'cancelled' AND f.order_id IS NOT NULL
                  AND EXISTS (SELECT FROM v2.imaging_reports i JOIN v2.imaging_approvals a ON a.version_id=i.id WHERE i.order_id=o.id),
                'approved_refund_id',CASE WHEN $4 THEN (SELECT r.id FROM v2.cls_adjustment_requests r
                  JOIN v2.cls_adjustment_decisions d ON d.request_id=r.id AND d.decision='approve'

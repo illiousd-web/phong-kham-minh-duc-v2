@@ -1,7 +1,7 @@
 -- Keep historical patient / seller / price / lot snapshots even after
 -- corrections to the live catalogue or account.
 SELECT to_jsonb(r) FROM (
-    SELECT s.id AS sale_id,visit_id,patient_id,patient_name,patient_code,rx_version,
+    SELECT s.id AS sale_id,s.visit_id,s.patient_id,patient_name,patient_code,rx_version,v.status AS visit_status,
            price_version,gross,discount,total,method,transaction_code,seller,paid_at,
            COALESCE((SELECT sum(amount)::bigint FROM v2.drug_refunds f WHERE f.sale_id=s.id),0) AS refunded,
            CASE WHEN c.sale_id IS NOT NULL THEN 'cancelled'
@@ -12,7 +12,7 @@ SELECT to_jsonb(r) FROM (
            (SELECT a.id FROM v2.drug_return_requests a
               WHERE a.sale_id=s.id AND NOT EXISTS(SELECT FROM v2.drug_refunds f WHERE f.request_id=a.id)
                 AND NOT EXISTS(SELECT FROM v2.drug_rejections j WHERE j.request_id=a.id)) AS pending_id
-    FROM v2.drug_sales s
+    FROM v2.drug_sales s JOIN v2.visits v ON v.id=s.visit_id
     LEFT JOIN v2.drug_cancellations c ON c.sale_id=s.id
     LEFT JOIN LATERAL (SELECT print_count,printed_at FROM v2.drug_prints
                        WHERE sale_id=s.id ORDER BY print_count DESC LIMIT 1) pr ON true

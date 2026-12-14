@@ -1255,7 +1255,8 @@ async fn perform(
             return Ok(
                 json!({"media_type":"application/pdf","data_base64":STANDARD.encode(bytes),
                 "print_count":packet.count,"preview_version":packet.preview_version,"paper":packet.paper,
-                "issued":packet.printed_at.is_some(),"reprint":packet.printed_at.is_some() && packet.count>1}),
+                "issued":packet.printed_at.is_some(),"reprint":packet.printed_at.is_some() && packet.count>1,
+                "visit_cancelled":packet.document.visit_cancelled}),
             );
         }
         CatalogList => return session.catalogs(query(uri)?).await,
