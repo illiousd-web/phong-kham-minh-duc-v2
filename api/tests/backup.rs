@@ -378,7 +378,7 @@ impl Fixture {
                 &manager_token,
                 "POST",
                 "controlled-stock/policy",
-                json!({"drug_code":"FAKE01","version":version,"group_code":"restricted",
+                json!({"drug_code":"FAKE01","version":version,"catalog_revision":1,"group_code":"restricted",
                     "max_quantity":max_quantity,"reason":"Cấu hình GIẢ cho K10"}),
             )
             .await;
@@ -672,6 +672,29 @@ impl Fixture {
         .await;
         assert_eq!(read().await["unmatched"], 0);
         assert_eq!(previous().await, closed);
+
+        // A synthetic independent K8 code, edited and then reverted. K10
+        // must restore the FIRST mismatch as well as the locked snapshot:
+        // comparing just the current catalog would incorrectly re-arm it.
+        self.db
+            .batch_execute(
+                "INSERT INTO v2.drugs(code,name,name_key,strength,ingredients_verified)
+               VALUES('FAKE24','Thuốc GIẢ K24','thuoc gia k24','Mức GIẢ A',true);
+             INSERT INTO v2.drug_ingredients VALUES('FAKE24',1,'Chất GIẢ','chat gia');
+             INSERT INTO v2.controlled_policies(drug_code,version,group_code,reason,actor_id)
+               VALUES('FAKE24',1,'restricted','Phân loại GIẢ K24',1);",
+            )
+            .await
+            .unwrap();
+        for strength in ["Mức GIẢ B", "Mức GIẢ A"] {
+            self.db
+                .execute(
+                    "UPDATE v2.drugs SET strength=$1,revision=revision+1 WHERE code='FAKE24'",
+                    &[&strength],
+                )
+                .await
+                .unwrap();
+        }
     }
 
     // Independent digest of every persistent table (including generated columns)
@@ -741,6 +764,7 @@ impl Fixture {
             "stock_entries",
             "stock_approvals",
             "controlled_policies",
+            "controlled_identity_events",
             "controlled_ledger",
             "drug_price_books",
             "drug_prices",
@@ -1157,6 +1181,22 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
     restored
         .db
         .query_one(
+            "SELECT FROM v2.controlled_policies p JOIN v2.controlled_identity_events e
+                ON (e.drug_code,e.policy_version)=(p.drug_code,p.version)
+             WHERE p.drug_code='FAKE24' AND p.catalog_revision=1 AND e.observed_revision=2
+               AND p.identity_snapshot->>'strength'='Mức GIẢ A'
+               AND e.observed_identity->>'strength'='Mức GIẢ B'
+               AND v2.controlled_same_identity(p.identity_snapshot,v2.controlled_identity('FAKE24'))
+               AND v2.controlled_issue_status('FAKE24',1)='CONTROLLED_RECONFIRM'
+               AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='v2.controlled_policies'::regclass
+                           AND tgname='bind_controlled_policy' AND tgenabled='O')",
+            &[],
+        )
+        .await
+        .expect("K24 pending latch must survive K10 after a revert");
+    restored
+        .db
+        .query_one(
             "SELECT FROM v2.controlled_ledger o
              JOIN v2.controlled_ledger i ON i.lot_id=o.lot_id AND i.kind='issue'
              JOIN v2.stock_entries e ON e.id=i.entry_id
@@ -1210,6 +1250,7 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
     for table in [
         "audit_log",
         "controlled_policies",
+        "controlled_identity_events",
         "controlled_ledger",
         "appointments",
         "appointment_events",

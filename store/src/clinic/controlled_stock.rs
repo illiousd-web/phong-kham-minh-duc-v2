@@ -25,9 +25,22 @@ const GROUPS: &[&str] = &[
 pub struct Policy {
     drug_code: String,
     group_code: String,
+    // Missing and explicit null must not be interchangeable when a manager
+    // confirms a changed formulation. Null intentionally keeps issue blocked.
+    #[serde(deserialize_with = "explicit_limit")]
     max_quantity: Option<i64>,
     version: i64,
+    catalog_revision: i64,
+    identity_token: Option<String>,
+    #[serde(default)]
+    confirm_identity: bool,
     reason: String,
+}
+
+fn explicit_limit<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    Option::deserialize(d)
 }
 
 #[derive(Deserialize)]
@@ -110,8 +123,26 @@ impl Session<'_> {
             None => Ok(()),
             Some("CONTROLLED_UNCONFIGURED") => Err(Error::ControlledUnconfigured),
             Some("CONTROLLED_LIMIT") => Err(Error::ControlledLimit),
+            Some("CONTROLLED_RECONFIRM") => Err(Error::ControlledReconfirm),
             _ => Err(Error::Unavailable),
         }
+    }
+
+    /// Used before inserting a lot or receipt. Corrections to existing
+    /// K14 lots do not create a new physical identity and remain available.
+    pub(in crate::clinic) async fn check_controlled_receipt(&self, drug_code: &str) -> Result<()> {
+        let pending: bool = self
+            .tx
+            .query_one(
+                "SELECT v2.controlled_reconfirmation_required($1)",
+                &[&drug_code],
+            )
+            .await?
+            .get(0);
+        if pending {
+            return Err(Error::ControlledReconfirm);
+        }
+        Ok(())
     }
 
     pub(super) async fn change_controlled_policy(&self, p: Policy) -> Result<Value> {
@@ -124,52 +155,85 @@ impl Session<'_> {
         if p.max_quantity.is_some_and(|n| n <= 0) {
             return Err(Error::StockInvalid("max_quantity"));
         }
-        self.tx
+        // K8 import and all K14/K15 writers serialize on the same drug.
+        let revision: i64 = self
+            .tx
             .query_opt(
-                "SELECT 1 FROM v2.drugs WHERE code=$1 FOR NO KEY UPDATE",
+                "SELECT revision FROM v2.drugs WHERE code=$1 FOR NO KEY UPDATE",
                 &[&code],
             )
             .await?
-            .ok_or(Error::StockInvalid("drug_code"))?;
-        let previous = self
+            .ok_or(Error::StockInvalid("drug_code"))?
+            .get(0);
+        if p.catalog_revision != revision {
+            return Err(Error::StockStale);
+        }
+        let current = self
             .tx
-            .query_opt(
-                "SELECT version,group_code,max_quantity FROM v2.controlled_policies
-             WHERE drug_code=$1 ORDER BY version DESC LIMIT 1",
+            .query_one(
+                "SELECT i.image,v2.controlled_reconfirmation_required($1),
+                    encode(sha256(convert_to(i.image::text,'UTF8')),'hex')
+             FROM (SELECT v2.controlled_identity($1) AS image) i",
                 &[&code],
             )
             .await?;
-        let version = previous.as_ref().map_or(0, |row| row.get::<_, i64>(0));
-        if p.version != version {
+        let identity: Value = current.try_get(0)?;
+        let pending: bool = current.try_get(1)?;
+        let token: &str = current.try_get(2)?;
+        if p.identity_token.as_deref().is_some_and(|v| v != token)
+            || (p.confirm_identity && p.identity_token.is_none())
+        {
             return Err(Error::StockStale);
         }
-        if p.max_quantity.is_some()
-            && self
-                .tx
-                .query_opt("SELECT 1 FROM v2.stock_units WHERE drug_code=$1", &[&code])
-                .await?
-                .is_none()
-        {
+        let previous = self.tx.query_opt(
+            "SELECT version,group_code,max_quantity,COALESCE(v2.controlled_same_identity(identity_snapshot,$2),false)
+             FROM v2.controlled_policies WHERE drug_code=$1 ORDER BY version DESC LIMIT 1",
+            &[&code,&identity],
+        ).await?;
+        let version = previous.as_ref().map_or(0, |row| row.get::<_, i64>(0));
+        if p.version != version || (p.confirm_identity && !pending) {
+            return Err(Error::StockStale);
+        }
+        if pending && !p.confirm_identity {
+            return Err(Error::ControlledReconfirm);
+        }
+        if identity["verified"] != true {
+            return Err(Error::StockUnverified);
+        }
+        let has_unit = identity["stock_unit"].is_string();
+        if pending && has_unit && previous.as_ref().is_some_and(|row| !row.get::<_, bool>(3)) {
+            return Err(Error::ControlledIdentityInStock);
+        }
+        if p.max_quantity.is_some() && !has_unit {
             return Err(Error::StockInvalid("unit"));
         }
-        let same = previous.as_ref().is_some_and(|row| {
-            row.get::<_, &str>(1) == p.group_code && row.get::<_, Option<i64>>(2) == p.max_quantity
-        });
+        let same = !pending
+            && previous.as_ref().is_some_and(|row| {
+                row.get::<_, &str>(1) == p.group_code
+                    && row.get::<_, Option<i64>>(2) == p.max_quantity
+            });
         let version = if same {
             version
         } else {
             let next = version.checked_add(1).ok_or(Error::Unavailable)?;
             self.tx.execute(
-                "INSERT INTO v2.controlled_policies(drug_code,version,group_code,max_quantity,reason,actor_id)
-                 VALUES($1,$2,$3,$4,$5,$6)",
-                &[&code,&next,&p.group_code,&p.max_quantity,&reason,&self.user.id],
+                "INSERT INTO v2.controlled_policies(drug_code,version,group_code,max_quantity,reason,
+                    actor_id,catalog_revision,identity_snapshot,reconfirmed)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                &[&code,&next,&p.group_code,&p.max_quantity,&reason,&self.user.id,&revision,&identity,&pending],
             ).await?;
-            self.log_clinic("controlled.policy", None, None).await?;
+            let action = if pending {
+                "controlled.policy_reconfirm"
+            } else {
+                "controlled.policy"
+            };
+            self.log_clinic(action, None, None).await?;
             next
         };
         Ok(
-            json!({"drug_code":code,"version":version,"group_code":p.group_code,
-            "max_quantity":p.max_quantity,"status":if p.max_quantity.is_some() {"configured"} else {"unconfigured"}}),
+            json!({"drug_code":code,"version":version,"catalog_revision":revision,
+            "group_code":p.group_code,"max_quantity":p.max_quantity,
+            "status":if p.max_quantity.is_some() {"configured"} else {"unconfigured"}}),
         )
     }
 
@@ -186,12 +250,22 @@ impl Session<'_> {
                 let rows = self.tx.query(
                     "SELECT to_jsonb(r) FROM (
                         SELECT d.code AS drug_code,d.name,u.unit,p.group_code,p.max_quantity,
-                        COALESCE(p.version,0) AS version,
+                        COALESCE(p.version,0) AS version,d.revision AS catalog_revision,
+                        state.image AS current_identity,p.identity_snapshot AS locked_identity,
+                        encode(sha256(convert_to(state.image::text,'UTF8')),'hex') AS identity_token,
                         CASE WHEN p.version IS NULL THEN 'ordinary'
-                             WHEN p.max_quantity IS NULL THEN 'unconfigured' ELSE 'configured' END AS status
+                             WHEN state.pending THEN 'reconfirmation_required'
+                             WHEN p.max_quantity IS NULL THEN 'unconfigured' ELSE 'configured' END AS status,
+                        CASE WHEN e.reason='legacy_binding' THEN
+                                'Phân loại cũ chưa có định danh khóa; cần xác nhận lại từ bản chụp lúc nâng cấp.'
+                             WHEN state.pending THEN
+                                'Định danh chế phẩm đã thay đổi hoặc chưa xác minh; phải xác nhận lại kể cả khi đã sửa về giá trị cũ.' END AS block_reason
                         FROM v2.drugs d LEFT JOIN v2.stock_units u ON u.drug_code=d.code
-                        LEFT JOIN LATERAL (SELECT version,group_code,max_quantity FROM v2.controlled_policies
+                        LEFT JOIN LATERAL (SELECT version,group_code,max_quantity,identity_snapshot FROM v2.controlled_policies
                             WHERE drug_code=d.code ORDER BY version DESC LIMIT 1) p ON true
+                        LEFT JOIN v2.controlled_identity_events e ON (e.drug_code,e.policy_version)=(d.code,p.version)
+                        CROSS JOIN LATERAL (SELECT v2.controlled_reconfirmation_required(d.code) AS pending,
+                            v2.controlled_identity(d.code) AS image) state
                         WHERE ($1='' OR strpos(d.name_key,$1)>0 OR strpos(lower(d.code),$1)>0)
                         ORDER BY d.code LIMIT $2 OFFSET $3
                     ) r",
@@ -231,7 +305,8 @@ impl Session<'_> {
                     AND (b.until IS NULL OR k.created_at < b.until)
             ), rows_out AS (
                 SELECT k.id,k.drug_code,k.lot_id,l.lot_number,l.expires_on,u.unit,
-                    k.policy_version,k.kind,k.prior_balance,k.delta,k.balance,k.actor_id,
+                    k.policy_version,p.catalog_revision,p.identity_snapshot AS locked_identity,
+                    k.kind,k.prior_balance,k.delta,k.balance,k.actor_id,
                     a.display_name AS actor,k.created_at AS occurred_at,
                     e.document_id,d.document,COALESCE(d.source,
                         CASE WHEN k.kind='opening' THEN 'Tồn tại lúc phân loại'

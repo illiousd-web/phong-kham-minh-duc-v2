@@ -245,7 +245,11 @@ const TABLES: &[Table] = &[
     // Restore K14 first, before any drug is classified.
     Table(
         "controlled_policies",
-        "drug_code:text version:int8 group_code:text max_quantity:int8 reason:text actor_id:int8 created_at:timestamptz",
+        "drug_code:text version:int8 group_code:text max_quantity:int8 reason:text actor_id:int8 created_at:timestamptz catalog_revision:int8 identity_snapshot:jsonb reconfirmed:bool",
+    ),
+    Table(
+        "controlled_identity_events",
+        "drug_code:text policy_version:int8 observed_revision:int8 observed_identity:jsonb occurred_at:timestamptz reason:text",
     ),
     Table(
         "controlled_ledger",
@@ -518,7 +522,10 @@ pub(super) async fn drop_schema(tx: &Transaction<'_>) -> Result<()> {
                        v2.require_transfer(), v2.require_stock_postings(), v2.guard_cls_payment(),
                        v2.guard_controlled_policy(), v2.open_controlled_lots(),
                        v2.controlled_issue_status(text,bigint), v2.post_controlled_entry(),
-                       v2.guard_controlled_row(),
+                       v2.guard_controlled_row(), v2.controlled_identity(text),
+                       v2.controlled_same_identity(jsonb,jsonb), v2.bind_controlled_policy(),
+                       v2.controlled_reconfirmation_required(text),
+                       v2.controlled_note_identity_change(text), v2.check_controlled_catalog(),
                        v2.guard_cls_adjustment_decision(), v2.guard_ksk_posting(),
                        v2.guard_settlement_match(),
                        v2.settlement_gate(date), v2.guard_settlement_write(), v2.guard_settlement_assignment() RESTRICT;
@@ -716,6 +723,19 @@ async fn check_controlled_stock(tx: &Transaction<'_>) -> Result<()> {
     let corrupt: bool = tx
         .query_one(
             "SELECT EXISTS (
+            SELECT FROM v2.controlled_policies p JOIN v2.drugs d ON d.code=p.drug_code
+            LEFT JOIN v2.controlled_identity_events prior_event
+              ON prior_event.drug_code=p.drug_code AND prior_event.policy_version=p.version-1
+            WHERE p.catalog_revision>d.revision
+               OR p.reconfirmed<>(prior_event.policy_version IS NOT NULL)
+         ) OR EXISTS (
+            SELECT FROM (SELECT DISTINCT ON(drug_code) * FROM v2.controlled_policies
+                         ORDER BY drug_code,version DESC) p
+            LEFT JOIN v2.controlled_identity_events e
+              ON e.drug_code=p.drug_code AND e.policy_version=p.version
+            WHERE e.policy_version IS NULL AND
+                  NOT v2.controlled_same_identity(p.identity_snapshot,v2.controlled_identity(p.drug_code))
+         ) OR EXISTS (
             SELECT FROM v2.stock_lots l
             JOIN v2.controlled_policies p ON p.drug_code=l.drug_code AND p.version=1
             CROSS JOIN LATERAL (SELECT id,balance FROM v2.stock_entries
@@ -832,11 +852,14 @@ pub(super) async fn load(tx: &Transaction<'_>, input: &mut dyn BufRead) -> Resul
         .map_err(|_| DB)?;
     for &table in TABLES {
         // A historical opening is a snapshot at classification, NOT today's
-        // balance. Replay it from the archive; suppress only its generator
-        // while restoring policy history inside this fenced transaction.
+        // balance. Flush catalog checks before replaying the saved policies
+        // and sticky events. Never regenerate openings or replace historical
+        // snapshots with today's identity. Keep policy ordering guards active.
         if table.0 == "controlled_policies" {
             tx.batch_execute(
-                "ALTER TABLE v2.controlled_policies DISABLE TRIGGER open_controlled_lots",
+                "SET CONSTRAINTS v2.check_controlled_ingredient IMMEDIATE;
+                 ALTER TABLE v2.controlled_policies DISABLE TRIGGER open_controlled_lots,
+                    DISABLE TRIGGER bind_controlled_policy",
             )
             .await
             .map_err(|_| DB)?;
@@ -853,7 +876,8 @@ pub(super) async fn load(tx: &Transaction<'_>, input: &mut dyn BufRead) -> Resul
         }
         if table.0 == "controlled_policies" {
             tx.batch_execute(
-                "ALTER TABLE v2.controlled_policies ENABLE TRIGGER open_controlled_lots",
+                "ALTER TABLE v2.controlled_policies ENABLE TRIGGER open_controlled_lots,
+                    ENABLE TRIGGER bind_controlled_policy",
             )
             .await
             .map_err(|_| DB)?;

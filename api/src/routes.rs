@@ -655,6 +655,16 @@ fn failure(e: Error) -> Response {
             "CONTROLLED_UNCONFIGURED",
             "Thuốc kiểm soát chưa cấu hình giới hạn; chưa được xuất hoặc cấp phát.",
         ),
+        ControlledReconfirm => (
+            StatusCode::CONFLICT,
+            "CONTROLLED_RECONFIRM",
+            "Định danh thuốc kiểm soát cần được quản lý xác nhận lại. Tạm chặn nhập, xuất và cấp phát.",
+        ),
+        ControlledIdentityInStock => (
+            StatusCode::CONFLICT,
+            "CONTROLLED_IDENTITY_IN_STOCK",
+            "Mã thuốc đã gắn với các lô của chế phẩm cũ. Dùng mã và tên riêng cho chế phẩm mới.",
+        ),
         ControlledLimit => (
             StatusCode::CONFLICT,
             "CONTROLLED_LIMIT",

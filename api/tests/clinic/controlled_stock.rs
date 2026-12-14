@@ -4,12 +4,15 @@
 use super::*;
 use drug_sales::{fixture, payment};
 
+#[path = "controlled_identity.rs"]
+mod identity;
+
 const QUERY: &str = "controlled-stock/query";
 const POLICY: &str = "controlled-stock/policy";
 
 fn policy(version: i64, max: Option<i64>) -> Value {
     json!({"drug_code":"FAKE01","group_code":"narcotic","max_quantity":max,
-        "version":version,"reason":"Phân loại giả K24"})
+        "catalog_revision":1,"version":version,"reason":"Phân loại giả K24"})
 }
 
 async fn query(a: &App, user: &str, body: Value) -> Value {

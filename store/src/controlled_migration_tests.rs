@@ -19,7 +19,10 @@ async fn k24_upgrade_027_rolls_back_and_guards_stock_at_the_database_boundary() 
     db.batch_execute(
         "INSERT INTO v2.users(username,display_name,password_hash)
            VALUES('k24_fake','Người GIẢ','$argon2id$fixture');
-         INSERT INTO v2.drugs(code,name,name_key,strength) VALUES('FAKE','Thuốc GIẢ','thuoc gia','GIẢ');
+         INSERT INTO v2.drugs(code,name,name_key,strength,ingredient_count,ingredients_verified)
+             VALUES('FAKE','Thuốc GIẢ','thuoc gia','GIẢ',1,true);
+         INSERT INTO v2.drug_ingredients(drug_code,position,name,name_key)
+             VALUES('FAKE',1,'Chất GIẢ','chat gia');
          INSERT INTO v2.stock_units VALUES('FAKE','viên',1);
          INSERT INTO v2.stock_lots(drug_code,lot_number,expires_on) VALUES('FAKE','Lô GIẢ','2099-01-01');
          INSERT INTO v2.stock_documents(document,document_key,kind,actor_id,drug_code,name,
@@ -114,6 +117,100 @@ async fn k24_upgrade_027_rolls_back_and_guards_stock_at_the_database_boundary() 
         "SELECT FROM v2.stock_entries WHERE balance=9
            AND (SELECT count(*) FROM v2.stock_documents)=1
            AND (SELECT count(*) FROM v2.controlled_ledger)=1",
+        &[],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn k24_pre_review_027_upgrade_is_atomic_freezes_snapshot_and_requires_reconfirmation() {
+    let url = std::env::var("V2_STORE_TEST_URL").unwrap();
+    assert_eq!(
+        url.parse::<tokio_postgres::Config>().unwrap().get_dbname(),
+        Some("v2_store_test")
+    );
+    let mut db = connect(&url).await.unwrap();
+    db.query_one("SELECT pg_advisory_lock(20261212,4)", &[])
+        .await
+        .unwrap();
+    db.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
+        .await
+        .unwrap();
+    apply(&mut db, &STEPS[..26]).await.unwrap();
+    // Recreate the draft tables and its already-recorded schema number.
+    let (draft, _) = STEPS[26].split_once(K24_BINDING).unwrap();
+    let tx = db.transaction().await.unwrap();
+    tx.batch_execute(draft).await.unwrap();
+    tx.batch_execute(
+        "INSERT INTO v2.schema_migrations(version) VALUES(27);
+         INSERT INTO v2.users(username,display_name,password_hash)
+           VALUES('k24_fake','Người GIẢ','$argon2id$fixture');
+         INSERT INTO v2.drugs(code,name,name_key,strength,ingredients_verified,revision)
+           VALUES('FAKE','Thuốc GIẢ','thuoc gia','Mức GIẢ A',true,4);
+         INSERT INTO v2.drug_ingredients VALUES('FAKE',1,'Chất GIẢ','chat gia');
+         INSERT INTO v2.stock_units VALUES('FAKE','viên',4);
+         INSERT INTO v2.controlled_policies(drug_code,version,group_code,max_quantity,reason,actor_id)
+           VALUES ('FAKE',1,'restricted',NULL,'Phân loại GIẢ',1),
+                  ('FAKE',2,'restricted',2,'Trần GIẢ',1);",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let broken = format!("{}\nSELECT 1/0;", STEPS[26]);
+    let mut steps = STEPS[..27].to_vec();
+    steps[26] = &broken;
+    assert!(apply(&mut db, &steps).await.is_err());
+    db.query_one(
+        "SELECT FROM v2.controlled_policies p WHERE p.version=2 AND p.max_quantity=2
+           AND NOT (to_jsonb(p) ? 'identity_snapshot')
+           AND to_regclass('v2.controlled_identity_events') IS NULL",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    apply(&mut db, &STEPS[..27]).await.unwrap();
+    apply(&mut db, &STEPS[..27]).await.unwrap();
+    assert_eq!(version(&db).await.unwrap(), 27);
+    db.query_one(
+        "SELECT FROM v2.controlled_identity_events e
+           WHERE e.reason='legacy_binding' AND e.policy_version=2 AND e.observed_revision=4
+             AND (SELECT count(*) FROM v2.controlled_identity_events)=1
+             AND (SELECT count(*) FROM v2.controlled_policies
+                   WHERE catalog_revision=4 AND identity_snapshot=e.observed_identity)=2
+             AND e.observed_identity->>'strength'='Mức GIẢ A'
+             AND e.observed_identity#>>'{ingredients,0}'='Chất GIẢ'
+             AND e.observed_identity->>'stock_unit'='viên'
+             AND v2.controlled_issue_status('FAKE',1)='CONTROLLED_RECONFIRM'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.batch_execute("DELETE FROM v2.controlled_identity_events")
+            .await
+            .is_err()
+    );
+    assert!(
+        db.batch_execute(
+            "UPDATE v2.drug_ingredients SET name='Tên khác GIẢ' WHERE drug_code='FAKE'"
+        )
+        .await
+        .is_err()
+    );
+    db.batch_execute(
+        "INSERT INTO v2.controlled_policies(drug_code,version,group_code,max_quantity,reason,actor_id,reconfirmed)
+         VALUES ('FAKE',3,'restricted',2,'Xác nhận lại GIẢ',1,true)",
+    )
+    .await
+    .unwrap();
+    apply(&mut db, &STEPS[..27]).await.unwrap();
+    db.query_one(
+        "SELECT FROM v2.controlled_policies WHERE version=3 AND reconfirmed
+           AND v2.controlled_issue_status('FAKE',1) IS NULL
+           AND (SELECT count(*) FROM v2.controlled_identity_events)=1",
         &[],
     )
     .await

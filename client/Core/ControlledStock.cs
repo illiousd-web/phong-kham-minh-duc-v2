@@ -21,8 +21,22 @@ public sealed record ControlledSummary(string Opening, string OpeningRecorded, s
         $"\nNhập: {Inbound} · Xuất: {Outbound} · Cuối kỳ: {Closing}";
 }
 
+public sealed record ControlledIdentity([property: JsonRequired] long Revision, string[] Ingredients,
+    string? Strength, string? StockUnit, [property: JsonRequired] bool Verified)
+{
+    internal bool Valid => Revision > 0 && Ingredients is not null && (!Verified ||
+        Ingredients.Length > 0 && !Ingredients.Any(string.IsNullOrWhiteSpace) && !string.IsNullOrWhiteSpace(Strength));
+
+    public string Details => $"Danh mục v{Revision}" + (Verified ? "" : " · Chưa xác minh") +
+        $"\nHoạt chất: {(Ingredients.Length == 0 ? "Chưa rõ" : string.Join(" + ", Ingredients))}" +
+        $"\nHàm lượng/nồng độ: {(string.IsNullOrWhiteSpace(Strength) ? "Chưa rõ" : Strength)}" +
+        $" · Đơn vị kho: {StockUnit ?? "Chưa có"}";
+}
+
 public sealed record ControlledDrug(string DrugCode, string Name, string? Unit, string? GroupCode,
-    long? MaxQuantity, [property: JsonRequired] long Version, string Status)
+    long? MaxQuantity, [property: JsonRequired] long Version, string Status,
+    [property: JsonRequired] long CatalogRevision, ControlledIdentity CurrentIdentity, string IdentityToken,
+    ControlledIdentity? LockedIdentity = null, string? BlockReason = null)
 {
     public static IReadOnlyDictionary<string, string> Groups { get; } = new Dictionary<string, string>
     {
@@ -36,17 +50,43 @@ public sealed record ControlledDrug(string DrugCode, string Name, string? Unit, 
 
     public bool Controlled => GroupCode is not null;
     public string Group => GroupCode is null ? "Chưa đánh dấu kiểm soát" : Groups[GroupCode];
-    public string Limit => !Controlled ? Group :
+    public bool NeedsReconfirmation => Status == "reconfirmation_required";
+    public string Limit => !Controlled ? Group : NeedsReconfirmation ? "Chờ xác nhận lại" :
         MaxQuantity is null ? "Chưa cấu hình" : $"{MaxQuantity} {Unit}/chứng từ";
 
-    internal bool Valid => !string.IsNullOrWhiteSpace(DrugCode) && !string.IsNullOrWhiteSpace(Name) &&
-        (GroupCode is null ? Version == 0 && Status == "ordinary" && MaxQuantity is null :
-            Groups.ContainsKey(GroupCode) && Version > 0 && (MaxQuantity is null ? Status == "unconfigured" :
-                MaxQuantity > 0 && !string.IsNullOrWhiteSpace(Unit) && Status == "configured"));
+    // A changed stock unit must never be attached to the historic quantity.
+    public string Comparison => (Controlled ?
+        $"Đã khóa · {LockedIdentity?.Details ?? "Chưa có định danh đã xác minh"}\n" : "") +
+        $"Hiện tại · {CurrentIdentity.Details}";
+    public string Warning => !NeedsReconfirmation ? "" : $"{Limit}: {BlockReason}\nChặn nhập lô mới, xuất và cấp phát. " +
+        (MaxQuantity is null ? "Chưa cấu hình giới hạn." :
+            $"Giới hạn cũ {MaxQuantity} {LockedIdentity?.StockUnit ?? "(chưa rõ đơn vị)"}/chứng từ không còn hiệu lực.");
 
-    internal static string Blocked(string code) => code == "CONTROLLED_UNCONFIGURED"
-        ? "Chưa cấu hình giới hạn thuốc kiểm soát. Không thể xuất hoặc cấp phát. Liên hệ quản lý."
-        : "Số lượng thuốc kiểm soát vượt giới hạn cho một chứng từ. Không thể xuất hoặc cấp phát.";
+    internal bool Valid
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(DrugCode) || string.IsNullOrWhiteSpace(Name) ||
+                IdentityToken is not { Length: 64 } || !IdentityToken.All(char.IsAsciiHexDigit) ||
+                CurrentIdentity is not { Valid: true } || CatalogRevision != CurrentIdentity.Revision ||
+                Unit != CurrentIdentity.StockUnit || LockedIdentity is { Valid: false }) return false;
+            if (GroupCode is null)
+                return Version == 0 && Status == "ordinary" && MaxQuantity is null && LockedIdentity is null;
+            if (!Groups.ContainsKey(GroupCode) || Version <= 0 || MaxQuantity is <= 0) return false;
+            if (NeedsReconfirmation) return !string.IsNullOrWhiteSpace(BlockReason);
+            if (LockedIdentity is null) return false;
+            return MaxQuantity is null ? Status == "unconfigured" :
+                !string.IsNullOrWhiteSpace(Unit) && Status == "configured";
+        }
+    }
+
+    internal static string Blocked(string code) => code switch
+    {
+        "CONTROLLED_RECONFIRM" => "Chế phẩm chờ quản lý xác nhận lại. Không thể nhập lô mới, xuất hoặc cấp phát.",
+        "CONTROLLED_IDENTITY_IN_STOCK" => "Mã đã gắn với lô của chế phẩm cũ. Dùng mã riêng và tên riêng cho chế phẩm mới.",
+        "CONTROLLED_UNCONFIGURED" => "Chưa cấu hình giới hạn thuốc kiểm soát. Không thể xuất hoặc cấp phát. Liên hệ quản lý.",
+        _ => "Số lượng thuốc kiểm soát vượt giới hạn cho một chứng từ. Không thể xuất hoặc cấp phát."
+    };
 }
 
 public sealed record ControlledBalance(long LotId, string LotNumber, DateOnly ExpiresOn, string Unit,
@@ -61,12 +101,14 @@ public sealed record ControlledEntry(long Id, string DrugCode, long LotId, strin
     string Unit, long PolicyVersion, string Kind, [property: JsonRequired] long PriorBalance,
     [property: JsonRequired] long Delta, [property: JsonRequired] long Balance, long ActorId, string Actor,
     DateTimeOffset OccurredAt, long? DocumentId, string? Document, string? Source, string? Reason,
-    long? OriginalId, long? OriginalLedgerId, long? SaleId, long? PrescriptionId, long? PrescriptionVersion)
+    long? OriginalId, long? OriginalLedgerId, long? SaleId, long? PrescriptionId, long? PrescriptionVersion,
+    ControlledIdentity? LockedIdentity = null)
 {
     public string Details => $"#{Id} · {BillingRules.Time(OccurredAt)} · " +
         (Kind == "opening" ? "Tồn đầu khi phân loại" : StockRules.Kind(Kind)) +
         $"\nLô {LotNumber} · Hạn {ExpiresOn:dd/MM/yyyy} · {PriorBalance} → {Balance} {Unit} ({Delta:+0;-0;0})" +
         $"\n{Actor} (#{ActorId}) · Cấu hình v{PolicyVersion}" +
+        (LockedIdentity is null ? "" : $"\n{LockedIdentity.Details}") +
         (DocumentId is null ? "" : $"\nChứng từ #{DocumentId}: {Document}") +
         (Source is null ? "" : $" · Nguồn: {Source}") +
         (Reason is null ? "" : $"\nLý do: {Reason}") +
@@ -80,7 +122,8 @@ public sealed partial class ClinicApi
     internal Task<ControlledPage<T>> ControlledQueryAsync<T>(object filter, CancellationToken ct) =>
         session.CallAsync<ControlledPage<T>>(HttpMethod.Post, "controlled-stock/query", filter, null, ct);
 
-    internal sealed record PolicyAck(string DrugCode, string GroupCode, long? MaxQuantity, long Version, string Status);
+    internal sealed record PolicyAck(string DrugCode, string GroupCode, long? MaxQuantity, long Version,
+        string Status, long CatalogRevision);
     internal Task<PolicyAck> SavePolicyAsync(object policy, CancellationToken ct) =>
         session.CallAsync<PolicyAck>(HttpMethod.Post, "controlled-stock/policy", policy, NewKey(), ct);
 }
@@ -124,41 +167,53 @@ public sealed partial class StockDesk
         if (from > to) throw new StockError("Ngày kết thúc phải từ ngày bắt đầu trở đi.", "to");
         return ControlledAsync<ControlledEntry>(new { action = "ledger", drugCode, lotId, from, to, offset, limit = PageSize },
             offset, row => row.Id > 0 && row.DrugCode == drugCode && row.LotId > 0 && (lotId is null || lotId == row.LotId) &&
-                row.ActorId > 0 && row.PolicyVersion > 0 && row.ExpiresOn != default && row.OccurredAt != default &&
+                row.LockedIdentity is not { Valid: false } && row.ActorId > 0 && row.PolicyVersion > 0 &&
+                row.ExpiresOn != default && row.OccurredAt != default &&
                 row.Kind is ("opening" or "receive" or "issue" or "adjust" or "dispose" or "reverse") &&
                 row.PriorBalance >= 0 && row.Balance >= 0 && row.Balance - row.PriorBalance == row.Delta, ct);
     }
 
     // Null is an explicit decision to leave dispensing blocked, not a missing default.
     private sealed record Policy(string DrugCode, string GroupCode,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? MaxQuantity, long Version, string Reason);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? MaxQuantity, long Version, string Reason,
+        long CatalogRevision, string IdentityToken, bool ConfirmIdentity);
 
     public Task<bool> ConfigureControlledAsync(ControlledDrug item, string group, string limit, string reason,
-        CancellationToken ct) => RunAsync(async () =>
+        CancellationToken ct, bool confirmIdentity = false, bool leaveUnconfigured = false) => RunAsync(async () =>
     {
         if (!Manager) throw Denied();
         if (!item.Valid) throw new JsonException();
+        if (!item.CurrentIdentity.Verified)
+            throw new StockError("Chưa xác minh chế phẩm. Kiểm tra danh mục trước khi phân loại.");
+        if (item.NeedsReconfirmation != confirmIdentity)
+            throw new StockError("Cần đối chiếu và xác nhận lại đúng chế phẩm.", "confirm_identity");
         if (!ControlledDrug.Groups.TryGetValue(group, out var label))
             throw new StockError("Chọn nhóm thuốc kiểm soát.", "group_code");
         long? quantity = string.IsNullOrWhiteSpace(limit) ? null : StockRules.Count(limit, "max_quantity");
         if (quantity is not null && string.IsNullOrWhiteSpace(item.Unit))
             throw new StockError("Chưa có đơn vị kho. Chỉ phân loại, để trống giới hạn.", "max_quantity");
-        if (item.GroupCode == group && item.MaxQuantity == quantity)
+        if (confirmIdentity && leaveUnconfigured != (quantity is null))
+            throw new StockError("Nhập lại giới hạn hoặc chọn rõ để trống và tiếp tục chặn xuất.", "max_quantity");
+        if (!confirmIdentity && item.GroupCode == group && item.MaxQuantity == quantity)
             throw new StockError("Cấu hình không thay đổi.");
         reason = StockRules.Required(reason, "reason", 500);
-        var change = new Policy(item.DrugCode, group, quantity, item.Version, reason);
+        var change = new Policy(item.DrugCode, group, quantity, item.Version, reason,
+            item.CatalogRevision, item.IdentityToken, confirmIdentity);
         var details = $"{item.Name} ({item.DrugCode}) · {item.Group} → {label}\n" +
-            $"Giới hạn: {item.Limit} → " +
+            $"{item.Comparison}\n" +
+            (confirmIdentity ? $"{item.Warning}\nGiới hạn mới: " : $"Giới hạn: {item.Limit} → ") +
             (quantity is null ? "Chưa cấu hình. Chặn xuất và cấp phát." : $"{quantity} {item.Unit}/chứng từ.") +
             $"\nLý do: {reason}\nKhông thể bỏ đánh dấu kiểm soát. Chỉ lưu sau khi xác minh căn cứ và đơn vị.";
         ct.ThrowIfCancellationRequested();
-        if (!await confirm("Lưu cấu hình thuốc kiểm soát?", details, "Lưu cấu hình")) return false;
+        var title = confirmIdentity ? "Xác nhận lại chế phẩm và giới hạn?" : "Lưu cấu hình thuốc kiểm soát?";
+        if (!await confirm(title, details, confirmIdentity ? "Xác nhận lại chế phẩm" : "Lưu cấu hình")) return false;
         ct.ThrowIfCancellationRequested();
         NeedsReload = true;
         try
         {
             var ack = await api.SavePolicyAsync(change, ct);
             if (ack.DrugCode != item.DrugCode || ack.GroupCode != group || ack.MaxQuantity != quantity ||
+                ack.CatalogRevision != item.CatalogRevision ||
                 ack.Version != checked(item.Version + 1) || ack.Status != (quantity is null ? "unconfigured" : "configured"))
                 throw new JsonException();
             return true;

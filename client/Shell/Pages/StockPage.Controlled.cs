@@ -33,7 +33,7 @@ internal sealed partial class StockPage
         foreach (var item in page.Items)
         {
             list.Children.Add(Row($"{item.DrugCode} · {item.Name}", item.Controlled ? item.Limit : "", () => ControlledDetailAsync(item)));
-            list.Children.Add(Label(item.Group, "ClinicQuiet"));
+            list.Children.Add(Label(item.Group, item.NeedsReconfirmation ? "ExamError" : "ClinicQuiet"));
         }
         AppendNext(list, page.NextOffset, ControlledCatalogAsync);
         if (offset == 0 && page.Items.Length == 0) list.Children.Add(Label("Không có thuốc phù hợp."));
@@ -55,13 +55,15 @@ internal sealed partial class StockPage
     {
         ResetDetail();
         detail.Children.Add(Title($"{item.DrugCode} · {item.Name}"));
+        if (item.NeedsReconfirmation) detail.Children.Add(Label(item.Warning, "ExamError"));
+        detail.Children.Add(Label(item.Comparison));
         if (!item.Controlled)
         {
             detail.Children.Add(Label("Chưa đánh dấu kiểm soát · Theo dõi tại Sổ kho."));
             return;
         }
         detail.Children.Add(Label($"{item.Group} · Cấu hình v{item.Version} · {item.Limit}"));
-        if (item.MaxQuantity is null)
+        if (!item.NeedsReconfirmation && item.MaxQuantity is null)
             detail.Children.Add(Label("Chưa cấu hình giới hạn. Máy chủ chặn xuất và cấp phát.", "ExamError"));
     }
 
@@ -69,8 +71,13 @@ internal sealed partial class StockPage
     {
         ControlledHeading(item);
         if (desk.Manager)
-            detail.Children.Add(Select(item.Controlled ? "Đổi nhóm hoặc giới hạn" : "Phân loại thuốc kiểm soát",
-                () => ControlledPolicy(item)));
+        {
+            if (!item.CurrentIdentity.Verified)
+                detail.Children.Add(Label("Kiểm tra danh mục: chưa thể xác nhận chế phẩm chưa xác minh.", "ExamError"));
+            else
+                detail.Children.Add(Select(item.NeedsReconfirmation ? "Đối chiếu và xác nhận lại" :
+                    item.Controlled ? "Đổi nhóm hoặc giới hạn" : "Phân loại thuốc kiểm soát", () => ControlledPolicy(item)));
+        }
         if (!item.Controlled) return;
         detail.Children.Add(Click("Xem sổ tất cả lô theo kỳ", () => ControlledLedgerAsync(item, null)));
         detail.Children.Add(Title("Đối chiếu hiện tại · Kho và sổ kiểm soát"));
@@ -137,17 +144,18 @@ internal sealed partial class StockPage
     private void ControlledPolicy(ControlledDrug item)
     {
         ControlledHeading(item);
+        var pending = item.NeedsReconfirmation;
         detail.Children.Add(Click("Quay lại", () => ControlledDetailAsync(item)));
         var group = new ComboBox { Header = "Nhóm kiểm soát", PlaceholderText = "Chọn nhóm", HorizontalAlignment = HorizontalAlignment.Stretch };
         foreach (var (code, label) in ControlledDrug.Groups)
         {
             var option = new ComboBoxItem { Content = label, Tag = code };
             group.Items.Add(option);
-            if (code == item.GroupCode) group.SelectedItem = option;
+            if (!pending && code == item.GroupCode) group.SelectedItem = option;
         }
         detail.Children.Add(Field("group_code", group));
         var limit = Input($"Giới hạn mỗi chứng từ xuất ({item.Unit ?? "chưa có đơn vị kho"})",
-            item.MaxQuantity?.ToString(CultureInfo.InvariantCulture) ?? "");
+            pending ? "" : item.MaxQuantity?.ToString(CultureInfo.InvariantCulture) ?? "");
         limit.IsEnabled = item.Unit is not null;
         detail.Children.Add(Field("max_quantity", limit));
         detail.Children.Add(Label(item.Unit is null
@@ -155,9 +163,23 @@ internal sealed partial class StockPage
             : "Số nguyên dương theo đơn vị kho, tính gộp mọi lô của thuốc trên một chứng từ.", "ClinicQuiet"));
         detail.Children.Add(Label("Để trống nghĩa là chưa cấu hình và chặn cấp phát. Giới hạn theo chứng từ, không theo người bệnh hay theo ngày; " +
             "không thay thế kiểm tra quy định pháp luật. Cần xác minh căn cứ pháp lý trước khi lưu. Không thể bỏ đánh dấu kiểm soát."));
+        var leaveUnset = new CheckBox { Content = Label("Chưa đặt giới hạn, tiếp tục chặn xuất và cấp phát") };
+        var reviewed = new CheckBox { Content = Label("Tôi đã đối chiếu hai định danh, chọn lại nhóm và giới hạn") };
+        if (pending)
+        {
+            detail.Children.Add(leaveUnset);
+            leaveUnset.Checked += (_, _) => { limit.Text = ""; limit.IsEnabled = false; };
+            leaveUnset.Unchecked += (_, _) => limit.IsEnabled = item.Unit is not null;
+            detail.Children.Add(Field("confirm_identity", reviewed));
+            group.SelectionChanged += (_, _) => reviewed.IsChecked = false;
+            limit.TextChanged += (_, _) => reviewed.IsChecked = false;
+            leaveUnset.Click += (_, _) => reviewed.IsChecked = false;
+        }
         var reason = Input("Lý do và căn cứ thay đổi (không ghi thông tin người bệnh)");
         detail.Children.Add(Field("reason", reason));
-        detail.Children.Add(Submit("Kiểm tra cấu hình", () => desk.ConfigureControlledAsync(item,
-            (group.SelectedItem as ComboBoxItem)?.Tag as string ?? "", limit.Text, reason.Text, scope)));
+        detail.Children.Add(Submit(pending ? "Kiểm tra trước khi xác nhận lại" : "Kiểm tra cấu hình",
+            () => desk.ConfigureControlledAsync(item, (group.SelectedItem as ComboBoxItem)?.Tag as string ?? "",
+                limit.Text, reason.Text, scope, confirmIdentity: reviewed.IsChecked == true,
+                leaveUnconfigured: leaveUnset.IsChecked == true)));
     }
 }
