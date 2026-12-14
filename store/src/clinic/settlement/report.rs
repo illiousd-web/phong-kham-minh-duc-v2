@@ -9,6 +9,19 @@ use time::Date;
 use tokio_postgres::Transaction;
 
 const REPORT: &str = include_str!("report.sql");
+// Migration 015 and K10 store a JSON-escaped jsonb string, not compact JSON.
+const SNAPSHOT_BYTES: i64 = 8_300_000;
+
+async fn check_size(tx: &Transaction<'_>, ledger: &Value) -> Result<()> {
+    let fits: bool = tx
+        .query_one(
+            "SELECT octet_length(to_json($1::jsonb::text)::text)::bigint <= $2",
+            &[ledger, &SNAPSHOT_BYTES],
+        )
+        .await?
+        .try_get(0)?;
+    fits.then_some(()).ok_or(Error::SettlementLimit)
+}
 
 #[derive(Default, Serialize)]
 struct Day {
@@ -118,31 +131,49 @@ pub(super) async fn report(tx: &Transaction<'_>, day: Date) -> Result<Value> {
         ..Day::default()
     };
     let mut bank = 0;
-    for row in tx.query(REPORT, &[&day]).await? {
-        if !row.try_get::<_, bool>(2)? {
-            return Err(Error::SettlementCheck);
-        }
-        let data: Value = row.try_get(1)?;
-        match row.try_get::<_, &str>(0)? {
-            "rows" => {
-                result.post(&data)?;
-                result.rows.push(data);
+    // Bound the in-memory projection while fetching. Compact row sizes
+    // are a lower bound; check the exact escaped snapshot again below.
+    let portal = tx.bind(REPORT, &[&day]).await?;
+    let mut remaining = SNAPSHOT_BYTES as usize;
+    loop {
+        let batch = tx.query_portal(&portal, 256).await?;
+        let last = batch.len() < 256;
+        for row in batch {
+            if !row.try_get::<_, bool>(2)? {
+                return Err(Error::SettlementCheck);
             }
-            "transfers" => {
-                let code = data["transaction_code"]
-                    .as_str()
-                    .ok_or(Error::SettlementCheck)?;
-                if data["code_key"] != crate::transfer::key(code) {
-                    return Err(Error::SettlementCheck);
+            let data: Value = row.try_get(1)?;
+            remaining = remaining
+                .checked_sub(
+                    serde_json::to_vec(&data)
+                        .map_err(|_| Error::SettlementCheck)?
+                        .len(),
+                )
+                .ok_or(Error::SettlementLimit)?;
+            match row.try_get::<_, &str>(0)? {
+                "rows" => {
+                    result.post(&data)?;
+                    result.rows.push(data);
                 }
-                add(
-                    &mut bank,
-                    data["amount"].as_i64().ok_or(Error::SettlementCheck)?,
-                )?;
-                result.transfers.push(data);
+                "transfers" => {
+                    let code = data["transaction_code"]
+                        .as_str()
+                        .ok_or(Error::SettlementCheck)?;
+                    if data["code_key"] != crate::transfer::key(code) {
+                        return Err(Error::SettlementCheck);
+                    }
+                    add(
+                        &mut bank,
+                        data["amount"].as_i64().ok_or(Error::SettlementCheck)?,
+                    )?;
+                    result.transfers.push(data);
+                }
+                "lots" => result.lots.push(data),
+                _ => return Err(Error::SettlementCheck),
             }
-            "lots" => result.lots.push(data),
-            _ => return Err(Error::SettlementCheck),
+        }
+        if last {
+            break;
         }
     }
     if bank != result.transfer
@@ -153,7 +184,9 @@ pub(super) async fn report(tx: &Transaction<'_>, day: Date) -> Result<Value> {
     {
         return Err(Error::SettlementCheck);
     }
-    serde_json::to_value(result).map_err(|_| Error::SettlementCheck)
+    let ledger = serde_json::to_value(result).map_err(|_| Error::SettlementCheck)?;
+    check_size(tx, &ledger).await?;
+    Ok(ledger)
 }
 
 // Run inside the existing migration fixture: tests must not race a second
@@ -162,6 +195,24 @@ pub(super) async fn report(tx: &Transaction<'_>, day: Date) -> Result<Value> {
 pub(crate) async fn projection_test(client: &mut tokio_postgres::Client) {
     use time::Month;
     let tx = client.transaction().await.unwrap();
+    // Exactly the escaped K10 byte limit is accepted; one byte above it
+    // is rejected. Check before inserting any handover or closure.
+    let empty = serde_json::json!({"fake":""});
+    let overhead: i32 = tx
+        .query_one(
+            "SELECT octet_length(to_json($1::jsonb::text)::text)",
+            &[&empty],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let n = SNAPSHOT_BYTES as usize - overhead as usize;
+    let fake = |bytes: usize| serde_json::json!({"fake":"x".repeat(bytes)});
+    check_size(&tx, &fake(n)).await.unwrap();
+    assert_eq!(
+        check_size(&tx, &fake(n + 1)).await,
+        Err(Error::SettlementLimit)
+    );
     tx.batch_execute(include_str!("report_fixture.sql"))
         .await
         .unwrap();

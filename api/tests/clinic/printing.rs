@@ -9,13 +9,13 @@ mod cancelled;
 fn path(kind: &str, id: i64) -> String {
     format!("printing/preview?kind={kind}&id={id}")
 }
-fn issue(kind: &str, id: i64, preview: &Value) -> Value {
+pub(super) fn issue(kind: &str, id: i64, preview: &Value) -> Value {
     json!({"kind":kind,"id":id,"expected_count":preview["print_count"],"preview_version":preview["preview_version"],
         "reprint":preview["print_count"].as_i64().unwrap()>0})
 }
 
 // Inspect actual PDF text operators and ToUnicode mapping, not the envelope.
-fn text_from_pdf(reply: &Value) -> String {
+pub(super) fn text_from_pdf(reply: &Value) -> String {
     assert_eq!(reply["media_type"], "application/pdf");
     let bytes = STANDARD
         .decode(reply["data_base64"].as_str().unwrap())
@@ -44,6 +44,12 @@ fn text_from_pdf(reply: &Value) -> String {
         pages += 1;
     }
     assert!(pages > 0);
+    assert_eq!(pdf.matches("/ClinicLogo Do").count(), pages);
+    assert_eq!(
+        pdf.matches("/Subtype /Image").count(),
+        1,
+        "reuse the approved logo on every page"
+    );
     let mut cmap = HashMap::new();
     let mut mapping = false;
     for line in pdf.lines() {
@@ -137,7 +143,7 @@ fn text_from_pdf(reply: &Value) -> String {
     text
 }
 
-fn save_evidence(reply: &Value, name: &str) {
+pub(super) fn save_evidence(reply: &Value, name: &str) {
     if let Some(dir) = std::env::var_os("V2_K21_FAKE_PDF_DIR") {
         std::fs::write(
             std::path::PathBuf::from(dir).join(format!("{name}.pdf")),
@@ -173,6 +179,7 @@ async fn copies_on_paper(
     assert_eq!(p["issued"], false);
     assert_eq!(p["print_count"], 0);
     assert!(text_from_pdf(&p).contains("XEM TRƯỚC"));
+    save_evidence(&p, &format!("{kind}-{paper}-preview"));
     let req = request(&p);
     let first = a.post(user, "printing/issue", req.clone()).await;
     assert_eq!(first["paper"], paper);

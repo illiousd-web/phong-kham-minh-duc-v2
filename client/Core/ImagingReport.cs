@@ -6,6 +6,7 @@ namespace MinhDuc.Core;
 public sealed record ImagingOrder(long Id, long VisitId, string PatientName, string ServiceCode, string ServiceName,
     [property: JsonRequired] bool Pending)
 {
+    public string Modality { get; init; } = "imaging";
     public string Summary => $"#{Id} · Lượt #{VisitId} · {PatientName}\n{ServiceCode} · {ServiceName}";
     public override string ToString() => nameof(ImagingOrder);
 }
@@ -48,6 +49,10 @@ public sealed record ImagingPatient(string Code, string FullName)
 public sealed record ImagingService(long Id, long VisitId, string ServiceCode, string ServiceName);
 public sealed record ImagingSnapshot(ImagingPatient Patient, ImagingService Order, ImagingImage[] Images)
 {
+    public EcgFile[] EcgFiles { get; init; } = [];
+    public bool SelfApproved { get; init; }
+    public bool UltrasoundSelfApprovalEnabled { get; init; }
+    public string? Modality { get; init; }
     public string Label => $"#{Order.Id} · Lượt #{Order.VisitId} · {Patient.Code} · {Patient.FullName}\n" +
         $"{Order.ServiceCode} · {Order.ServiceName}";
     public override string ToString() => nameof(ImagingSnapshot);
@@ -59,7 +64,7 @@ public sealed record ImagingVersion(long Id, ImagingTemplate Template, Dictionar
 {
     public string State => Status switch
     {
-        "draft" => "Nháp", "submitted" => "Chờ duyệt", "approved" => "Đã duyệt", _ => throw new JsonException()
+        "draft" => "Nháp", "submitted" => "Chờ duyệt", "approved" => Snapshot?.SelfApproved == true ? "TỰ DUYỆT" : "Đã duyệt", _ => throw new JsonException()
     };
 
     private static string Time(long seconds) =>
@@ -79,17 +84,21 @@ public sealed record ImagingVersion(long Id, ImagingTemplate Template, Dictionar
             ImageIds is null || ImageIds.Distinct().Count() != ImageIds.Length ||
             ImageIds.Any(id => !detail.Images.Any(i => i.Id == id)) ||
             (ApprovedAt.HasValue != ApprovedBy.HasValue) || (Status == "approved") != ApprovedBy.HasValue ||
-            ApprovedBy is <= 0 || ApprovedBy == EnteredBy || (Status == "approved") != (Snapshot is not null))
+            ApprovedBy is <= 0 || (Status == "approved") != (Snapshot is not null) ||
+            (ApprovedBy == EnteredBy) != (Snapshot?.SelfApproved == true) ||
+            Snapshot is { SelfApproved: true } && (detail.Modality != "ultrasound" ||
+                Snapshot.Modality != "ultrasound" || !Snapshot.UltrasoundSelfApprovalEnabled))
             throw new JsonException();
         Template.Validate();
         if (Fields.Any(p => p.Value is null || !Template.Sections.Any(s => s.Key == p.Key)) ||
-            Status != "draft" && (ImageIds.Length == 0 ||
+            Status != "draft" && (ImageIds.Length == 0 && detail.EcgFiles.Length == 0 ||
                 Template.Sections.Any(s => s.Mandatory && string.IsNullOrWhiteSpace(Fields.GetValueOrDefault(s.Key)))))
             throw new JsonException();
         _ = Time(EnteredAt);
         if (ApprovedAt is long time) _ = Time(time);
         if (Snapshot is { } snap && (snap.Patient is null || snap.Order is null || snap.Order.Id != detail.Id ||
             snap.Order.VisitId != detail.VisitId || snap.Images is null ||
+            snap.EcgFiles is null || !snap.EcgFiles.SequenceEqual(detail.EcgFiles) ||
             !snap.Images.SequenceEqual(ImageIds.Select(detail.Image))))
             throw new JsonException();
     }
@@ -99,7 +108,12 @@ public sealed record ImagingDetail(long Id, long VisitId, string PatientName, st
     ImagingTemplate[] Templates, ImagingImage[] Images, ImagingVersion? Official, ImagingVersion? Pending,
     ImagingVersion[] History)
 {
+    public string Modality { get; init; } = "imaging";
     public string Summary => $"#{Id} · Lượt #{VisitId} · {PatientName}\n{ServiceCode} · {ServiceName}";
+    public bool UltrasoundSelfApprovalEnabled { get; init; }
+    public EcgFile[] EcgFiles { get; init; } = [];
+    public bool CanAddEcg => Modality == "ecg" && EcgFiles.Length < 3 && Official is null &&
+        !History.Any(v => v.Status == "submitted");
     public ImagingImage Image(string id) => Images.Single(i => i.Id == id);
     public ImagingVersion? Latest => Pending ?? Official;
     public override string ToString() => nameof(ImagingDetail);
@@ -110,6 +124,10 @@ public sealed record ImagingDetail(long Id, long VisitId, string PatientName, st
             string.IsNullOrWhiteSpace(PatientName) || string.IsNullOrWhiteSpace(ServiceName) ||
             Templates is null || Images is null || History is null || Pending?.Status == "approved" ||
             Official is not null && Official.Status != "approved") throw new JsonException();
+        if (EcgFiles is null || EcgFiles.Length > 3 || (EcgFiles.Length > 0 && Modality != "ecg"))
+            throw new JsonException();
+        foreach (var file in EcgFiles) (file ?? throw new JsonException()).Validate(Id);
+        if (EcgFiles.DistinctBy(file => file.Id).Count() != EcgFiles.Length) throw new JsonException();
         foreach (var template in Templates) (template ?? throw new JsonException()).Validate();
         foreach (var image in Images) (image ?? throw new JsonException()).Validate();
         if (Images.DistinctBy(i => i.Id).Count() != Images.Length) throw new JsonException();
@@ -152,6 +170,8 @@ public sealed class ImagingDraft
             if (value.EnumerateRunes().Count() > 2000)
                 throw new ImagingError($"Mục “{section.Label}” vượt 2.000 ký tự.");
         }
-        if (submit && ImageIds.Count == 0) throw new ImagingError("Gắn ít nhất một ảnh trước khi gửi duyệt.");
+        if (submit && ImageIds.Count == 0 && Source.EcgFiles.Length == 0)
+            throw new ImagingError(Source.Modality == "ecg" ? "Gắn PDF điện tim hoặc ảnh trước khi gửi duyệt."
+                : "Gắn ít nhất một ảnh trước khi gửi duyệt.");
     }
 }

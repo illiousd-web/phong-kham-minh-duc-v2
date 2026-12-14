@@ -1,13 +1,16 @@
 # K20 · Chẩn đoán hình ảnh
 
-Bản thử chỉ dùng dữ liệu **GIẢ**. K20 chưa in phiếu, chưa tích hợp DICOM/PACS,
+Bản thử chỉ dùng dữ liệu **GIẢ**. Từ K21 có [in phiếu](IN_AN_K21.md); chưa tích hợp DICOM/PACS,
 chưa nghiệm thu máy Windows 11 thật và không nạp mẫu hay ảnh thật trong lượt triển khai.
 
 ## H1–H5
 
 1. **Quyền.** `imaging_tech` và `doctor` được tải/xem ảnh và tạo/sửa nháp;
    chỉ bác sĩ duyệt. Bác sĩ đã tham gia soạn hoặc điều chỉnh chuỗi nháp kể từ
-   bản duyệt gần nhất không được tự duyệt. Không có cấu hình bật tự duyệt.
+   bản duyệt gần nhất không được duyệt độc lập. [KN1](KN1.md) có đúng một
+   ngoại lệ: khi bật cờ tự duyệt, bác sĩ đứng tên bản gửi duyệt mới nhất
+   được tự duyệt **siêu âm** của mình, kể cả bản điều chỉnh. Không áp dụng
+   cho xét nghiệm, điện tim hoặc CĐHA khác.
    Quản lý được nhập danh mục cục bộ, không tự có quyền thao tác phiếu.
 2. **Điều kiện.** Chỉ định phải thuộc dịch vụ được quản lý phân loại CĐHA và đã
    ghi nhận thực hiện ở K18. Không kiểm khoản thu khi làm phiếu. Thu, miễn,
@@ -34,7 +37,7 @@ chưa nghiệm thu máy Windows 11 thật và không nạp mẫu hay ảnh thậ
 
 ## Nạp danh mục mẫu tại máy chủ
 
-Sau sao lưu và `migrate` thủ công lên schema 20, quản lý chạy: Nếu thử trên DB
+Sau sao lưu và `migrate` thủ công (schema 24 đối với KN1), quản lý chạy: Nếu thử trên DB
 **giả** trống, nạp mã dịch vụ từ `docs/qd1227.fake.csv` bằng `import-qd1227` trước.
 Không nạp tệp GIẢ vào hệ thống vận hành.
 
@@ -48,7 +51,10 @@ không đưa token hay dữ liệu thật vào dòng lệnh. Ví dụ chỉ dùn
 Mẫu thật đặt ngoài Git trong thư mục chỉ người vận hành được đọc, dọn bản
 tạm sau khi kiểm tra kết quả. CSV tối đa 12 MiB, 20.000 dòng, cột
 `service_code,modality,code,name,sections`. Mã dịch vụ có trong danh mục
-`clinical_index` K17, modality đúng `imaging`. Để trống ba cột cuối nếu chỉ
+`clinical_index` K17. Cột `modality` nhận `imaging` (thường), `ultrasound`
+(siêu âm) hoặc `ecg` (điện tim); một mã chỉ có một loại trong lần nạp. Mã
+K20 cũ giữ loại `imaging`; chỉ định đã khởi tạo ca giữ loại cũ, không thể
+thay đổi bằng cách nạp lại. Không suy loại từ tên. Để trống ba cột cuối nếu chỉ
 phân loại dịch vụ chưa có mẫu. Mẫu có tối đa 32 mục (key duy nhất, label,
 required), trong đó key `conclusion` bắt buộc. Không thể trộn dòng chỉ phân
 loại với dòng có mẫu cho cùng dịch vụ trong một lần nạp. Đọc lỗi theo cột/dòng
@@ -94,11 +100,22 @@ Dưới `/api/v2/imaging` (HTTPS, lược bỏ phần chung của phiên xác th
   Sửa nháp tạo phiên bản mới từ snapshot cũ, không dùng lại mẫu hiện hành.
   Bỏ ảnh chỉ thay danh sách trong phiên bản đó,
   ghi audit, không xóa ảnh khỏi phiên bản cũ. Lưu được nháp thiếu mục; gửi
-  duyệt cần mục bắt buộc, kết luận có nội dung và ít nhất một ảnh còn nguyên.
+  duyệt cần mục bắt buộc, kết luận có nội dung và ít nhất một ảnh còn nguyên
+  (riêng điện tim có thể dùng [PDF hợp lệ](KN1.md) thay ảnh).
 - `POST /approve`: `order_id`, `version_id`; chỉ bản mới nhất đã gửi
-  duyệt, chưa được duyệt, không của chính bác sĩ. Kiểm lại mọi điều kiện dưới
-  cùng khóa. Điều chỉnh bản chính thức bắt buộc lý do, chỉ có hiệu lực khi
-  bác sĩ khác duyệt. Bản chính thức cũ vẫn có hiệu lực trong thời gian chờ.
+  duyệt, chưa được duyệt. Máy chủ kiểm quyền, phân loại của ca và trạng thái
+  cờ trong giao dịch duyệt; không nhận cờ từ máy trạm. Điều chỉnh bản chính
+  thức bắt buộc lý do và duyệt lại. Bản cũ vẫn có hiệu lực trong thời gian chờ.
+  Duyệt độc lập không có dấu; tự duyệt lưu `snapshot.self_approved=true`,
+  trạng thái và phiên bản cờ, audit `imaging.self_approve` và nhãn
+  **TỰ DUYỆT** trong lịch sử, trên kết quả và bản in.
+- `GET /ultrasound-settings`: quản lý đọc `enabled` và `version`. Cài mới
+  và nâng cấp mặc định bật. `POST /ultrasound-settings`: quản lý gửi
+  `expected_version`, `enabled`; xung đột trả 409, đổi thành công ghi audit
+  `imaging.settings` cùng giao dịch. Không đổi giá trị thì không tăng phiên bản
+  hay ghi audit thừa. Chạy lại migration không đặt lại cờ. Trên máy trạm chọn
+  **Hồ sơ phòng khám → Cấu hình tự duyệt siêu âm**. Tắt cờ không làm thay đổi
+  bản đã duyệt, chỉ ngăn những lần tự duyệt mới.
 
 POST dùng `Idempotency-Key`. Cùng tài khoản, khóa và nội dung trả lại xác
 nhận cũ, không ghi lần hai. Thay đổi bản chờ/bản chính thức đồng thời trả

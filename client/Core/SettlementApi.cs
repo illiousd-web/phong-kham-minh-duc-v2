@@ -29,6 +29,7 @@ public sealed class SettlementError(string message, string field = "") : Excepti
             "SETTLEMENT_CLOSED" => new("Ngày đã khóa. Không thể sửa ngược kỳ đã chốt."),
             "SETTLEMENT_NOT_ENDED" => new("Chỉ chốt sau 00:00 ngày kế tiếp theo giờ Việt Nam."),
             "SETTLEMENT_STATE" => new("Trạng thái bàn giao đã thay đổi hoặc không cho phép thao tác này."),
+            "SETTLEMENT_SNAPSHOT_LIMIT" => new("Dữ liệu vượt giới hạn ảnh chụp ngày hoặc báo cáo 32 MiB. Kiểm tra từng ngày, không cắt số liệu."),
             "SETTLEMENT_CHECK" => new("Chưa đối chiếu được chứng từ gốc. Kiểm tra sổ và điều chỉnh đã ghi."),
             "SETTLEMENT_REASON_REQUIRED" => new("Cần lý do hợp lệ để tiếp tục.", "reason"),
             "SETTLEMENT_DAY" => new("Kiểm tra ngày theo giờ Việt Nam, không chọn ngày tương lai.", "day"),
@@ -113,18 +114,22 @@ public sealed class SettlementDesk(ClinicApi api, Func<string, string, string, T
     }
 
     public bool CanHandOver(SettlementDay d) => Reception && d.Status is "open" or "returned" &&
-        (d.AssignedTo is null || d.AssignedTo == api.User.Id) && (d.HandoverBy is null || d.HandoverBy == api.User.Id);
+        ((d.AssignedTo ?? d.HandoverBy) is not long owner || owner == api.User.Id);
+
+    public bool CanAssign(SettlementDay d) => Manager && d.Status is "open" or "returned";
 
     public Task<bool> AssignAsync(SettlementDay d, SettlementCashier? cashier, string input, CancellationToken ct) =>
         RunAsync(d, async () =>
         {
-            if (!Manager || d.Status != "open" || d.AssignedTo.HasValue) throw Denied();
-            if (cashier is null || cashier.Id <= 0 || cashier.Id == api.User.Id || d.EligibleReceptionists?.Contains(cashier) != true)
+            if (!CanAssign(d)) throw Denied();
+            var prior = d.ResponsibleId ?? d.AssignedTo ?? d.HandoverBy;
+            if (cashier is null || cashier.Id <= 0 || cashier.Id == api.User.Id || cashier.Id == prior || d.EligibleReceptionists?.Contains(cashier) != true)
                 throw new SettlementError("Chọn lễ tân phụ trách.", "receptionist_id");
             var reason = Reason(input);
             return await WriteAsync("assign", new { d.Day, d.Version, receptionist_id = cashier.Id, reason },
-                "Phân công lễ tân", d,
-                $"{cashier.DisplayName} (#{cashier.Id})\nLý do: {reason}\nKhông thể đổi lại sau khi phân công.", ct);
+                prior.HasValue ? "Đổi người phụ trách" : "Phân công lễ tân", d,
+                (prior.HasValue ? $"TK #{prior} → " : "") +
+                $"{cashier.DisplayName} (#{cashier.Id})\nLý do: {reason}\nChỉ người mới được bàn giao. Giữ nguyên lịch sử cũ.", ct);
         });
 
     public Task<bool> HandoverAsync(SettlementDay d, string counted, CancellationToken ct) => RunAsync(d, async () =>
@@ -159,6 +164,30 @@ public sealed class SettlementDesk(ClinicApi api, Func<string, string, string, T
             return await WriteAsync(close ? "close" : "return", new { d.Day, d.Version, d.HandoverId, reason },
                 close ? "Chốt và khóa ngày" : "Trả lại bàn giao", d, text, ct);
         });
+
+    public async Task<CorrectionHistory> HistoryAsync(SettlementDay original, SettlementEntry? row,
+        long afterId, CancellationToken ct)
+    {
+        if (!Manager || !ReferenceEquals(current, original) || original.Status != "closed" || NeedsReload) throw Denied();
+        if (row is not { CanCorrect: true } || !original.Rows.Contains(row) || afterId < 0)
+            throw new SettlementError("Chọn phiếu thu gốc.", "record_id");
+        var result = await api.SettlementGetAsync<CorrectionHistory>(
+            FormattableString.Invariant($"/corrections?source={row.Source}&record_id={row.RecordId}&after_id={afterId}"), ct);
+        if (result.Entries is null || result.Entries.Length > 100 || result.More && result.Entries.Length != 100)
+            throw new JsonException();
+        long? prior = afterId == 0 ? row.Amount : null;
+        foreach (var e in result.Entries)
+        {
+            if (e.Id <= afterId || e.ActorId <= 0 || e.At == default || e.OriginalDay != original.Day ||
+                e.Day <= e.OriginalDay || string.IsNullOrWhiteSpace(e.Reason) || e.Amount == 0 ||
+                e.AmountBefore < 0 || e.AmountAfter < 0 || e.AmountBefore > row.Amount || e.AmountAfter > row.Amount ||
+                prior.HasValue && prior != e.AmountBefore || checked(e.AmountBefore + e.Amount) != e.AmountAfter)
+                throw new JsonException();
+            prior = e.AmountAfter;
+            afterId = e.Id;
+        }
+        return result;
+    }
 
     public Task<bool> CorrectAsync(SettlementDay original, SettlementEntry? row, string value, string input, CancellationToken ct) =>
         RunAsync(original, async () =>

@@ -40,6 +40,7 @@ internal static class K16Cases
         yield return ("K16: server calendar and Vietnam midnight boundaries", Dates);
         yield return ("K16: role gates on daily handover, range and report F4", Roles);
         yield return ("K16: explicit cashier assignment only from server roster", Assign);
+        yield return ("KN1: manager reassignment after return, manager-only correction history", Followups);
         yield return ("K16: submit counted cash only, pending list and bank evidence from snapshot", Handover);
         yield return ("K16: match only one exact code; distinguish void, duplicate, unmatched and refund", Match);
         yield return ("K16: discrepancy or unmatched requires reason; return cannot edit cash", Decide);
@@ -126,7 +127,34 @@ internal static class K16Cases
         await Reject(() => desk.AssignAsync(d, target, "  ", default), "reason");
         Check(await desk.AssignAsync(d, target, "Ca mẫu", default) && s.Paths.Last() == "/assign" &&
             s.Body.GetProperty("receptionist_id").GetInt64() == 8 && s.Details.Contains("Lễ tân mẫu") &&
-            s.Details.Contains("Không thể đổi"), "explicit and warned");
+            s.Details.Contains("Giữ nguyên lịch sử"), "explicit and warned");
+    }
+
+    private static async Task Followups()
+    {
+        var target = new SettlementCashier(9, "Lễ tân giả");
+        using var s = new Server { Data = Submitted with { Status = "returned", AssignedTo = 8,
+            ResponsibleId = 8, EligibleReceptionists = [target] } };
+        var manager = await s.OpenDesk("manager");
+        var day = await manager.DayAsync(Day, default);
+        Check(manager.CanAssign(day) && !manager.CanAssign(Submitted) && !manager.CanAssign(Closed),
+            "return before switching");
+        Check(await manager.AssignAsync(day, target, "Đổi ca giả", default) && s.Details.Contains("TK #8 →") &&
+            s.Body.GetProperty("receptionist_id").GetInt64() == 9, "change after return");
+        s.Data = s.Data with { AssignedTo = 7 };
+        var reception = await s.OpenDesk("reception");
+        var moved = await reception.DayAsync(Day, default);
+        Check(reception.CanHandOver(moved) && !reception.CanHandOver(moved with { AssignedTo = 9 }),
+            "new cashier, not old submitter, takes over");
+        s.Data = Closed;
+        var closed = await reception.DayAsync(Day, default);
+        await Reject(() => reception.HistoryAsync(closed, Payment, 0, default));
+        manager = await s.OpenDesk("manager");
+        closed = await manager.DayAsync(Day, default);
+        var history = await manager.HistoryAsync(closed, Payment, 0, default);
+        Check(s.Paths.Last() == "/corrections?source=drug&record_id=31&after_id=0" &&
+            history.Entries.Single().Describe().Contains("→") && history.Entries.Single().AmountAfter == 300 &&
+            history.Entries.Single().Describe().Contains("TK #9") && s.Writes == 1, "immutable history drill-down");
     }
 
     private static async Task Handover()
@@ -367,6 +395,8 @@ internal static class K16Cases
             Paths.Add(path);
             if (request.Method == HttpMethod.Get)
             {
+                if (path.StartsWith("/corrections?")) return Reply(new CorrectionHistory(
+                    [new(5, Today, Day, 9, Midnight.AddDays(1), "Sửa số giả", -50, 350, 300)], false));
                 if (path.StartsWith("/reports?")) return Reply(new { days = Days });
                 var day = path == "" ? Open with { Day = Today, Version = "fake-today" } : Data;
                 if (!roles.Contains("manager"))

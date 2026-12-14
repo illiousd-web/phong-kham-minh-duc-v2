@@ -147,15 +147,16 @@ internal sealed class SettlementPage : UserControl, IDisposable
         showDocuments(desk.Printable(d));
         Title(summary, SettlementDesk.Date(d.Day) + " · " + d.State);
         foreach (var line in d.Handover()) summary.Children.Add(Text(line));
-        if (desk.Manager && d.Status == "open" && d.AssignedTo is null &&
+        if (desk.CanAssign(d) &&
             d.EligibleReceptionists is { Length: > 0 } eligible)
         {
             var cashier = new ComboBox { Header = "Lễ tân phụ trách", PlaceholderText = "Chọn tài khoản",
                 HorizontalAlignment = HorizontalAlignment.Stretch };
             foreach (var user in eligible) cashier.Items.Add($"{user.DisplayName} (#{user.Id})");
             summary.Children.Add(Field("receptionist_id", cashier));
-            var reason = Input("reason", "Lý do phân công", 500);
-            summary.Children.Add(ActionButton("Phân công lễ tân",
+            var prior = d.ResponsibleId ?? d.AssignedTo ?? d.HandoverBy;
+            var reason = Input("reason", prior.HasValue ? "Lý do đổi người phụ trách" : "Lý do phân công", 500);
+            summary.Children.Add(ActionButton(prior.HasValue ? "Đổi người phụ trách" : "Phân công lễ tân",
                 () => desk.AssignAsync(d, cashier.SelectedIndex < 0 ? null : eligible[cashier.SelectedIndex],
                     reason.Text, scope), "Đã phân công lễ tân cho ngày này."));
         }
@@ -206,6 +207,43 @@ internal sealed class SettlementPage : UserControl, IDisposable
 
     private void Corrections(SettlementDay d)
     {
+        var receipts = d.Rows.Where(row => row.CanCorrect).ToArray();
+        if (receipts.Length == 0) return;
+        Title(summary, "Lịch sử điều chỉnh");
+        var source = new ComboBox { Header = "Phiếu đã thu", PlaceholderText = "Chọn phiếu để xem lịch sử",
+            HorizontalAlignment = HorizontalAlignment.Stretch };
+        foreach (var row in receipts) source.Items.Add($"{row.Label} · {SettlementReport.Dong(row.Amount)}");
+        summary.Children.Add(source);
+        var log = new StackPanel { Spacing = 5 };
+        long cursor = 0;
+        var next = new Button { Content = "Xem lịch sử" };
+        next.Click += async (_, _) => await RunAsync(async () =>
+        {
+            if (source.SelectedIndex < 0) throw new SettlementError("Chọn phiếu đã thu để xem lịch sử.");
+            var page = await desk.HistoryAsync(d, receipts[source.SelectedIndex], cursor, scope);
+            scope.ThrowIfCancellationRequested();
+            if (page.Entries.Length == 0) log.Children.Add(Text("Chưa có điều chỉnh.", "ClinicQuiet"));
+            foreach (var entry in page.Entries)
+            {
+                log.Children.Add(Text(entry.Describe()));
+                cursor = entry.Id;
+            }
+            NextPage(page.More);
+        });
+        void NextPage(bool more)
+        {
+            next.Content = cursor == 0 ? "Xem lịch sử" : "Xem tiếp";
+            next.Visibility = more ? Visibility.Visible : Visibility.Collapsed;
+        }
+        source.SelectionChanged += (_, _) =>
+        {
+            cursor = 0;
+            log.Children.Clear();
+            NextPage(true);
+        };
+        summary.Children.Add(log);
+        summary.Children.Add(next);
+
         var reversed = d.Rows.Where(r => r.Kind is "cancel" or "refund")
             .Select(r => (r.Source, r.RecordId)).ToHashSet();
         var eligible = d.Rows.Where(row => row.CanCorrect &&

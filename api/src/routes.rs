@@ -1,3 +1,4 @@
+mod ecg_pdf;
 use super::*;
 use axum::{
     body::Bytes,
@@ -18,12 +19,16 @@ enum Endpoint {
     PrintPaperChange,
     CatalogList,
     CatalogVersions,
+    UltrasoundSettings,
+    ChangeUltrasoundSettings,
     ImagingOrders,
     ImagingOrder,
     ImagingView,
     ImagingUpload,
     ImagingSave,
     ApproveImaging,
+    EcgUpload,
+    EcgFile,
     LabOrders,
     LabOrder,
     LabEnter,
@@ -38,6 +43,7 @@ enum Endpoint {
     ClsDecide,
     SettlementDay,
     SettlementReports,
+    SettlementCorrections,
     AssignCashier,
     Handover,
     MatchTransfer,
@@ -132,11 +138,12 @@ impl Endpoint {
         use Permission::*;
         match self {
             PrintPreview | PrintIssue => Access::Required(Session),
-            PrintPaperRead | PrintPaperChange => Access::Required(ProfileManage),
-            CatalogList | CatalogVersions => Access::Required(CatalogRead),
-            ImagingOrders | ImagingOrder | ImagingView | ImagingUpload | ImagingSave => {
-                Access::Required(ImagingEntry)
+            PrintPaperRead | PrintPaperChange | UltrasoundSettings | ChangeUltrasoundSettings => {
+                Access::Required(ProfileManage)
             }
+            CatalogList | CatalogVersions => Access::Required(CatalogRead),
+            ImagingOrders | ImagingOrder | ImagingView | ImagingUpload | ImagingSave
+            | EcgUpload | EcgFile => Access::Required(ImagingEntry),
             ApproveImaging => Access::Required(ImagingApprove),
             LabOrders | LabOrder | LabEnter => Access::Required(LabEntry),
             ApproveLab => Access::Required(LabApprove),
@@ -146,9 +153,12 @@ impl Endpoint {
             ClsPay => Access::Required(Reception),
             SettlementDay | MatchTransfer => Access::Required(BillRead),
             Handover => Access::Required(Reception),
-            AssignCashier | SettlementReports | ReturnHandover | CloseDay | CorrectReceipt => {
-                Access::Required(BillManage)
-            }
+            AssignCashier
+            | SettlementReports
+            | SettlementCorrections
+            | ReturnHandover
+            | CloseDay
+            | CorrectReceipt => Access::Required(BillManage),
             SalePrices => Access::Required(StockAvailable),
             SaleOrders => Access::Required(BillRead),
             SaleReceipts => Access::Required(BillRead),
@@ -207,6 +217,11 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     ),
     (MethodFilter::GET, "settlement", SettlementDay),
     (MethodFilter::GET, "settlement/reports", SettlementReports),
+    (
+        MethodFilter::GET,
+        "settlement/corrections",
+        SettlementCorrections,
+    ),
     (MethodFilter::POST, "settlement/assign", AssignCashier),
     (MethodFilter::POST, "settlement/handover", Handover),
     (MethodFilter::POST, "settlement/match", MatchTransfer),
@@ -240,12 +255,24 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::POST, "stock/approve", ApproveChange),
     (MethodFilter::GET, "catalogs", CatalogList),
     (MethodFilter::GET, "catalogs/versions", CatalogVersions),
+    (
+        MethodFilter::GET,
+        "imaging/ultrasound-settings",
+        UltrasoundSettings,
+    ),
+    (
+        MethodFilter::POST,
+        "imaging/ultrasound-settings",
+        ChangeUltrasoundSettings,
+    ),
     (MethodFilter::GET, "imaging/orders", ImagingOrders),
     (MethodFilter::GET, "imaging/order", ImagingOrder),
     (MethodFilter::GET, "imaging/image", ImagingView),
     (MethodFilter::POST, "imaging/images", ImagingUpload),
     (MethodFilter::POST, "imaging/reports", ImagingSave),
     (MethodFilter::POST, "imaging/approve", ApproveImaging),
+    (MethodFilter::POST, "imaging/ecg", EcgUpload),
+    (MethodFilter::GET, "imaging/ecg-file", EcgFile),
     (MethodFilter::GET, "lab/orders", LabOrders),
     (MethodFilter::GET, "lab/order", LabOrder),
     (MethodFilter::POST, "lab/results", LabEnter),
@@ -362,7 +389,9 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
     for &(method, path, op) in ROUTES {
         // At most 30 service names of 80 Unicode characters; JSON serializers
         // can escape a non-BMP character as two six-byte surrogate sequences.
-        let max_bytes = if op == ImagingUpload {
+        let max_bytes = if op == EcgUpload {
+            ecg_pdf::BODY_MAX
+        } else if op == ImagingUpload {
             // Largest allowed encoded image (12 MiB) + bounded envelope.
             16 * 1024 * 1024 + 2048
         } else if op == ImagingSave {
@@ -385,7 +414,27 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
             &format!("/api/v2/{path}"),
             on(
                 method,
-                move |state: State<Arc<str>>, uri: Uri, headers: HeaderMap, body: Bytes| async move {
+                move |state: State<Arc<str>>,
+                      uri: Uri,
+                      headers: HeaderMap,
+                      body: std::result::Result<
+                    Bytes,
+                    axum::extract::rejection::BytesRejection,
+                >| async move {
+                    let body = match body {
+                        Ok(body) => body,
+                        Err(e)
+                            if op == EcgUpload && e.status() == StatusCode::PAYLOAD_TOO_LARGE =>
+                        {
+                            let mut r = failure(Error::Imaging("ECG_SIZE_LIMIT"));
+                            r.headers_mut().insert(
+                                header::CACHE_CONTROL,
+                                HeaderValue::from_static("no-store"),
+                            );
+                            return r;
+                        }
+                        Err(e) => return e.into_response(),
+                    };
                     if op == Health && op.access() == Access::Public {
                         return health(state, expires).await;
                     }
@@ -398,7 +447,8 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
                         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
                     response
                 },
-            ).layer(DefaultBodyLimit::max(max_bytes)),
+            )
+            .layer(DefaultBodyLimit::max(max_bytes)),
         );
     }
     router
@@ -438,6 +488,11 @@ fn failure(e: Error) -> Response {
             StatusCode::CONFLICT,
             "SETTLEMENT_CLOSED",
             "Ngày đã chốt. Không thể ghi lùi; hãy lập điều chỉnh vào ngày hiện tại",
+        ),
+        SettlementLimit => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SETTLEMENT_SNAPSHOT_LIMIT",
+            "Ảnh chụp ngày vượt 8.300.000 byte hoặc báo cáo vượt 32 MiB. Không cắt dữ liệu; hãy kiểm tra từng ngày.",
         ),
         SettlementCheck => (
             StatusCode::CONFLICT,
@@ -615,6 +670,41 @@ fn failure(e: Error) -> Response {
             },
         ),
         Imaging(code) => match code {
+            "ECG_SIZE_LIMIT" => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                code,
+                "Mỗi PDF điện tim tối đa 5 MiB (5.242.880 byte).",
+            ),
+            "ECG_PAGE_LIMIT" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "Mỗi PDF điện tim tối đa 20 trang.",
+            ),
+            "ECG_FILE_LIMIT" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "Mỗi phiếu điện tim tối đa 3 tệp PDF.",
+            ),
+            "ECG_ONLY" => (
+                StatusCode::CONFLICT,
+                code,
+                "Chỉ được tải PDF lên phiếu điện tim đã thực hiện.",
+            ),
+            "ECG_LOCKED" => (
+                StatusCode::CONFLICT,
+                code,
+                "Phiếu đã gửi duyệt, không được bổ sung tệp điện tim.",
+            ),
+            "ECG_INVALID_PDF" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "Chọn tệp PDF điện tim nguyên vẹn, không mật khẩu và đúng định dạng.",
+            ),
+            "ECG_UNSAFE_PDF" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                "Không nhận PDF mã hóa, có mã lệnh, hành động hoặc tệp nhúng.",
+            ),
             "IMAGING_IMAGE_LIMIT" => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 code,
@@ -1033,7 +1123,14 @@ async fn dispatch(
             .batch_execute("SET default_transaction_isolation TO 'read committed'")
             .await?;
     }
-    let session = Session::begin(&mut client, token, permission).await?;
+    let session = if matches!(
+        op,
+        SettlementDay | SettlementReports | SettlementCorrections
+    ) {
+        Session::begin_settlement_read(&mut client, token, permission).await?
+    } else {
+        Session::begin(&mut client, token, permission).await?
+    };
     let result = perform(&session, op, &uri, &headers, &body).await?;
     session.commit().await?;
     Ok(result)
@@ -1261,6 +1358,16 @@ async fn perform(
         }
         CatalogList => return session.catalogs(query(uri)?).await,
         CatalogVersions => return session.catalog_versions(query(uri)?).await,
+        UltrasoundSettings => return session.ultrasound_settings().await,
+        ChangeUltrasoundSettings => {
+            use store::clinic::imaging::Command;
+            return session
+                .create_record(
+                    key(headers)?,
+                    Creation::Imaging(Command::Settings(parse(body)?)),
+                )
+                .await;
+        }
         ImagingOrders => return session.imaging_orders(query(uri)?).await,
         ImagingOrder => return session.imaging_order(query(uri)?).await,
         ImagingView => {
@@ -1272,10 +1379,12 @@ async fn perform(
                 None => json!({"integrity":"corrupt","image":inspected.image}),
             });
         }
-        ImagingUpload | ImagingSave | ApproveImaging => {
+        EcgFile => return session.ecg_file(query(uri)?).await,
+        ImagingUpload | ImagingSave | ApproveImaging | EcgUpload => {
             use store::clinic::imaging::Command;
             let key = key(headers)?;
             let command = match op {
+                EcgUpload => Command::Ecg(ecg_pdf::prepare(parse(body)?).await?),
                 ImagingUpload => Command::Upload(prepare_imaging_upload(parse(body)?).await?),
                 ImagingSave => Command::Report(parse(body)?),
                 ApproveImaging => Command::Approve(parse(body)?),
@@ -1414,6 +1523,7 @@ async fn perform(
         }
         SettlementDay => return session.settlement_day(query(uri)?).await,
         SettlementReports => return session.settlement_reports(query(uri)?).await,
+        SettlementCorrections => return session.settlement_corrections(query(uri)?).await,
         AssignCashier | Handover | MatchTransfer | ReturnHandover | CloseDay | CorrectReceipt => {
             let command = match op {
                 AssignCashier => settlement::Command::Assign(parse(body)?),
@@ -1559,10 +1669,14 @@ fn every_route_has_an_explicit_policy() {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
             "printing/preview" | "printing/issue" => Access::Required(Permission::Session),
-            "printing/paper-defaults" => Access::Required(Permission::ProfileManage),
+            "printing/paper-defaults" | "imaging/ultrasound-settings" => {
+                Access::Required(Permission::ProfileManage)
+            }
             "catalogs" | "catalogs/versions" => Access::Required(Permission::CatalogRead),
             "imaging/orders" | "imaging/order" | "imaging/image" | "imaging/images"
-            | "imaging/reports" => Access::Required(Permission::ImagingEntry),
+            | "imaging/reports" | "imaging/ecg" | "imaging/ecg-file" => {
+                Access::Required(Permission::ImagingEntry)
+            }
             "imaging/approve" => Access::Required(Permission::ImagingApprove),
             "lab/order" | "lab/orders" | "lab/results" => Access::Required(Permission::LabEntry),
             "lab/approve" => Access::Required(Permission::LabApprove),
@@ -1576,8 +1690,12 @@ fn every_route_has_an_explicit_policy() {
             }
             "settlement" | "settlement/match" => Access::Required(Permission::BillRead),
             "settlement/handover" => Access::Required(Permission::Reception),
-            "settlement/assign" | "settlement/reports" | "settlement/return"
-            | "settlement/close" | "settlement/correct" => Access::Required(Permission::BillManage),
+            "settlement/assign"
+            | "settlement/reports"
+            | "settlement/corrections"
+            | "settlement/return"
+            | "settlement/close"
+            | "settlement/correct" => Access::Required(Permission::BillManage),
             "drug-sales/prices" if method == MethodFilter::GET => {
                 Access::Required(Permission::StockAvailable)
             }
@@ -1640,7 +1758,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 110);
+    assert_eq!(keys.len(), 115);
 }
 
 #[tokio::test]

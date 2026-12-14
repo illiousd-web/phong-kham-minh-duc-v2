@@ -141,6 +141,8 @@ pub struct Document {
     pub lines: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub visit_cancelled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_approved: bool,
 }
 pub struct Packet {
     pub paper: Paper,
@@ -155,6 +157,7 @@ struct Source {
     lines: Vec<String>,
     receipt: Option<Value>,
     state: Option<String>,
+    self_approved: bool,
     signers: Vec<i64>,
 }
 impl Source {
@@ -172,6 +175,7 @@ impl Source {
             lines: vec![],
             receipt: None,
             state: None,
+            self_approved: false,
             signers: vec![],
         }
     }
@@ -414,6 +418,7 @@ impl Session<'_> {
                  WHERE r.order_id=$1 ORDER BY r.id DESC LIMIT 1", &[&id])
                 .await?.ok_or_else(not_ready)?;
             let snap: Value = row.get(2);
+            s.self_approved = snap["self_approved"] == true;
             s.revision = row.get::<_, i64>(0).to_string();
             s.signers.push(row.get(1));
             patient(&mut s.lines, &snap["patient"]);
@@ -549,6 +554,7 @@ impl Session<'_> {
             title: kind.title().into(),
             lines,
             visit_cancelled: false,
+            self_approved: src.self_approved,
         })
     }
 

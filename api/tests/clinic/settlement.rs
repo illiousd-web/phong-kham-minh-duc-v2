@@ -533,8 +533,33 @@ async fn settlement_single_close_difference_and_today_only_linked_correction() {
     .await;
     a.check("SELECT count(*)=2 AND sum(amount)=0 FROM v2.settlement_corrections")
         .await;
-    a.check("SELECT count(*)=2 FROM v2.audit_log WHERE action='settlement.correct'")
-        .await;
+    a.check(
+        "SELECT count(*)=2 AND count(*) FILTER(WHERE amount_before=200 AND amount_after=170)=1
+        AND count(*) FILTER(WHERE amount_before=170 AND amount_after=200)=1
+        FROM v2.audit_log WHERE action='settlement.correct'",
+    )
+    .await;
+    let history = format!("settlement/corrections?source=service&record_id={id}");
+    a.send(&r, "GET", &history, "", Value::Null, 403).await;
+    let rows = a.get(&m, &history).await;
+    assert_eq!(rows["more"], false);
+    let entries = rows["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["actor_id"], a.get(&m, "session").await["id"]);
+    assert_eq!(entries[0]["at"], "2030-01-01T17:00:00.000000Z");
+    assert_eq!(entries[0]["reason"], "Điều chỉnh giả");
+    assert_eq!(entries[0]["amount_before"], 200);
+    assert_eq!(entries[0]["amount_after"], 170);
+    assert_eq!(entries[1]["amount_before"], 170);
+    assert_eq!(entries[1]["amount_after"], 200);
+    let cursor = entries[0]["id"].as_i64().unwrap();
+    let rest = a.get(&m, &format!("{history}&after_id={cursor}")).await;
+    assert_eq!(rest["entries"], json!([entries[1]]));
+    assert!(
+        a.db.batch_execute("DELETE FROM v2.settlement_corrections")
+            .await
+            .is_err()
+    );
     clock(&a, "2030-01-03 00:00:00+07").await;
     assert_eq!(closed["version"], a.get(&m, DAY).await["version"]);
     a.send(
@@ -544,6 +569,250 @@ async fn settlement_single_close_difference_and_today_only_linked_correction() {
         "",
         Value::Null,
         422,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settlement_reassign_append_only_and_safe_after_return() {
+    let a = App::start().await;
+    let (m, m2) = (a.actor("manager").await, a.actor("manager").await);
+    let (first, second) = (a.actor("reception").await, a.actor("reception").await);
+    let id = a.get(&first, "session").await["id"].as_i64().unwrap();
+    let next = a.get(&second, "session").await["id"].as_i64().unwrap();
+    clock(&a, "2030-01-02 00:00:01+07").await;
+    let assign =
+        |p: &Value, to: i64| payload(p, json!({"receptionist_id":to,"reason":"Đổi ca giả"}));
+    let path = "settlement/assign";
+    let day = a.get(&m, DAY).await;
+    a.post(&m, path, assign(&day, id)).await;
+    let assigned = a.get(&m, DAY).await;
+    a.send(
+        &first,
+        "POST",
+        path,
+        &random(),
+        assign(&assigned, next),
+        403,
+    )
+    .await;
+    race(&a, &m, &m2, path, assign(&assigned, next), "STALE_VERSION").await;
+    a.send(&first, "GET", DAY, "", Value::Null, 403).await;
+    let current = a.get(&second, DAY).await;
+    assert_eq!(current["assigned_to"], next);
+    a.post(
+        &second,
+        "settlement/handover",
+        payload(&current, json!({"counted_cash":12})),
+    )
+    .await;
+    let posted = a.get(&m, DAY).await;
+    reject(&a, &m, path, assign(&posted, id), 409, "SETTLEMENT_STATE").await;
+    a.post(&m, "settlement/return", review(&posted, "Khai nhầm giả"))
+        .await;
+    let returned = a.get(&m, DAY).await;
+    a.db.execute("UPDATE v2.users SET locked=true WHERE id=$1", &[&next])
+        .await
+        .unwrap();
+    a.post(&m, path, assign(&returned, id)).await;
+    let moved = a.get(&first, DAY).await;
+    assert_eq!(moved["assigned_to"], id);
+    assert_eq!(moved["handover_by"], next);
+    a.post(
+        &first,
+        "settlement/handover",
+        payload(&moved, json!({"counted_cash":0})),
+    )
+    .await;
+    let latest = a.get(&m, DAY).await;
+    assert_eq!(latest["previous_receptionist_id"], next);
+    a.post(&m, "settlement/close", review(&latest, "")).await;
+    reject(
+        &a,
+        &m,
+        path,
+        assign(&a.get(&m, DAY).await, next),
+        409,
+        "SETTLEMENT_CLOSED",
+    )
+    .await;
+    a.check(&format!("SELECT count(*)=3 AND count(*) FILTER(WHERE previous_receptionist_id={id} AND receptionist_id={next})=1
+      AND count(*) FILTER(WHERE previous_receptionist_id={next} AND receptionist_id={id})=1
+      AND bool_and(a.actor_id=s.actor_id AND a.occurred_at IS NOT NULL AND s.reason='Đổi ca giả')
+      FROM v2.settlement_assignments s JOIN v2.audit_log a ON a.settlement_id=s.id AND a.action='settlement.assign'")).await;
+    a.check("SELECT count(*)=2 AND sum(counted_cash)=12 FROM v2.settlement_handovers")
+        .await;
+    assert!(
+        a.db.batch_execute("DELETE FROM v2.settlement_assignments")
+            .await
+            .is_err()
+    );
+}
+
+// Wait for a real PostgreSQL lock edge rather than assuming request timing.
+async fn reader_waits(a: &App) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if a.db
+                .query_one(
+                    "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND locktype IN ('relation','transactionid')
+                 AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("report must reach held lock");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settlement_report_shared_gate_consistent_snapshot_does_not_block_posting() {
+    let a = App::start().await;
+    let m = a.actor("manager").await;
+    let r = a.actor("reception").await;
+    let d = a.actor("doctor").await;
+    clock(&a, "2030-01-01 23:59:59+07").await;
+    let prices = price(&a, &m, 0, "Giả", 200).await;
+    let visit = active(&a, &r, &d).await;
+    finish(&a, &d, visit).await;
+    let selected = select(&a, &r, visit, prices, &["KHAM"]).await;
+    clock(&a, "2030-01-02 00:00:01+07").await;
+    a.db.batch_execute("BEGIN; LOCK TABLE v2.settlement_assignments IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let (old, ()) = tokio::join!(a.get(&m, REPORT), async {
+        reader_waits(&a).await;
+        a.check(
+            "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND
+            classid=20261212 AND objid=16 AND mode='ShareLock' AND granted
+            AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))",
+        )
+        .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            a.post(
+                &r,
+                "billing/pay",
+                command(&selected, json!({"amount":200,"method":"cash"})),
+            ),
+        )
+        .await
+        .expect("till must not wait for report");
+        a.db.batch_execute("COMMIT").await.unwrap();
+    });
+    assert_eq!(old["days"][1]["pending"], 200);
+    assert_eq!(old["days"][1]["cash"], 0);
+    let fresh = a.get(&m, REPORT).await;
+    assert_eq!(fresh["days"][1]["pending"], 0);
+    assert_eq!(fresh["days"][1]["cash"], 200);
+}
+
+#[tokio::test]
+async fn settlement_report_concurrent_role_revocation_never_uses_old_permission() {
+    let a = App::start().await;
+    let m = a.actor("manager").await;
+    let id = a.get(&m, "session").await["id"].as_i64().unwrap();
+    clock(&a, "2030-01-02 00:00:01+07").await;
+    a.db.batch_execute(&format!(
+        "BEGIN; SELECT id FROM v2.users WHERE id={id} FOR UPDATE;
+        DELETE FROM v2.user_roles WHERE user_id={id}; DELETE FROM v2.sessions WHERE user_id={id}"
+    ))
+    .await
+    .unwrap();
+    let (stale, ()) = tokio::join!(a.send(&m, "GET", REPORT, "", Value::Null, 409), async {
+        reader_waits(&a).await;
+        a.db.batch_execute("COMMIT").await.unwrap();
+    });
+    assert_eq!(stale["code"], "STALE_VERSION");
+    a.send(&m, "GET", REPORT, "", Value::Null, 401).await;
+}
+
+#[tokio::test]
+async fn settlement_report_indexes_match_actual_predicates() {
+    let a = App::start().await;
+    for (index, table, keys) in [
+        (
+            "settlement_assignment_latest",
+            "settlement_assignments",
+            "(day, id DESC)",
+        ),
+        (
+            "settlement_receipt_history",
+            "settlement_corrections",
+            "(source, record_id, id)",
+        ),
+        ("settlement_discounts", "drug_discounts", "(created_at)"),
+        (
+            "settlement_disposals",
+            "stock_disposal_acknowledgments",
+            "(created_at)",
+        ),
+        ("settlement_stock_entries", "stock_entries", "(created_at)"),
+        ("settlement_cls_orders", "cls_orders", "(created_at)"),
+        (
+            "settlement_cls_approved",
+            "cls_adjustment_decisions",
+            "(decided_at) WHERE (decision = 'approve'::text)",
+        ),
+    ] {
+        let def: String =
+            a.db.query_one(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname='v2'
+             AND tablename=$1 AND indexname=$2",
+                &[&table, &index],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(def.contains(keys), "{def}");
+    }
+}
+
+#[tokio::test]
+async fn settlement_snapshot_limit_rejects_whole_projection_without_handover_or_audit() {
+    let a = App::start().await;
+    let m = a.actor("manager").await;
+    let r = a.actor("reception").await;
+    let d = a.actor("doctor").await;
+    let id = a.get(&r, "session").await["id"].as_i64().unwrap();
+    clock(&a, "2030-01-01 18:00:00+07").await;
+    let visit = active(&a, &r, &d).await;
+    let day = a.get(&m, DAY).await;
+    a.post(
+        &m,
+        "settlement/assign",
+        payload(&day, json!({"receptionist_id":id,"reason":"Mẫu giả"})),
+    )
+    .await;
+    let small = a.get(&r, DAY).await;
+    // Worst-case escaped control characters would be larger on K10 media;
+    // ordinary printable synthetic 4-byte characters suffice for this case.
+    a.db.batch_execute(&format!("INSERT INTO v2.prescriptions VALUES({visit},1,'[{{\"drug_code\":\"GIA\",\"quantity\":1}}]');
+        INSERT INTO v2.drug_discounts(visit_id,cart_hash,lines,gross,amount,actor_id,reason)
+        SELECT {visit},decode(repeat('01',32),'hex'),'[{{}}]',100,1,{id},repeat('🧪',500)
+        FROM generate_series(1,4100)")).await.unwrap();
+    reject(
+        &a,
+        &r,
+        "settlement/handover",
+        payload(&small, json!({"counted_cash":0})),
+        422,
+        "SETTLEMENT_SNAPSHOT_LIMIT",
+    )
+    .await;
+    let denied = a.send(&m, "GET", DAY, "", Value::Null, 422).await;
+    assert_eq!(denied["code"], "SETTLEMENT_SNAPSHOT_LIMIT");
+    a.check(
+        "SELECT NOT EXISTS(SELECT FROM v2.settlement_handovers)
+       AND NOT EXISTS(SELECT FROM v2.audit_log WHERE action='settlement.handover')
+       AND (SELECT count(*)=4100 FROM v2.drug_discounts)",
     )
     .await;
 }

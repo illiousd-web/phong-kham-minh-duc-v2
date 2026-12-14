@@ -1,6 +1,6 @@
-//! K16: handovers are evidence, not mutable balances. All reads/writes take
-//! the same transaction fence as the posting triggers (015.sql); these reads
-//! never take a row lock on receipts or visits owned by an in-flight till.
+//! K16: handovers are evidence, not mutable balances. Readers use one MVCC
+//! snapshot with a shared fence; only settlement mutations take the exclusive
+//! posting fence. Never lock individual receipts/visits behind the gate.
 use super::*;
 use domain::{
     Money,
@@ -9,8 +9,10 @@ use domain::{
 };
 use time::Date;
 
+mod history;
 pub(crate) mod report;
 mod workflow;
+pub use history::CorrectionQuery;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,6 +228,21 @@ impl Session<'_> {
     }
 
     async fn settlement_read_fence(&self) -> Result<Date> {
+        // Posting transactions also take a shared lock. Only a pinned
+        // snapshot can safely let them proceed during a multi-day report.
+        let isolation: String = self
+            .tx
+            .query_one("SHOW transaction_isolation", &[])
+            .await?
+            .try_get(0)?;
+        if isolation != "repeatable read" {
+            return Err(Error::SettlementCheck);
+        }
+        self.enter_ledger().await?;
+        self.settlement_today().await
+    }
+
+    async fn settlement_write_fence(&self) -> Result<Date> {
         // Wait in a separate statement before reading any evidence, including
         // the server day. READ COMMITTED is set by Session::begin.
         self.tx
@@ -237,13 +254,11 @@ impl Session<'_> {
     // No roster at K15: explicit assignment or the unique cashier of that
     // day. Never expose even today's codes before authorization.
     // A manager with a second reception role may not bypass this on handover.
-    async fn check_cashier(&self, day: Date, owner: Option<i64>) -> Result<()> {
-        let authorized = match owner {
-            Some(id) => id == self.user.id,
-            None => self
-                .tx
-                .query_one(
-                    "WITH bounds AS (
+    async fn sole_cashier(&self, day: Date) -> Result<Option<i64>> {
+        Ok(self
+            .tx
+            .query_one(
+                "WITH bounds AS (
                     SELECT $1::date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh' AS start_at,
                          ($1::date+1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh' AS end_at
                  ), collectors AS (
@@ -255,13 +270,11 @@ impl Session<'_> {
                     UNION ALL
                     SELECT actor_id FROM v2.drug_sales,bounds
                         WHERE paid_at>=start_at AND paid_at<end_at
-                 ) SELECT coalesce(bool_and(actor=$2),false) FROM collectors",
-                    &[&day, &self.user.id],
-                )
-                .await?
-                .try_get(0)?,
-        };
-        authorized.then_some(()).ok_or(Error::Forbidden)
+                 ) SELECT CASE WHEN min(actor)=max(actor) THEN min(actor) END FROM collectors",
+                &[&day],
+            )
+            .await?
+            .try_get(0)?)
     }
 
     async fn snapshot(&self, day: Date, today: Date, handing_over: bool) -> Result<Snapshot> {
@@ -270,7 +283,7 @@ impl Session<'_> {
         }
         let latest=self.tx.query_one(
             "SELECT h.id,h.actor_id,h.counted_cash,h.snapshot,
-                a.receptionist_id,a.actor_id AS assigned_by,a.reason AS assignment_reason,
+                a.id AS assignment_id,a.previous_receptionist_id,a.receptionist_id,a.actor_id AS assigned_by,a.reason AS assignment_reason,
                 to_char(a.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS assigned_at,
                 to_char(h.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS handed_at,
                 r.actor_id AS returned_by,
@@ -279,7 +292,8 @@ impl Session<'_> {
                 to_char(c.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS closed_at,
                 c.snapshot AS frozen,c.cash_difference,c.unmatched,coalesce(c.reason,r.reason) AS reason
              FROM (SELECT $1::date AS day) d
-             LEFT JOIN v2.settlement_assignments a ON a.day=d.day
+             LEFT JOIN LATERAL (SELECT * FROM v2.settlement_assignments WHERE day=d.day
+                 ORDER BY id DESC LIMIT 1) a ON true
              LEFT JOIN LATERAL (SELECT * FROM v2.settlement_handovers WHERE day=d.day
                  ORDER BY id DESC LIMIT 1) h ON true
              LEFT JOIN v2.settlement_returns r ON r.handover_id=h.id
@@ -288,8 +302,12 @@ impl Session<'_> {
         ).await?;
         let owner: Option<i64> = latest.try_get("actor_id")?;
         let assigned: Option<i64> = latest.try_get("receptionist_id")?;
-        if handing_over || !self.is_manager() {
-            self.check_cashier(day, assigned.or(owner)).await?;
+        let responsible = match assigned.or(owner) {
+            Some(id) => Some(id),
+            None => self.sole_cashier(day).await?,
+        };
+        if (handing_over || !self.is_manager()) && responsible != Some(self.user.id) {
+            return Err(Error::Forbidden);
         }
         let closed: Option<i64> = latest.try_get("closed_by")?;
         let returned: Option<i64> = latest.try_get("returned_by")?;
@@ -336,6 +354,9 @@ impl Session<'_> {
         };
         let mut info = json!({
             "day":day.to_string(),"status":status,"stale":stale,
+            "assignment_id":latest.try_get::<_,Option<i64>>("assignment_id")?,
+            "previous_receptionist_id":latest.try_get::<_,Option<i64>>("previous_receptionist_id")?,
+            "responsible_id":responsible,
             "assigned_to":assigned,"assigned_by":latest.try_get::<_,Option<i64>>("assigned_by")?,
             "assigned_at":latest.try_get::<_,Option<&str>>("assigned_at")?,
             "assignment_reason":latest.try_get::<_,Option<&str>>("assignment_reason")?,
@@ -370,12 +391,12 @@ impl Session<'_> {
             .await?
             .response(self.is_manager())?;
         let mut candidates = Vec::new();
-        if self.is_manager() && result["status"] == "open" && result["assigned_to"].is_null() {
+        if self.is_manager() && (result["status"] == "open" || result["status"] == "returned") {
             for row in self.tx.query(
                 "SELECT u.id,u.display_name FROM v2.users u JOIN v2.user_roles r ON r.user_id=u.id
-                  WHERE r.role_code='reception' AND u.id<>$1 AND NOT u.locked
+                  WHERE r.role_code='reception' AND u.id<>$1 AND u.id IS DISTINCT FROM $2 AND NOT u.locked
                     AND (u.locked_until IS NULL OR u.locked_until<=clock_timestamp())
-                  ORDER BY u.id", &[&self.user.id]
+                  ORDER BY u.id", &[&self.user.id,&result["responsible_id"].as_i64()]
             ).await? {
                 candidates.push(json!({"id":row.try_get::<_,i64>(0)?,"display_name":row.try_get::<_,&str>(1)?}));
             }
@@ -398,16 +419,18 @@ impl Session<'_> {
             return Err(Error::SettlementDay);
         }
         let mut days = Vec::new();
-        let mut remaining = 32 * 1024 * 1024_usize;
+        // Include the actual response wrapper and separators, not only the days.
+        let mut remaining = 32 * 1024 * 1024_usize - br#"{"days":[]}"#.len();
         loop {
             let value = self.snapshot(day, today, false).await?.response(true)?;
             remaining = remaining
                 .checked_sub(
                     serde_json::to_vec(&value)
                         .map_err(|_| Error::SettlementCheck)?
-                        .len(),
+                        .len()
+                        + usize::from(!days.is_empty()),
                 )
-                .ok_or(Error::SettlementCheck)?;
+                .ok_or(Error::SettlementLimit)?;
             days.push(value);
             if day == end {
                 break;

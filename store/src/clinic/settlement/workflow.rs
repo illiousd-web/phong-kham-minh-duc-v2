@@ -20,7 +20,7 @@ impl Session<'_> {
         // Lock before checking day ownership/closed state. A cashier must
         // not be able to distinguish a closed day of another desk from an
         // unassigned historical day by probing a write route.
-        let today = self.settlement_read_fence().await?;
+        let today = self.settlement_write_fence().await?;
         let current = self
             .snapshot(day, today, matches!(command, Command::Handover(_)))
             .await?;
@@ -30,6 +30,7 @@ impl Session<'_> {
         if current.info["version"] != version {
             return Err(Error::Stale);
         }
+        let mut amounts = None;
         let id = match command {
             Command::Assign(a) => self.assign_cashier(&current, day, a).await?,
             Command::Handover(h) => self.submit_handover(&current, day, h.counted_cash).await?,
@@ -40,48 +41,63 @@ impl Session<'_> {
                 if day != today {
                     return Err(Error::SettlementDay);
                 }
-                self.settlement_correction(day, c).await?
+                let (id, before, after) = self.settlement_correction(day, c).await?;
+                amounts = Some((before, after));
+                id
             }
         };
         // Each action points at an immutable event in its own journal. For
         // return/close this is the handover PK; never copy bank codes to log.
         self.tx
             .execute(
-                "INSERT INTO v2.audit_log(actor_id,action,settlement_id) VALUES ($1,$2,$3)",
-                &[&self.user.id, &action, &id],
+                "INSERT INTO v2.audit_log(actor_id,action,settlement_id,amount_before,amount_after)
+                 VALUES ($1,$2,$3,$4,$5)",
+                &[
+                    &self.user.id,
+                    &action,
+                    &id,
+                    &amounts.map(|a| a.0),
+                    &amounts.map(|a| a.1),
+                ],
             )
             .await?;
         Ok(json!({"id":id}))
     }
 
-    async fn ensure_backup_size(&self, ledger: &Value) -> Result<()> {
-        let fits: bool = self
-            .tx
-            .query_one(
-                "SELECT octet_length(to_json($1::jsonb::text)::text)<=8300000",
-                &[ledger],
-            )
-            .await?
-            .try_get(0)?;
-        fits.then_some(()).ok_or(Error::SettlementCheck)
-    }
-
     async fn assign_cashier(&self, current: &Snapshot, day: Date, a: Assignment) -> Result<i64> {
-        if current.info["status"] != "open" || !current.info["assigned_to"].is_null() {
+        let previous = current.info["responsible_id"].as_i64();
+        if (current.info["status"] != "open" && current.info["status"] != "returned")
+            || previous == Some(a.receptionist_id)
+        {
             return Err(Error::SettlementState);
         }
         let why = reason(a.reason, true)?;
-        // Validate target in the same statement. Do not wait for a cashier's
-        // user-row lock while holding the exclusive posting gate.
+        // Admin changes take FOR UPDATE. Pin the target before a fresh
+        // role/lock check but never wait behind an admin or cashier while
+        // holding the exclusive ledger gate. KEY SHARE allows actor sessions.
+        self.tx
+            .query_opt(
+                "SELECT id FROM v2.users WHERE id=$1 FOR KEY SHARE NOWAIT",
+                &[&a.receptionist_id],
+            )
+            .await
+            .map_err(|error| {
+                if error.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+                    Error::Stale
+                } else {
+                    Error::from(error)
+                }
+            })?
+            .ok_or(Error::SettlementReference("receptionist_id"))?;
         let row = self
             .tx
             .query_opt(
-                "INSERT INTO v2.settlement_assignments(day,receptionist_id,actor_id,reason)
-             SELECT $1,u.id,$3,$4 FROM v2.users u JOIN v2.user_roles r ON r.user_id=u.id
+                "INSERT INTO v2.settlement_assignments(day,receptionist_id,actor_id,reason,previous_receptionist_id)
+             SELECT $1,u.id,$3,$4,$5 FROM v2.users u JOIN v2.user_roles r ON r.user_id=u.id
              WHERE u.id=$2 AND u.id<>$3 AND r.role_code='reception' AND NOT u.locked
                AND (u.locked_until IS NULL OR u.locked_until<=clock_timestamp())
              RETURNING id",
-                &[&day, &a.receptionist_id, &self.user.id, &why],
+                &[&day, &a.receptionist_id, &self.user.id, &why,&previous],
             )
             .await?
             .ok_or(Error::SettlementReference("receptionist_id"))?;
@@ -93,7 +109,6 @@ impl Session<'_> {
             return Err(Error::SettlementState);
         }
         difference(actual, &current.ledger)?;
-        self.ensure_backup_size(&current.ledger).await?;
         Ok(self
             .tx
             .query_one(
@@ -156,7 +171,6 @@ impl Session<'_> {
             let diff = number(&info["cash_difference"])?;
             let unmatched = number(&info["unmatched"])?;
             let why = reason(r.reason, diff != 0 || unmatched != 0)?;
-            self.ensure_backup_size(&current.ledger).await?;
             self.tx
                 .execute(
                     "INSERT INTO v2.settlement_closures(day,handover_id,actor_id,cash_difference,
@@ -188,7 +202,7 @@ impl Session<'_> {
     // Separate non-cash entry, never a second way to refund, issue stock,
     // collect money or change a transfer code. Total reductions on a payment
     // cannot exceed the original receipt. Positive = reverse a prior reduction.
-    async fn settlement_correction(&self, today: Date, c: Correction) -> Result<i64> {
+    async fn settlement_correction(&self, today: Date, c: Correction) -> Result<(i64, i64, i64)> {
         let original = parse_day(&c.original_day)?;
         let why = reason(c.reason, true)?;
         if original >= today || !matches!(c.source.as_str(), "service" | "drug") {
@@ -225,7 +239,8 @@ impl Session<'_> {
         if !eligibility.try_get::<_, bool>(0)? {
             return Err(Error::SettlementReference("record_id"));
         }
-        let net = Money::from_dong(eligibility.try_get(1)?)
+        let prior = eligibility.try_get(1)?;
+        let net = Money::from_dong(prior)
             .checked_add(Money::from_dong(c.amount))
             .map_err(|_| Error::SettlementAmount("amount"))?
             .dong();
@@ -241,8 +256,9 @@ impl Session<'_> {
             &[&today,&original,&c.source,&c.record_id,&c.amount,&why,&self.user.id]
         ).await?.ok_or(Error::Stale)?.try_get(0)?;
         // Roll back if this entry would make today's aggregate overflow.
-        let projected = report::report(&self.tx, today).await?;
-        self.ensure_backup_size(&projected).await?;
-        Ok(id)
+        report::report(&self.tx, today).await?;
+        let before = paid.checked_add(prior).ok_or(Error::SettlementCheck)?;
+        let after = paid.checked_add(net).ok_or(Error::SettlementCheck)?;
+        Ok((id, before, after))
     }
 }

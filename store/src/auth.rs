@@ -20,6 +20,7 @@ pub enum Error {
     SettlementClosed,
     SettlementNotEnded,
     SettlementCheck,
+    SettlementLimit,
     SettlementState,
     SettlementDay,
     SettlementReason,
@@ -383,6 +384,28 @@ impl<'a> Session<'a> {
         token: &str,
         permission: Permission,
     ) -> Result<Self> {
+        Self::authenticate(client, token, permission, false).await
+    }
+
+    /// A K16 read needs one database snapshot across all report queries.
+    /// This transaction also refreshes the session; it is not READ ONLY.
+    pub async fn begin_settlement_read(
+        client: &'a mut Client,
+        token: &str,
+        permission: Permission,
+    ) -> Result<Self> {
+        if !matches!(permission, Permission::BillRead | Permission::BillManage) {
+            return Err(Error::Forbidden);
+        }
+        Self::authenticate(client, token, permission, true).await
+    }
+
+    async fn authenticate(
+        client: &'a mut Client,
+        token: &str,
+        permission: Permission,
+        reporting: bool,
+    ) -> Result<Self> {
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Unauthorized);
         }
@@ -390,7 +413,10 @@ impl<'a> Session<'a> {
         let tx = client.transaction().await?;
         // Re-read with a fresh snapshot after waiting for identity review
         // or for the receiving doctor's lock during a handoff.
-        if matches!(
+        if reporting {
+            tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .await?;
+        } else if matches!(
             permission,
             Permission::Reception
                 | Permission::LabEntry
@@ -412,6 +438,16 @@ impl<'a> Session<'a> {
             tx.query_one("SELECT pg_advisory_xact_lock(20261212,3)", &[])
                 .await?;
         }
+        // Under a reporting snapshot, a concurrent revocation or refresh
+        // can invalidate the actor/session rows. Never use an older role
+        // or transparently retry the operation on that snapshot.
+        let session_error = |error: tokio_postgres::Error| {
+            if reporting && error.code() == Some(&SqlState::T_R_SERIALIZATION_FAILURE) {
+                Error::Stale
+            } else {
+                Error::from(error)
+            }
+        };
         let id: i64 = tx
             .query_opt(
                 "SELECT u.id FROM v2.users u JOIN v2.sessions s ON s.user_id=u.id
@@ -420,7 +456,8 @@ impl<'a> Session<'a> {
              FOR NO KEY UPDATE OF u",
                 &[&digest],
             )
-            .await?
+            .await
+            .map_err(session_error)?
             .ok_or(Error::Unauthorized)?
             .get(0);
         // NO KEY UPDATE still serializes actor writes and allows foreign-key checks
@@ -433,7 +470,8 @@ impl<'a> Session<'a> {
                AND expires_at>clock_timestamp() AND idle_until>clock_timestamp()",
                 &[&digest, &id],
             )
-            .await?;
+            .await
+            .map_err(session_error)?;
         if refreshed != 1 {
             return Err(Error::Unauthorized);
         }

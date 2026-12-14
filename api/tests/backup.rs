@@ -15,6 +15,9 @@ use tokio::{net::TcpStream, task::JoinHandle};
 use tokio_postgres::{Client, Config, NoTls, config::Host};
 use tower::ServiceExt;
 
+#[path = "../../store/tests/fixtures/ecg_pdf.rs"]
+mod synthetic;
+
 const DB: &str = "v2_api_test";
 const MARKER: &str = "K10-CHỈ-DỮ-LIỆU-GIẢ";
 
@@ -200,13 +203,25 @@ impl Fixture {
         self.db.batch_execute(r#"
             INSERT INTO v2.imaging_imports(source_doc,effective_from,imported_by,row_count,sha256)
               VALUES ('Mẫu GIẢ K20','2030-01-01',1,1,repeat('5',64));
-            INSERT INTO v2.imaging_services(import_id,service_code) VALUES(1,'9900018');
+            INSERT INTO v2.imaging_services(import_id,service_code,modality) VALUES(1,'9900018','ecg');
             INSERT INTO v2.imaging_templates VALUES(1,'9900018','FAKE_K20','Phôi GIẢ',
               '[{"key":"conclusion","label":"Kết luận GIẢ","required":true}]');
             INSERT INTO v2.imaging_cases VALUES(1,1,'9900018');
             INSERT INTO v2.imaging_images(id,order_id,position,mime,width,height,sha256,uploaded_by)
               VALUES (repeat('a',32),1,1,'image/png',1,1,encode(sha256(decode('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082','hex')),'hex'),1);
             INSERT INTO v2.imaging_blobs VALUES(repeat('a',32),decode('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082','hex'));
+        "#).await.unwrap();
+        let pdf = synthetic::blank_pdf(1, 0);
+        self.db.execute(
+            "INSERT INTO v2.ecg_files(id,order_id,position,file_name,byte_size,pages,sha256,uploaded_by,data_base64)
+            SELECT repeat('b',32),1,1,'dien-tim-GIA.pdf',octet_length($1::bytea),1,
+               encode(sha256($1),'hex'),1,replace(encode($1,'base64'),chr(10),'')", &[&pdf]).await.unwrap();
+        self.db.batch_execute(r#"
+            UPDATE v2.ultrasound_settings SET enabled=false,version=2 WHERE id=1;
+            INSERT INTO v2.audit_log(actor_id,action,ultrasound_event)
+                VALUES(2,'imaging.settings','{"before":true,"enabled":false,"version":2}');
+            INSERT INTO v2.audit_log(actor_id,action,visit_id,ecg_file_id)
+              VALUES(1,'ecg.upload',2,repeat('b',32));
             INSERT INTO v2.imaging_reports(order_id,template,fields,stage,entered_by)
               VALUES (1,'{"code":"FAKE_K20"}','{"conclusion":"GIẢ"}','submitted',1);
             INSERT INTO v2.imaging_report_images VALUES(1,1,repeat('a',32),1);
@@ -616,6 +631,8 @@ impl Fixture {
             "imaging_cases",
             "imaging_images",
             "imaging_blobs",
+            "ecg_files",
+            "ultrasound_settings",
             "imaging_reports",
             "document_prints",
             "print_paper_defaults",
@@ -981,6 +998,31 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
 
     let restored = Fixture::open(&cli.url).await;
     restored.check(&original, 0).await;
+    let pdf = synthetic::blank_pdf(1, 0);
+    let setting = restored
+        .db
+        .query_one(
+            "SELECT u.enabled,u.version FROM v2.ultrasound_settings u JOIN v2.audit_log a
+           ON a.action='imaging.settings' AND a.actor_id=2 AND a.ultrasound_event=
+              jsonb_build_object('before',true,'enabled',u.enabled,'version',u.version)
+           WHERE u.id=1",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!setting.get::<_, bool>(0));
+    assert_eq!(setting.get::<_, i64>(1), 2);
+    let restored_pdf = restored.db.query_one(
+        "SELECT decode(data_base64,'base64'),sha256,byte_size,pages,file_name FROM v2.ecg_files e
+           JOIN v2.audit_log a ON a.ecg_file_id=e.id AND a.actor_id=e.uploaded_by AND a.action='ecg.upload'", &[]).await.unwrap();
+    assert_eq!(restored_pdf.get::<_, Vec<u8>>(0), pdf);
+    assert_eq!(
+        restored_pdf.get::<_, &str>(1),
+        hex::encode(Sha256::digest(&pdf))
+    );
+    assert_eq!(restored_pdf.get::<_, i32>(2), pdf.len() as i32);
+    assert_eq!(restored_pdf.get::<_, i32>(3), 1);
+    assert_eq!(restored_pdf.get::<_, &str>(4), "dien-tim-GIA.pdf");
     // The audit reference is the assignment ID, not either participant.
     let assignment = restored
         .db
@@ -1020,6 +1062,7 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         "imaging_cases",
         "imaging_images",
         "imaging_blobs",
+        "ecg_files",
         "imaging_reports",
         "imaging_report_images",
         "imaging_approvals",

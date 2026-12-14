@@ -739,3 +739,6 @@ mod practitioner;
 
 #[path = "clinic/printing.rs"]
 mod printing;
+
+#[path = "clinic/ecg.rs"]
+mod ecg;

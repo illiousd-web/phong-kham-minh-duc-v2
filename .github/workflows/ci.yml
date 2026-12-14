@@ -101,7 +101,7 @@ jobs:
           ./deploy/windows/tests/Test-ReadOnly.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: minhduc-k21-windows-x64-unsigned
+          name: minhduc-kn1-windows-x64-unsigned
           path: ${{ runner.temp }}/md-packages/
           if-no-files-found: error
           compression-level: 0
