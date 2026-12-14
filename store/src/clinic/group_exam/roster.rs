@@ -310,8 +310,10 @@ impl Session<'_> {
         // CSV carries no phone. Use the name + DOB branch of K3 when DOB is
         // known, plus K25's conservative check for missing dates. Expose only
         // K3's masked contact projection, never unrelated patient data.
-        let rows = self.tx.query(
-            "SELECT p.id,p.code,p.full_name,p.birth_date,
+        let rows = self
+            .tx
+            .query(
+                "SELECT p.id,p.code,p.full_name,p.birth_date,
                     CASE WHEN p.phone IS NOT NULL THEN '***'||right(p.phone,3) END,
                     (($2::date IS NULL OR p.birth_date=$2) IS TRUE AND
                      NOT EXISTS(SELECT 1 FROM v2.ksk_members m
@@ -319,8 +321,9 @@ impl Session<'_> {
              FROM v2.patients p WHERE p.search_name=$1
                AND ($2::date IS NULL OR p.birth_date IS NULL OR p.birth_date=$2)
              ORDER BY (p.birth_date=$2) DESC NULLS LAST,p.id LIMIT 51",
-            &[&search, &birth, &batch],
-        ).await?;
+                &[&search, &birth, &batch],
+            )
+            .await?;
         let items: Vec<_> = rows
             .iter()
             .take(50)
@@ -347,22 +350,32 @@ impl Session<'_> {
         let search: &str = row.get(2);
         let birth: Option<Date> = row.get(3);
         let batch: i64 = row.get(4);
-        let chosen = self.tx.query_opt(
-            "SELECT code FROM v2.patients WHERE id=$1 AND search_name=$2
+        let chosen = self
+            .tx
+            .query_opt(
+                "SELECT code FROM v2.patients WHERE id=$1 AND search_name=$2
                AND ($3::date IS NULL OR birth_date=$3) FOR SHARE",
-            &[&patient, &search, &birth],
-        ).await?.ok_or_else(|| invalid(STALE))?;
+                &[&patient, &search, &birth],
+            )
+            .await?
+            .ok_or_else(|| invalid(STALE))?;
         let code: &str = chosen.get(0);
-        let changed = self.tx.execute(
-            "UPDATE v2.ksk_members SET patient_id=$1
+        let changed = self
+            .tx
+            .execute(
+                "UPDATE v2.ksk_members SET patient_id=$1
              WHERE id=$2 AND patient_id IS NULL AND visit_id IS NULL",
-            &[&patient, &member],
-        ).await.map_err(duplicate)?;
+                &[&patient, &member],
+            )
+            .await
+            .map_err(duplicate)?;
         if changed != 1 {
             return Err(invalid(STALE));
         }
-        Ok(json!({"id":member,"batch_id":batch,"patient_id":patient,"patient_code":code,
-                  "previous_patient_id":null,"status":"pending"}))
+        Ok(
+            json!({"id":member,"batch_id":batch,"patient_id":patient,"patient_code":code,
+                  "previous_patient_id":null,"status":"pending"}),
+        )
     }
 
     pub(super) async fn ksk_admit(&self, member: i64) -> Result<Value> {

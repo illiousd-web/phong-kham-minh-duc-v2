@@ -190,7 +190,10 @@ impl Session<'_> {
                 member_id,
                 patient_id,
                 confirmed,
-            } => self.ksk_link_patient(member_id, patient_id, confirmed).await?,
+            } => {
+                self.ksk_link_patient(member_id, patient_id, confirmed)
+                    .await?
+            }
             Command::Pay(x) => return self.ksk_pay(x).await,
             Command::Adjust(x) => return self.ksk_adjust(x).await,
         };

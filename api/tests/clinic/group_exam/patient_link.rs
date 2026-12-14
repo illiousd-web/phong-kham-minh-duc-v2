@@ -131,8 +131,10 @@ async fn k25_link_rejects_nonoperators_missing_selection_or_confirmation_and_cha
     untouched(&a).await;
     // Revalidate on commit: an old selection is not proof of identity.
     let edit = json!({"id":p["id"],"version":p["version"],"patient":{"full_name":"Tên khác GIẢ"}});
-    a.send(&receptionist, "PATCH", "patients", "", edit, 200).await;
-    a.send(&clerk, "POST", W, &random(), link(&m, &p), 409).await;
+    a.send(&receptionist, "PATCH", "patients", "", edit, 200)
+        .await;
+    a.send(&clerk, "POST", W, &random(), link(&m, &p), 409)
+        .await;
     let after = a.post(&clerk, Q, candidates(&m)).await;
     assert_eq!(after["items"], json!([]));
     untouched(&a).await;
