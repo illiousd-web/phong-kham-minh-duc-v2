@@ -58,7 +58,7 @@ jobs:
           ref: 85fa2758247dd1b00fd94e1c21fb8130fa3a66dc
           path: .ci-kn2-baseline
           persist-credentials: false
-      - name: Rehearse rollback through K10 to the actual KN2 binary
+      - name: Rehearse KN2 to KE1 and back to KN2 through K10
         if: runner.os == 'Linux'
         timeout-minutes: 6
         shell: bash
@@ -66,11 +66,28 @@ jobs:
           set -euo pipefail
           test "$(git -C .ci-kn2-baseline rev-parse HEAD)" = 85fa2758247dd1b00fd94e1c21fb8130fa3a66dc
           cargo build --locked -p api
-          cp target/debug/api "$RUNNER_TEMP/api-ke1"
+          mkdir -p "$RUNNER_TEMP/fixture-ke1" "$RUNNER_TEMP/fixture-kn2" "$RUNNER_TEMP/fixture-client"
+          # Only the Server ZIPs are used. This Linux fixture does not build WinUI.
+          printf 'fixture only\n' > "$RUNNER_TEMP/fixture-client/Shell.exe"
+          cp target/debug/api "$RUNNER_TEMP/fixture-ke1/api.exe"
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
           cargo build --locked --manifest-path .ci-kn2-baseline/Cargo.toml -p api
+          cp target/debug/api "$RUNNER_TEMP/fixture-kn2/api.exe"
+          for stage in ke1 kn2; do
+            build=deploy/windows/Build-Packages.ps1
+            if [[ "$stage" == kn2 ]]; then build=.ci-kn2-baseline/$build; fi
+            api="$RUNNER_TEMP/fixture-$stage/api.exe"
+            meta=$("$api" deployment-info)
+            version=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' <<< "$meta")
+            schema=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["schema"])' <<< "$meta")
+            pwsh -NoProfile -File "$build" -ServerExe "$api" -ClientDir "$RUNNER_TEMP/fixture-client" \
+              -Version "$version" -Schema "$schema" -OutputDir "$RUNNER_TEMP/packed-$stage"
+          done
+          ke1=("$RUNNER_TEMP"/packed-ke1/MinhDuc-Server-*.zip)
+          kn2=("$RUNNER_TEMP"/packed-kn2/MinhDuc-Server-*.zip)
+          test "${#ke1[@]}" -eq 1 && test "${#kn2[@]}" -eq 1
           bin=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)
-          python3 deploy/windows/tests/test_kn2_rollback.py --ke1 "$RUNNER_TEMP/api-ke1" --kn2 ./target/debug/api --pg-bin "$bin"
+          python3 deploy/windows/tests/test_kn2_rollback.py --ke1-package "${ke1[0]}" --kn2-package "${kn2[0]}" --pg-bin "$bin"
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-audit,cargo-deny
@@ -95,7 +112,7 @@ jobs:
 
   windows-packages:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -129,6 +146,30 @@ jobs:
           $pg = Get-ChildItem 'C:/Program Files/PostgreSQL' -Directory | Sort-Object { [int]($_.Name.Split('.')[0]) } | Select-Object -Last 1
           if (!$pg) { throw 'Missing PostgreSQL fixture tools' }
           ./deploy/windows/tests/Test-UatBootstrap.ps1 -PgBin (Join-Path $pg.FullName 'bin') -PackageDir "$env:RUNNER_TEMP/md-packages"
+      - name: Check out exact KN2 Server package baseline
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 85fa2758247dd1b00fd94e1c21fb8130fa3a66dc
+          path: .ci-kn2-baseline
+          persist-credentials: false
+      - name: Build archived KN2 Server and rehearse both Windows package transitions
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $baseline = git -C .ci-kn2-baseline rev-parse HEAD
+          if ($LASTEXITCODE -or $baseline -cne '85fa2758247dd1b00fd94e1c21fb8130fa3a66dc') { throw 'Wrong KN2 package baseline' }
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target'
+          cargo +stable build --release --locked --manifest-path .ci-kn2-baseline/Cargo.toml -p api
+          if ($LASTEXITCODE) { throw 'KN2 Server build failed' }
+          $meta = (& ./target/release/api.exe deployment-info | ConvertFrom-Json)
+          if ($LASTEXITCODE -or $meta.schema -ne 30 -or !$meta.version) { throw 'Invalid KN2 deployment metadata' }
+          ./.ci-kn2-baseline/deploy/windows/Build-Packages.ps1 -ServerExe ./target/release/api.exe -ClientDir "$env:RUNNER_TEMP/winui-publish" -Version $meta.version -Schema $meta.schema -OutputDir "$env:RUNNER_TEMP/kn2-fixture-packages"
+          $ke1 = @(Get-ChildItem "$env:RUNNER_TEMP/md-packages" -Filter 'MinhDuc-Server-*.zip')
+          $kn2 = @(Get-ChildItem "$env:RUNNER_TEMP/kn2-fixture-packages" -Filter 'MinhDuc-Server-*.zip')
+          $pg = Get-ChildItem 'C:/Program Files/PostgreSQL' -Directory | Sort-Object { [int]($_.Name.Split('.')[0]) } | Select-Object -Last 1
+          if ($ke1.Count -ne 1 -or $kn2.Count -ne 1 -or !$pg) { throw 'Missing Server ZIP or PostgreSQL fixture tools' }
+          python ./deploy/windows/tests/test_kn2_rollback.py --ke1-package $ke1[0].FullName --kn2-package $kn2[0].FullName --pg-bin (Join-Path $pg.FullName 'bin')
+          if ($LASTEXITCODE) { throw 'KN2 -> KE1 -> KN2 package rehearsal failed' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: minhduc-ke1-windows-x64-unsigned

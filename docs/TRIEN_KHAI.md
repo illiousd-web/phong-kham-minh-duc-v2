@@ -131,6 +131,14 @@ từ nguồn phát hành đáng tin, không tắt kiểm tra TLS hoặc chính s
    ```
 
    Bộ cài chỉ nhận cụm UAT đúng thư mục, cổng 55445, loopback và SCRAM.
+   Dành riêng cụm cho phiên cài đặt; không chạy đồng thời DDL hay ứng dụng
+   khác. Trước khi tạo DB/vai, cấp quyền hoặc phục hồi mật khẩu, bộ cài
+   kiểm riêng catalog của `postgres` và `template1` bằng kết nối chỉ đọc.
+   Hai DB này phải kết nối được, không có đối tượng người dùng (kể cả
+   trong schema `public`); `template0` phải giữ nguyên trạng thái cấm
+   kết nối của `initdb`. Không kiểm được hoặc gặp đối tượng lạ thì dừng,
+   không xóa chúng để cài tiếp. Xác minh lại cụm hoặc dùng cụm UAT mới.
+   Quy tắc trống này không áp vào dữ liệu thử đã có trong `minhduc_uat`.
    Cài mới: dùng mật khẩu bootstrap của cụm mới; chuẩn bị riêng mật khẩu
    owner, app và khóa toàn vẹn UAT (mỗi giá trị 64 ký tự hex sinh ngẫu
    nhiên) trong kho bí mật. Bộ cài hỏi ẩn, tạo CSDL `minhduc_uat` và
@@ -205,8 +213,8 @@ từ nguồn phát hành đáng tin, không tắt kiểm tra TLS hoặc chính s
    thật trên runner Windows với dữ liệu tổng hợp, không thay cho kiểm
    SCM, firewall, ACL, TLS, bàn phím/máy in và đối chiếu nghiệp vụ trên
    máy Windows 11 đích. Chạy đủ [bảy kịch bản nghiệm thu E](NGHIEM_THU_E.md)
-   và lưu bằng chứng đã loại bí mật. Khi cần quay lại đúng gói KN2, dùng
-   [quy trình K10 trên VM dự phòng](NGHIEM_THU_E.md#quay-lại-gói-kn2-khi-thử-ke1),
+   và lưu bằng chứng đã loại bí mật. Diễn tập cả hai chiều KN2 → KE1 → KN2
+   theo [quy trình K10 trên VM dự phòng](NGHIEM_THU_E.md#quay-lại-gói-kn2-khi-thử-ke1);
    không thay riêng EXE trên cấu hình KE1. Khi xong, cô lập/tắt VM, xử lý bản
    sao và thông tin đăng nhập thử theo quy trình nội bộ; không chuyển
    CSDL/CA/DSN UAT sang production.

@@ -3,7 +3,8 @@
 # provisioning, migration, backup restoration or service start here.
 
 function Invoke-UatPostgres([string]$Psql, [string]$Database, [securestring]$AdminPassword, [string]$Sql,
-    [ValidateSet('postgres','minhduc_uat_owner','minhduc_uat_app')][string]$Role = 'postgres', [switch]$ReadState) {
+    [ValidateSet('postgres','minhduc_uat_owner','minhduc_uat_app')][string]$Role = 'postgres', [switch]$ReadState,
+    [int]$PreflightMajor = 0) {
     $spec = [Diagnostics.ProcessStartInfo]::new($Psql)
     $spec.UseShellExecute = $false
     $spec.RedirectStandardInput = $true
@@ -17,6 +18,12 @@ function Invoke-UatPostgres([string]$Psql, [string]$Database, [securestring]$Adm
         '-p', '55445', '-U', $Role, '-d', $Database, '-f', '-') { $spec.ArgumentList.Add($arg) }
     # Suppress native query/diagnostic output, which can contain connection or SQL details.
     $spec.Environment['PGCONNECT_TIMEOUT'] = '5'
+    if ($PreflightMajor) {
+        # Read catalogs only. PG17+ can run a LOGIN trigger before the first
+        # SQL statement: suppress it for this inspection connection only.
+        $spec.Environment['PGOPTIONS'] = '-c search_path=pg_catalog -c default_transaction_read_only=on'
+        if ($PreflightMajor -ge 17) { $spec.Environment['PGOPTIONS'] += ' -c event_triggers=off' }
+    }
     $spec.Environment['PGPASSWORD'] = [Net.NetworkCredential]::new('', $AdminPassword).Password
     try {
         $proc = [Diagnostics.Process]::Start($spec)
@@ -40,7 +47,7 @@ function Invoke-UatPostgres([string]$Psql, [string]$Database, [securestring]$Adm
             }
         } catch {
             if (!$proc.HasExited) { $proc.Kill($true); $null = $proc.WaitForExit(3000) }
-            throw 'Không chuẩn bị được DB UAT. Kiểm tra cổng 55445, thư mục cụm, SCRAM và quyền bootstrap; không thử trên cụm đang dùng.'
+            throw 'Không chuẩn bị được DB UAT. Kiểm tra cổng 55445, thư mục cụm, SCRAM, quyền bootstrap và DB mặc định sạch; không thử trên cụm đang dùng.'
         }
     } finally { $proc.Dispose() }
 }
@@ -54,7 +61,10 @@ function Initialize-UatDatabase([string]$PgBin, [string]$ClusterDir, [securestri
     }
     $psql = Join-Path $PgBin $(if ($IsWindows) { 'psql.exe' } else { 'psql' })
     Assert-PlainPath $psql
-    Assert-PlainPath (Join-Path $ClusterDir 'PG_VERSION')
+    $versionFile = Join-Path $ClusterDir 'PG_VERSION'
+    Assert-PlainPath $versionFile
+    $major = [int][IO.File]::ReadAllText($versionFile).Trim()
+    if ($major -lt 14) { throw 'Cần PostgreSQL 14 trở lên cho UAT.' }
     $dir = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($ClusterDir)).Replace('\','/')
     $directoryHex = [Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes($dir))
     $pathCheck = "rtrim(replace(current_setting('data_directory'), chr(92), '/'), '/') = convert_from(decode('$directoryHex', 'hex'), 'UTF8')"
@@ -68,6 +78,7 @@ function Initialize-UatDatabase([string]$PgBin, [string]$ClusterDir, [securestri
     # Turn off built-in statement logging before creating the two passwords.
     # The dedicated cluster must not use external audit extensions.
     $quiet = @'
+SET search_path = pg_catalog;
 SET log_statement = 'none';
 SET log_min_duration_statement = -1;
 SET log_min_duration_sample = -1;
@@ -81,11 +92,16 @@ SET statement_timeout = '8s';
 DO `$gate`$
 BEGIN
     IF NOT ($pathCheck) OR current_setting('port') <> '55445'
+       OR current_setting('server_version_num')::int / 10000 <> $major
        OR current_setting('listen_addresses') <> '127.0.0.1'
        OR inet_server_addr() <> inet '127.0.0.1'
        OR current_user <> 'postgres' OR pg_is_in_recovery()
        OR current_setting('shared_preload_libraries') <> ''
        OR EXISTS (SELECT FROM pg_database WHERE datname NOT IN ('postgres','template0','template1','minhduc_uat'))
+       OR NOT EXISTS (SELECT FROM pg_database WHERE datname='template0' AND datistemplate AND NOT datallowconn)
+       OR NOT EXISTS (SELECT FROM pg_database WHERE datname='template1' AND datistemplate AND datallowconn)
+       OR EXISTS (SELECT FROM pg_database WHERE datname IN ('postgres','template0','template1')
+                  AND datdba <> 'postgres'::regrole)
        OR EXISTS (SELECT FROM pg_roles WHERE rolname NOT IN ('postgres','minhduc_uat_owner','minhduc_uat_app') AND rolname !~ '^pg_')
        OR (SELECT count(*) FROM pg_roles WHERE rolname IN ('minhduc_uat_owner','minhduc_uat_app')) NOT IN (0,2)
        OR EXISTS (
@@ -100,6 +116,25 @@ BEGIN
        OR EXISTS (SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL OR auth_method NOT IN ('scram-sha-256','reject'))
        OR NOT EXISTS (SELECT FROM pg_hba_file_rules WHERE auth_method='scram-sha-256' AND type='host' AND address='127.0.0.1' AND netmask='255.255.255.255')
     THEN RAISE EXCEPTION 'Invalid UAT cluster'; END IF;
+    -- PostgreSQL catalogs are local to the connected DB. Inspect the stock
+    -- maintenance DB and template separately, never the legitimate UAT data.
+    IF current_database() IN ('postgres','template1') AND (
+        EXISTS (SELECT FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','pg_toast','information_schema','public'))
+        -- FirstNormalObjectId is 16384 on supported PostgreSQL versions.
+        -- Also reject user objects inside built-in namespaces (e.g. a
+        -- pg_catalog function may have no dependency on its pinned schema).
+        OR EXISTS (SELECT FROM pg_class WHERE oid >= 16384 OR relnamespace='public'::regnamespace)
+        OR EXISTS (SELECT FROM pg_proc WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_type WHERE oid >= 16384)
+        -- Includes standalone functions, types, operators and other public objects.
+        OR EXISTS (SELECT FROM pg_depend WHERE refclassid='pg_namespace'::regclass AND refobjid='public'::regnamespace)
+        OR EXISTS (SELECT FROM pg_event_trigger)
+        OR EXISTS (SELECT FROM pg_largeobject_metadata)
+        OR EXISTS (SELECT FROM pg_foreign_data_wrapper)
+        OR EXISTS (SELECT FROM pg_publication)
+        OR EXISTS (SELECT FROM pg_subscription WHERE subdbid=(SELECT oid FROM pg_database WHERE datname=current_database()))
+        OR EXISTS (SELECT FROM pg_default_acl)
+    ) THEN RAISE EXCEPTION 'Default UAT database is not clean'; END IF;
 END `$gate`$;
 "@
     $clusterIdentity = "encode(sha256(convert_to('KE1-UAT:'||(pg_control_system()).system_identifier::text,'UTF8')),'hex')"
@@ -110,7 +145,9 @@ SELECT CASE
     ELSE 'roles-new'
 END || ':' || $clusterIdentity;
 "@
-    $selected = Invoke-UatPostgres $psql 'postgres' $AdminPassword "$quiet`n$guard`n$stateQuery" -ReadState
+    # Check both connectable default databases before *any* provisioning,
+    # including retry and credential recovery. Never enable template0.
+    $selected = Invoke-UatPostgres $psql 'postgres' $AdminPassword "$quiet`n$guard`n$stateQuery" -ReadState -PreflightMajor $major
     $state, $identity = $selected.Split(':',2)
     if ($ExpectedIdentity -and $ExpectedIdentity -cne $identity) {
         throw 'Cụm PostgreSQL không khớp dấu cài đặt UAT; không thay đổi dữ liệu.'
@@ -121,6 +158,7 @@ BEGIN
     IF $clusterIdentity <> '$identity' THEN RAISE EXCEPTION 'UAT cluster changed'; END IF;
 END `$binding`$;
 "@
+    Invoke-UatPostgres $psql 'template1' $AdminPassword "$quiet`n$guard`n$checkIdentity" -PreflightMajor $major
     if ($RequireExisting -and $state -ne 'database-existing') {
         throw 'Cấu hình UAT hiện có không khớp với cụm/CSDL đích; không tạo DB thay thế.'
     }

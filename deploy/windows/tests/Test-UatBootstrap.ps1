@@ -106,6 +106,86 @@ try {
     Assert-Uat $rejected 'cluster with existing DB rejected'
     Invoke-UatPostgres $psql 'postgres' $dba 'DROP DATABASE unrelated_synthetic;'
 
+    # Names and extensions alone cannot distinguish initdb from an unrelated
+    # application using postgres or template1. Exercise the actual bootstrap.
+    $noUat = @'
+DO $verify$
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname IN ('minhduc_uat_owner','minhduc_uat_app'))
+       OR EXISTS (SELECT FROM pg_database WHERE datname='minhduc_uat')
+    THEN RAISE EXCEPTION 'Provisioning changed the cluster'; END IF;
+END $verify$;
+'@
+    foreach ($db in 'postgres','template1') {
+        Invoke-UatPostgres $psql $db $dba @'
+CREATE TABLE public.ke1_default_fixture (marker text NOT NULL);
+INSERT INTO public.ke1_default_fixture VALUES ('SYNTHETIC-ONLY');
+'@
+        try {
+            $rejected = $false
+            try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app } catch { $rejected = $true }
+            Assert-Uat $rejected "refuses existing table in default DB $db"
+            Invoke-UatPostgres $psql $db $dba $noUat
+            Invoke-UatPostgres $psql $db $dba @'
+DO $verify$
+BEGIN
+    IF (SELECT count(*) FROM public.ke1_default_fixture) <> 1 OR NOT EXISTS (
+        SELECT FROM public.ke1_default_fixture WHERE marker='SYNTHETIC-ONLY')
+    THEN RAISE EXCEPTION 'Changed synthetic source'; END IF;
+END $verify$;
+'@
+            Assert-Uat $true "preserves row in $db and creates neither UAT role nor database"
+        } finally { Invoke-UatPostgres $psql $db $dba 'DROP TABLE public.ke1_default_fixture;' }
+    }
+    $objects = @(
+        @{ Kind='empty custom schema'; Create='CREATE SCHEMA ke1_foreign;'; Remove='DROP SCHEMA ke1_foreign;' },
+        @{ Kind='function'; Create="CREATE FUNCTION public.ke1_foreign() RETURNS int LANGUAGE sql AS 'SELECT 1';"; Remove='DROP FUNCTION public.ke1_foreign();' },
+        @{ Kind='type'; Create="CREATE TYPE public.ke1_foreign AS ENUM ('SYNTHETIC');"; Remove='DROP TYPE public.ke1_foreign;' },
+        @{ Kind='relation in information_schema'; Create='CREATE TABLE information_schema.ke1_foreign (i int);'; Remove='DROP TABLE information_schema.ke1_foreign;' },
+        @{ Kind='function in pg_catalog'; Create="CREATE FUNCTION pg_catalog.ke1_foreign() RETURNS int LANGUAGE sql AS 'SELECT 1';"; Remove='DROP FUNCTION pg_catalog.ke1_foreign();' },
+        @{ Kind='type in pg_catalog'; Create="CREATE TYPE pg_catalog.ke1_foreign AS ENUM ('SYNTHETIC');"; Remove='DROP TYPE pg_catalog.ke1_foreign;' },
+        @{ Kind='large object'; Create='SELECT lo_create(42);'; Remove='SELECT lo_unlink(42);' },
+        @{ Kind='connectable template0'; Create='ALTER DATABASE template0 ALLOW_CONNECTIONS TRUE;'; Remove='ALTER DATABASE template0 ALLOW_CONNECTIONS FALSE;' }
+    )
+    foreach ($fixture in $objects) {
+        Invoke-UatPostgres $psql 'postgres' $dba $fixture.Create
+        try {
+            $rejected = $false
+            try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app } catch { $rejected = $true }
+            Invoke-UatPostgres $psql 'postgres' $dba $noUat
+            Assert-Uat $rejected "refuses $($fixture.Kind) before provisioning"
+        } finally { Invoke-UatPostgres $psql 'postgres' $dba $fixture.Remove }
+    }
+
+    $pgMajor = [int][IO.File]::ReadAllText((Join-Path $cluster 'PG_VERSION')).Trim()
+    if ($pgMajor -ge 17) {
+        Invoke-UatPostgres $psql 'template1' $dba @'
+CREATE TABLE public.ke1_login_seen (marker int);
+CREATE FUNCTION public.ke1_on_login() RETURNS event_trigger LANGUAGE plpgsql AS
+$$ BEGIN INSERT INTO public.ke1_login_seen VALUES (1); END; $$;
+CREATE EVENT TRIGGER ke1_login ON login EXECUTE FUNCTION public.ke1_on_login();
+'@
+        try {
+            $rejected = $false
+            try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app } catch { $rejected = $true }
+            Invoke-UatPostgres $psql 'postgres' $dba $noUat
+            Invoke-UatPostgres $psql 'template1' $dba -PreflightMajor $pgMajor -Sql @'
+DO $verify$
+BEGIN
+    IF EXISTS (SELECT FROM public.ke1_login_seen)
+    THEN RAISE EXCEPTION 'Unexpected login trigger write'; END IF;
+END $verify$;
+'@
+            Assert-Uat $rejected 'refuses a default DB with LOGIN trigger without executing the trigger'
+        } finally {
+            Invoke-UatPostgres $psql 'template1' $dba @'
+DROP EVENT TRIGGER ke1_login;
+DROP FUNCTION public.ke1_on_login();
+DROP TABLE public.ke1_login_seen;
+'@
+        }
+    }
+
     Initialize-UatDatabase $PgBin $cluster $dba $owner $app
     Invoke-UatPostgres $psql 'minhduc_uat' $dba @'
 DO $guard$
@@ -143,6 +223,17 @@ END $same$;
 '@
     Invoke-UatPostgres $psql 'minhduc_uat' $dba $same
     Assert-Uat $true 'retry keeps existing data, DB and exact roles'
+    Invoke-UatPostgres $psql 'template1' $dba 'CREATE SCHEMA ke1_foreign;'
+    try {
+        $replacement = ConvertTo-SecureString (New-RandomHex) -AsPlainText -Force
+        try {
+            $rejected = $false
+            try { Initialize-UatDatabase $PgBin $cluster $dba $owner $replacement -RecoverOrphanedApp -ExpectedIdentity $identity } catch { $rejected = $true }
+            Invoke-UatPostgres $psql 'minhduc_uat' $app 'SELECT 1;' -Role 'minhduc_uat_app'
+            Invoke-UatPostgres $psql 'minhduc_uat' $dba $same
+            Assert-Uat $rejected 'dirty default DB also blocks recovery before app password changes'
+        } finally { $replacement.Dispose() }
+    } finally { Invoke-UatPostgres $psql 'template1' $dba 'DROP SCHEMA ke1_foreign;' }
     Assert-Uat ($identity -cmatch '\A[0-9a-f]{64}\z') 'generated cluster identity'
     $rejected = $false
     try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app -RequireExisting -ExpectedIdentity (New-RandomHex).ToLowerInvariant() } catch { $rejected = $true }

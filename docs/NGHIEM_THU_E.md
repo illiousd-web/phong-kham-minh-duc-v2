@@ -206,6 +206,48 @@ cũ, còn 3 XA và 0 GẦN. Không còn đề nghị đó trong danh sách chờ
 **Đạt/không đạt:** Đạt khi chỉ xác nhận chủ động mới đổi tồn đúng một lần;
 không đạt nếu Enter tự duyệt, mất lịch sử, sai người hoặc hai vai thấy số dư khác nhau.
 
+## Diễn tập đầy đủ KN2 → KE1 → KN2
+
+Đây là **một đường riêng**, không nâng cấp tại chỗ và không khởi tạo lại
+dữ liệu ở mỗi chặng. Dùng ba VM Win11 cách ly: KN2 ban đầu (**G**), KE1
+(**A**) và KN2 dự phòng (**B**). Cả ba dùng schema **030**, mỗi máy có
+cụm PostgreSQL mới, cặp mật khẩu owner/app, thư mục cài, CA/TLS và kho
+K10 riêng. Chỉ chia sẻ đúng hai khóa UAT để K10 xác thực dữ liệu. Giữ lại
+gói Server và Workstation đã kiểm SHA-256 của từng bản. **Không suy ra
+cùng binary từ số phiên bản:** hai bản có thể cùng ghi 0.17.0.
+
+1. **KN2 ban đầu trên G:** dùng gói KN2 tại commit `85fa275` nêu dưới,
+   chuẩn bị như bước 2 và 4 phần quay lại nhưng dùng cổng DB **55447**.
+   Đây là **máy nguồn duy nhất** cần `migrate` thủ công và `bootstrap-admin`
+   khi dựng từ trống. Kiểm đúng dịch vụ, TLS, health 030, đăng nhập, tạo
+   lễ tân và hồ sơ GIẢ thứ nhất. Lưu ID/mã để đối chiếu. Dừng mọi ghi và
+   dịch vụ, tạo và xác thực bản sao cuối theo bước 1 bên dưới **bằng KN2**.
+2. **KN2 → KE1:** trên A chạy `Install-Server.ps1 -Uat` theo bước 1–2
+   [hướng dẫn UAT](TRIEN_KHAI.md#ke1-nghiệm-thu-windows-11-cô-lập),
+   chọn đúng khóa toàn vẹn của G. Đích `minhduc_uat` tại cổng **55445**
+   phải trống. **Không migrate, không bootstrap-admin.** Dịch vụ vẫn dừng.
+   Theo bước 3 dưới, chuyển ngoại tuyến bản sao từ G sang kho nhận riêng
+   của A, dùng **binary KE1** và owner A cho K10. Đối soát trước đăng nhập.
+   Nếu lỗi thì giữ G nguyên, không ép ghi đè hoặc bật A. Nếu đạt, đóng
+   phiên bảo trì, dùng app A để kiểm `runtime-readiness`, chuẩn bị TLS,
+   dịch vụ và máy trạm theo bước 4–5 hướng dẫn UAT; chạy cả hai checker
+   với `-Uat`. Đọc lại hồ sơ thứ nhất, tạo hồ sơ GIẢ thứ hai **chỉ tại A**.
+3. **KE1 → KN2:** chốt bản sao **mới của A** sau khi tạo hồ sơ thứ hai,
+   theo đủ quy trình A → B dưới đây. Dùng lại đúng ZIP KN2 ban đầu
+   trên B, không tái sử dụng DB G. Xác nhận băm binary B khớp G và
+   **cả hai** hồ sơ khớp ID/mã/tên. Nếu chỉ thấy hồ sơ ban đầu, đánh trượt,
+   không chuyển máy. Không bật lại G thay B vì sẽ mất thay đổi tại A.
+
+**Bằng chứng ở mỗi lần chuyển:** ghi trạng thái dịch vụ, phiên bản/schema,
+kết quả đăng nhập và đối chiếu nghiệp vụ. Trước và sau chuyển, đối chiếu
+tại chỗ SHA-256 của chương trình, `service.env`, cây TLS và toàn bộ tệp
+kho nguồn đã chốt. Không đưa khóa, cấu hình, giá trị băm bí mật hay dữ
+liệu vào biên bản; chỉ ghi khớp/không khớp. Hai nguồn G và A phải còn
+nguyên. Đối chiếu từng bảng nghiệp vụ, sổ/audit và bộ đếm **trước khi
+đăng nhập** vào đích: chỉ phiên bị bỏ và dấu ràng buộc cấp lại theo cụm.
+Sai khác bất kỳ mục nào thì dừng ở nguồn gần nhất còn đúng, không ghi
+song song hoặc quay lui qua những thay đổi chưa được bảo toàn.
+
 ## Quay lại gói KN2 khi thử KE1
 
 **Không thay riêng `api.exe`.** KN2 tại
@@ -290,18 +332,27 @@ GIẢ đã chốt. Không nối hai VM vào mạng vận hành, không cho ghi h
    bản sao cuối của B và đối soát trước khi quyết định, không âm thầm quay
    về dữ liệu cũ của A. Không coi việc chạy được KN2 là KE1 đạt nghiệm thu.
 
-**Bằng chứng tự động:** [diễn tập Linux](../deploy/windows/tests/test_kn2_rollback.py)
-dùng hai binary, hai cụm PostgreSQL riêng và CA thử. Chạy trên runner trống,
-cổng 55445/55446 chưa dùng, Python 3.10+:
+**Bằng chứng tự động:** [diễn tập qua ZIP Server](../deploy/windows/tests/test_kn2_rollback.py)
+dùng đúng ZIP KN2 của commit nêu trên và ZIP KE1 của head đang kiểm, kèm
+`.zip.sha256` do `Build-Packages.ps1` tạo. Chỉ dùng gói từ hai checkout
+đã kiểm; file băm cạnh ZIP không thay xác thực nguồn. Chạy trên runner
+sạch, ngoài mọi cụm đang sử dụng, cổng 55445–55447 còn trống, Python
+3.10+, PowerShell 7.4+ và PostgreSQL:
 
 ```sh
-python3 deploy/windows/tests/test_kn2_rollback.py --ke1 '<API_KE1>' --kn2 '<API_85fa275>' --pg-bin '<PG_BIN>'
+python deploy/windows/tests/test_kn2_rollback.py --ke1-package '<ZIP_SERVER_KE1>' --kn2-package '<ZIP_SERVER_KN2>' --pg-bin '<PG_BIN>'
 ```
 
-Kiểm cả lỗi sai khóa, đối chiếu băm từng bảng nghiệp vụ và trạng thái bộ đếm,
-phiên không phục hồi, dấu mới đúng cụm, HTTPS và đăng nhập đọc lại hồ sơ GIẢ.
-Bài thử không cài dịch vụ Windows và không thay phần kiểm ZIP, SCM, NTFS,
-tường lửa, CA, WinUI và quyết định chuyển máy ở trên.
+Mỗi chặng giải nén riêng, chạy `Read-Package`, `Install-Payload` của chính
+gói, kiểm từng binary đã cài, nạp năm biến từ `service.env` thử và chạy
+console HTTPS. Bước KE1 dùng hàm tạo DB và cấu hình của bộ cài, kiểm
+bằng chứng kết nối dịch vụ. Hai lần chuyển đều kiểm cả lỗi sai khóa,
+bản sao K10 đã chuyển, quyền app, băm từng bảng/bộ đếm, phiên và dấu
+cụm. Sau chuyển, kiểm lại chương trình, TLS, cấu hình, kho và dữ liệu
+nguồn, đúng binary KN2 và đọc được cả hai hồ sơ. Job Windows chạy EXE
+Windows; bản dựng Linux chỉ là fixture CLI cùng quy trình đóng gói.
+**Chưa thay thế nghiệm thu Win11 thật** cho SCM, ACL dịch vụ, tường lửa,
+kho CA Windows, Workstation/WinUI và chuyển VM thủ công.
 
 ## Biên bản và điều kiện kết thúc
 
