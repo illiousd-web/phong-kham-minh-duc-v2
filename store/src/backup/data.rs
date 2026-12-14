@@ -81,6 +81,14 @@ const TABLES: &[Table] = &[
         "visits",
         "!id:int8 patient_id:int8 registered_at:timestamptz *service_date:date status:text queue_number:int8 version:int8 doctor_id:int8 completed_before_k13:bool",
     ),
+    Table(
+        "appointments",
+        "!id:int8 patient_id:int8 visit_id:int8 scheduled_at:timestamptz reason:text preparation:text status:text version:int8 created_by:int8 created_at:timestamptz updated_by:int8 updated_at:timestamptz",
+    ),
+    Table(
+        "appointment_events",
+        "appointment_id:int8 version:int8 actor_id:int8 occurred_at:timestamptz action:text old_scheduled_at:timestamptz new_scheduled_at:timestamptz old_status:text new_status:text cancel_reason:text",
+    ),
     Table("queue_counters", "service_date:date last_number:int8"),
     Table(
         "request_receipts",

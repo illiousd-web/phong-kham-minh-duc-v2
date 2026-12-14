@@ -37,3 +37,7 @@ Dùng cơ chế xem trước/cấp bản K21 qua `printing/preview` và `printin
 - Có cần quy định giờ mặc định hoặc giờ làm việc, danh sách phòng/bác sĩ và kiểm trùng tài nguyên? K22 chưa xem chúng là ràng buộc.
 - Có cho hủy sau khi đã ghi nhận đến không? K22 không cho; ba trạng thái cuối không được mở lại.
 - Chưa nghiệm thu máy in hoặc Windows 11 vận hành thật; thay đổi chỉ được thử bằng dữ liệu giả.
+
+## Sao lưu và phục hồi
+
+Danh mục sao lưu K10 biết hai bảng lịch và lịch sử. Sao lưu/khôi phục cả lịch, mốc hẹn cũ, sự kiện hủy, bộ đếm ID và chứng từ in đã cấp; đối chiếu bằng PostgreSQL dùng dữ liệu giả. Bản sao schema 24 vẫn phục hồi bằng phiên bản máy chủ tương ứng trước khi nâng cấp thủ công lên 25; không ép dùng khác phiên bản.
