@@ -1,6 +1,6 @@
 #requires -Version 7.4
 # Read-only: no SQL from a shell and no access to config secrets; optional server CLI uses only schema-version.
-# The existing K1 health handler performs store::version (SELECT-only) on the configured DB.
+# Health performs a read-only schema readiness check on the configured DB; it never migrates.
 [CmdletBinding()]
 param(
     [string]$Mode,
