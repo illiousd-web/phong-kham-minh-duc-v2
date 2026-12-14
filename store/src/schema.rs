@@ -193,14 +193,24 @@ pub async fn open_runtime_database(url: &str) -> Result<Client, StartupError> {
 /// startup's stronger table locks. The write-side migration gate excludes a
 /// migration during the probe; the structural checks share a repeatable snapshot.
 pub async fn check_readiness(url: &str) -> Result<i32, StartupError> {
-    probe(url, false).await
+    probe(url, false, None).await.map(|_| LATEST)
 }
 
 pub async fn check_runtime_readiness(url: &str) -> Result<i32, StartupError> {
-    probe(url, true).await
+    probe(url, true, None).await.map(|_| LATEST)
 }
 
-async fn probe(url: &str, runtime: bool) -> Result<i32, StartupError> {
+pub(crate) async fn runtime_proof(url: &str, nonce: &[u8]) -> Result<[u8; 32], StartupError> {
+    probe(url, true, Some(nonce))
+        .await?
+        .ok_or(StartupError::Integrity)
+}
+
+async fn probe(
+    url: &str,
+    runtime: bool,
+    nonce: Option<&[u8]>,
+) -> Result<Option<[u8; 32]>, StartupError> {
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut c = connect(url).await.map_err(StartupError::Connection)?;
         let tx = c
@@ -229,15 +239,20 @@ async fn probe(url: &str, runtime: bool) -> Result<i32, StartupError> {
                     .await
                     .map_err(|_| StartupError::RuntimeRole)?;
             }
-            Ok(())
+            match nonce {
+                Some(nonce) => crate::integrity::deployment::proof(&tx, url, nonce)
+                    .await
+                    .map(Some),
+                None => Ok(None),
+            }
         }
         .await;
         // Release the transaction-scoped lease before responding, including
         // 503 responses. Do not rely on asynchronous connection teardown.
         let rolled_back = tx.rollback().await.map_err(|_| StartupError::Inspection);
-        checked?;
+        let proof = checked?;
         rolled_back?;
-        Ok(LATEST)
+        Ok(proof)
     })
     .await
     .map_err(|_| StartupError::Timeout)?

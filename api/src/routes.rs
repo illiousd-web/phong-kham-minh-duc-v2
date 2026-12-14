@@ -11,6 +11,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use store::auth::{self, Error, Permission, Result, Session, User};
+use store::integrity::deployment::RuntimeLease;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Endpoint {
@@ -505,6 +506,7 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
                       uri: Uri,
                       headers: HeaderMap,
                       ticket: Option<axum::Extension<auth::CommitTicket>>,
+                      lease: Option<axum::Extension<RuntimeLease>>,
                       body: std::result::Result<
                     Bytes,
                     axum::extract::rejection::BytesRejection,
@@ -539,7 +541,19 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
                         Err(e) => return e.into_response(),
                     };
                     if op == Health && op.access() == Access::Public {
-                        return health(state, expires).await;
+                        let challenges = headers.get_all("x-minhduc-runtime-challenge");
+                        let mut values = challenges.iter();
+                        let challenge = match (values.next(), values.next()) {
+                            (None, None) => None,
+                            (Some(v), None) => Some(v.to_str().unwrap_or_default()),
+                            _ => Some(""),
+                        };
+                        let mut response =
+                            health(state, expires, challenge, lease.map(|l| l.0)).await;
+                        response
+                            .headers_mut()
+                            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        return response;
                     }
                     let mut response =
                         match dispatch(&state.0, op, uri, headers, body, ticket).await {

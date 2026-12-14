@@ -30,7 +30,7 @@ try {
         $null = [IO.Directory]::CreateDirectory($app)
         $scripts = @("Install-$component.ps1","Uninstall-$component.ps1",'Package.Common.ps1','Test-Deployment.ps1')
         if ($component -eq 'Server') {
-            $scripts += 'Server.Common.ps1','Protect-ServerConfig.ps1','service.env.example'
+            $scripts += 'Server.Common.ps1','Protect-ServerConfig.ps1','service.env.example','Uat.Common.ps1'
             [IO.File]::Copy($ServerExe, (Join-Path $app 'api.exe'))
             $fontLicense = Join-Path $PSScriptRoot '../../api/assets/FONT-LICENSE.txt'
             Assert-PlainPath $fontLicense

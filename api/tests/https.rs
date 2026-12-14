@@ -252,6 +252,16 @@ fn health(
     name: &str,
     version: &'static SupportedProtocolVersion,
 ) -> serde_json::Value {
+    challenged_health(f, addr, name, version, "")
+}
+
+fn challenged_health(
+    f: &Fixture,
+    addr: SocketAddr,
+    name: &str,
+    version: &'static SupportedProtocolVersion,
+    header: &str,
+) -> serde_json::Value {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from(fs::read(f.ca.join("ca.cer")).unwrap()))
@@ -273,7 +283,7 @@ fn health(
     let mut stream = StreamOwned::new(conn, tcp);
     stream
         .write_all(
-            b"GET /api/v2/health HTTP/1.1\r\nHost: clinic.internal\r\nConnection: close\r\n\r\n",
+            format!("GET /api/v2/health HTTP/1.1\r\nHost: clinic.internal\r\n{header}Connection: close\r\n\r\n").as_bytes(),
         )
         .unwrap();
     let mut response = String::new();
@@ -306,6 +316,28 @@ async fn verified_tls_versions_dns_ip_and_renewal_warning() {
         assert_eq!(json["tls"]["days_remaining"], 90);
         assert!(json["tls"]["warning"].is_null());
     }
+    // Exercise the actual TLS listener and CLI, not just an in-process router.
+    let challenge: serde_json::Value = serde_json::from_str(&success(
+        api()
+            .args(["runtime-readiness", "--challenge"])
+            .env("V2_DATABASE_URL", &url)
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    let verified = challenged_health(
+        &f,
+        addr,
+        "clinic.internal",
+        &rustls::version::TLS13,
+        &format!(
+            "X-MinhDuc-Runtime-Challenge: {}\r\n",
+            challenge["challenge"].as_str().unwrap()
+        ),
+    );
+    assert!(verified["runtime_proof"].is_string());
+    assert_eq!(verified["runtime_proof"], challenge["expected"]);
+
     // The Linux test client must actually send a legacy ClientHello. Only a
     // fatal alert received FROM the server counts as rejection.
     #[cfg(target_os = "linux")]

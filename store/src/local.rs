@@ -30,12 +30,23 @@ pub(super) fn config(input: &str) -> Result<Config, &'static str> {
         .map_err(|_| "Cấu hình PostgreSQL không hợp lệ. Kiểm tra URL, host, hostaddr và sslmode")?;
     if !matches!(
         cfg.get_dbname(),
-        Some("minhduc_v2" | "v2_store_test" | "v2_api_test")
+        Some("minhduc_v2" | "v2_store_test" | "v2_api_test" | "minhduc_uat")
     ) {
         return Err("Cần CSDL riêng cho V2");
     }
     let hosts = cfg.get_hosts();
     let addresses = cfg.get_hostaddrs();
+    if cfg.get_dbname() == Some("minhduc_uat")
+        && (!matches!(hosts, [Host::Tcp(host)] if host == "127.0.0.1")
+            || cfg.get_ports() != [55445]
+            || !(addresses.is_empty() || addresses == [IpAddr::V4(Ipv4Addr::LOCALHOST)])
+            || !matches!(
+                cfg.get_user(),
+                Some("minhduc_uat_app" | "minhduc_uat_owner")
+            ))
+    {
+        return Err("CSDL UAT cần cổng loopback 55445 và vai owner/app riêng");
+    }
     if (hosts.is_empty() && addresses.is_empty())
         || addresses.iter().any(|ip| !ip.is_loopback())
         || (!hosts.is_empty() && !addresses.is_empty() && hosts.len() != addresses.len())
@@ -99,6 +110,22 @@ mod tests {
             "postgresql:///minhduc_v2?host=%2Ftmp",
         ] {
             assert!(matches!(config(url).unwrap().get_hosts(), [Host::Unix(_)]));
+        }
+    }
+
+    #[test]
+    fn uat_has_an_explicit_database_boundary() {
+        for user in ["minhduc_uat_app", "minhduc_uat_owner"] {
+            assert!(config(&format!("postgresql://{user}@127.0.0.1:55445/minhduc_uat")).is_ok());
+        }
+        for url in [
+            "postgresql://postgres@127.0.0.1:55445/minhduc_uat",
+            "postgresql://minhduc_uat_app@127.0.0.1/minhduc_uat",
+            "postgresql://minhduc_uat_app@localhost:55445/minhduc_uat",
+            "postgresql://minhduc_uat_app@127.0.0.1:55445/minhduc_uat?hostaddr=127.0.0.2",
+            "host=127.0.0.1,127.0.0.1 port=55445,5432 user=minhduc_uat_app dbname=minhduc_uat",
+        ] {
+            assert!(config(url).is_err());
         }
     }
 

@@ -50,12 +50,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
         return Ok(());
     }
-    if matches!(args.as_slice(), [command] if command == "schema-version" || command == "verify-integrity")
+    if args.as_slice() == ["runtime-readiness", "--challenge"] {
+        let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
+        let (challenge, expected) = store::integrity::deployment::challenge(&url).await?;
+        println!(
+            "{}",
+            serde_json::json!({"schema":store::LATEST, "challenge":challenge, "expected":expected})
+        );
+        return Ok(());
+    }
+    if matches!(args.as_slice(), [command] if matches!(command.as_str(), "schema-version" | "verify-integrity" | "runtime-readiness"))
     {
         let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
-        let schema = store::check_readiness(&url)
-            .await
-            .map_err(|err| err.to_string())?;
+        let schema = if args[0] == "runtime-readiness" {
+            store::check_runtime_readiness(&url).await
+        } else {
+            store::check_readiness(&url).await
+        }
+        .map_err(|err| err.to_string())?;
         println!("{}", serde_json::json!({"schema":schema}));
         return Ok(());
     }
@@ -71,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ) {
         return backup_cli(&args).await;
     }
-    const USAGE: &str = "Dùng backup, backup-init, backup-verify, restore, import-icd, import-drugs, import-dvhc, import-ethnic, import-occupation, import-tt23, import-qd1227, import-lab, import-imaging, tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
+    const USAGE: &str = "Dùng backup, backup-init, backup-verify, restore, import-icd, import-drugs, import-dvhc, import-ethnic, import-occupation, import-tt23, import-qd1227, import-lab, import-imaging, tls-ca, tls-csr, tls-sign, tls-issue, bootstrap-admin, migrate, runtime-readiness hoặc chạy máy chủ. Xem docs/HTTPS_NOI_BO.md";
     let command = match args.first().map(String::as_str) {
         Some("tls-ca") if args.len() == 2 => return Ok(tls::issue::ca(args[1].as_ref())?),
         Some("tls-csr") if args.len() >= 3 => {
@@ -212,8 +224,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // Retain a dedicated PG session for the entire service lifetime,
             // including when the HTTP listener is idle. Never serve without it.
             let expires = tls.as_ref().map(|tls| tls.expires);
+            let client = store::integrity::deployment::RuntimeLease::new(client);
             let api = match expires {
-                Some(expires) => api::https_router(url.clone(), expires),
+                Some(expires) => {
+                    api::https_router(url.clone(), expires).layer(axum::Extension(client.clone()))
+                }
                 None => api::router(url.clone()),
             };
             let (api, integrity) = api::IntegrityGate::protect(api, expires);

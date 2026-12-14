@@ -209,3 +209,89 @@ async fn identical_oids_on_independent_clusters_require_k10_rebinding() {
     ));
     owner.close().await;
 }
+
+// KE1: two individually healthy deployments with the same database name,
+// roles, key, schema and OIDs. A proof from one must not attest the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ke1_read_only_challenge_requires_listener_lease_and_config_to_agree() {
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use serde_json::Value;
+    use store::integrity::deployment::RuntimeLease;
+    use tower::ServiceExt;
+
+    let synthetic = key();
+    let first = Cluster::start(&synthetic);
+    let second = Cluster::start(&synthetic);
+    let (a, url, _) = first.prepare().await;
+    let (b, other, _) = second.prepare().await;
+    a.close().await;
+    b.close().await;
+    let fresh = || {
+        let out = first
+            .cli
+            .command()
+            .env("V2_DATABASE_URL", &url)
+            .args(["runtime-readiness", "--challenge"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(data["schema"], store::LATEST);
+        assert_eq!(data["challenge"].as_str().unwrap().len(), 128);
+        assert_eq!(data["expected"].as_str().unwrap().len(), 64);
+        data
+    };
+    let challenge = fresh();
+    let next = fresh();
+    assert_ne!(challenge["challenge"], next["challenge"]);
+    assert_ne!(challenge["expected"], next["expected"]);
+    let live = RuntimeLease::new(store::open_runtime_database(&url).await.unwrap());
+    let other_live = RuntimeLease::new(store::open_runtime_database(&other).await.unwrap());
+    let protected = |url: &str, lease: RuntimeLease| {
+        api::https_router(url.to_owned(), i64::from(i32::MAX)).layer(Extension(lease))
+    };
+    let query = async |router: axum::Router, challenge: Option<&str>, status: StatusCode| {
+        let mut request = Request::get("/api/v2/health");
+        if let Some(challenge) = challenge {
+            request = request.header("X-MinhDuc-Runtime-Challenge", challenge);
+        }
+        let res = router
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status);
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        let raw = to_bytes(res.into_body(), 16384).await.unwrap();
+        let text = std::str::from_utf8(&raw).unwrap();
+        for private in [
+            "postgresql:",
+            "v2_api_test",
+            "127.0.0.1",
+            "system_identifier",
+            "V2_INTEGRITY_KEY",
+        ] {
+            assert!(!text.contains(private));
+        }
+        serde_json::from_slice::<Value>(&raw).unwrap()
+    };
+    let probe = challenge["challenge"].as_str();
+    let ok = query(protected(&url, live.clone()), probe, StatusCode::OK).await;
+    assert_eq!(ok["runtime_proof"], challenge["expected"]);
+    assert_ne!(ok["runtime_proof"], next["expected"]);
+    let plain = query(protected(&other, other_live.clone()), None, StatusCode::OK).await;
+    assert_eq!(plain["migration_version"], store::LATEST);
+    assert!(plain.get("runtime_proof").is_none());
+    for (router, challenge) in [
+        (protected(&other, other_live.clone()), probe), // running on another healthy DB
+        (protected(&url, other_live), probe),           // URL matches, startup lease does not
+        (protected(&url, live), Some("invalid")),       // unauthenticated request
+        (api::https_router(url, i64::from(i32::MAX)), probe), // no listener lease
+    ] {
+        let rejected = query(router, challenge, StatusCode::SERVICE_UNAVAILABLE).await;
+        assert!(rejected.get("runtime_proof").is_none());
+    }
+}

@@ -91,15 +91,38 @@ fn expiry_threshold() {
     assert!(certificate_status(None, 0).is_null());
 }
 
-async fn health(State(url): State<Arc<str>>, expires: Option<i64>) -> Response {
+async fn health(
+    State(url): State<Arc<str>>,
+    expires: Option<i64>,
+    challenge: Option<&str>,
+    lease: Option<store::integrity::deployment::RuntimeLease>,
+) -> Response {
     let tls = certificate_status(expires, time::OffsetDateTime::now_utc().unix_timestamp());
-    match store::check_readiness(&url).await {
-        Ok(version) => Json(json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "database_ok": true,
-            "tls":tls,"migration_version": version
-        }))
-        .into_response(),
+    let readiness = match challenge {
+        Some(request) => {
+            let Some(lease) = lease.filter(|_| expires.is_some()) else {
+                return ApiError::Database(false, tls).into_response();
+            };
+            store::integrity::deployment::answer(&url, &lease, request)
+                .await
+                .map(|proof| (store::LATEST, Some(proof)))
+        }
+        None => store::check_readiness(&url)
+            .await
+            .map(|version| (version, None)),
+    };
+    match readiness {
+        Ok((version, proof)) => {
+            let mut data = json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "database_ok": true,
+                "tls":tls,"migration_version": version
+            });
+            if let Some(proof) = proof {
+                data["runtime_proof"] = json!(proof);
+            }
+            Json(data).into_response()
+        }
         Err(error) => {
             use store::StartupError::*;
             let (code, version) = match error {
