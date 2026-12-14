@@ -62,6 +62,13 @@ fn inspect_set(v: &Value) -> (String, &str) {
 fn inspect(v: &Value) -> String {
     assert_eq!(v["paper"], "A4");
     let (text, _) = inspect_set(v);
+    // The verified opaque hex code may coincidentally contain strings
+    // such as CCCD or a run of digits. Check all other rendered text.
+    let non_code: String = text
+        .lines()
+        .filter(|line| !line.starts_with("Mã bộ: "))
+        .collect::<Vec<_>>()
+        .join("\n");
     for part in [
         "MẪU 03",
         "Họ và tên: Người GIẢ Một",
@@ -80,7 +87,8 @@ fn inspect(v: &Value) -> String {
         assert!(text.contains(part), "Thiếu {part}");
     }
     assert_eq!(
-        text.lines()
+        non_code
+            .lines()
             .filter(|l| l.contains("CCCD"))
             .collect::<Vec<_>>(),
         ["CCCD (ghi tay)"]
@@ -99,7 +107,7 @@ fn inspect(v: &Value) -> String {
         "012345678901",
     ] {
         assert!(
-            !text.contains(forbidden),
+            !non_code.contains(forbidden),
             "Unexpected print data: {forbidden}"
         );
     }
@@ -140,7 +148,7 @@ async fn k26_admitted_member_a4_preview_issue_reprint_frozen_and_audited() {
     a.check(&format!("SELECT count(*)=2 AND count(DISTINCT d.actor_id)=2 AND
         bool_and(d.visit_id={visit} AND a.visit_id=d.visit_id AND d.document_id={member}
          AND d.paper='A4' AND d.actor_id=a.actor_id AND d.snapshot->>'provisional_ksk'='true'
-         AND d.snapshot::text NOT ILIKE '%cccd%' AND a.action=CASE WHEN d.print_number=1 THEN 'print.issue' ELSE 'print.reissue' END)
+         AND (d.snapshot-'form03_set_code')::text NOT ILIKE '%cccd%' AND a.action=CASE WHEN d.print_number=1 THEN 'print.issue' ELSE 'print.reissue' END)
         FROM v2.document_prints d JOIN v2.audit_log a ON a.document_print_id=d.id WHERE d.kind='ksk_form03'")).await;
     a.db.execute(
         "UPDATE v2.visits SET status='cancelled' WHERE id=$1",
