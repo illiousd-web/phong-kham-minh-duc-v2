@@ -24,7 +24,7 @@ fn candidate_codes(bytes: &[u8]) -> HashSet<String> {
         .filter_map(|row| row.get(0).filter(|s| digits(s, 7)).map(str::to_owned))
         .collect()
 }
-pub use input::MAX_BYTES;
+pub use input::{BARE_CR_MESSAGE, MAX_BYTES, bare_cr_line};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,6 +107,13 @@ impl Session<'_> {
         let effective = date(effective_from).ok_or(invalid("effective_from"))?;
         if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
             return Err(invalid("csv"));
+        }
+        // Reject before the replay-by-hash check, even for an earlier import.
+        if matches!(command, "import-lab" | "import-imaging")
+            && let Some(issue) = input::bare_cr_issue(bytes)
+        {
+            return Ok(json!({"added":0,"updated":0,"inactive":0,"errors":1,
+                "issues":[issue],"dry_run":dry_run,"versions":[]}));
         }
         // One local writer at a time, with fresh snapshots after waiting.
         // There is no HTTP write operation for standard catalogs.

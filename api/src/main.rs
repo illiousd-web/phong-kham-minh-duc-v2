@@ -149,6 +149,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     println!("{}", serde_json::to_string(&report)?);
                     return if report.issues.is_empty() {
                         Ok(())
+                    } else if report.issues.iter().any(|issue| issue.code == "bare_cr") {
+                        Err(store::clinic::catalogs::BARE_CR_MESSAGE.into())
                     } else {
                         Err("Tệp CSV không hợp lệ; xem dòng/cột trong báo cáo chạy thử ICD".into())
                     };

@@ -8,8 +8,8 @@ use std::{
     path::Path,
 };
 use store::clinic::catalogs::{
-    IMAGING_CONVERT_HEADER, LAB_CONVERT_HEADER, MAX_BYTES, compact_imaging_sections,
-    validate_imaging_conversion, validate_lab_conversion,
+    BARE_CR_MESSAGE, IMAGING_CONVERT_HEADER, LAB_CONVERT_HEADER, MAX_BYTES, bare_cr_line,
+    compact_imaging_sections, validate_imaging_conversion, validate_lab_conversion,
 };
 
 const HELP: &str = "Dùng: api convert-v1 {icd|lab|imaging} --input <CSV nguồn> --mapping <JSON ánh xạ> (--output <CSV mới> | --validate-only)\nKiểm tệp đã chuyển: api convert-v1 {icd|lab|imaging} --input <CSV v2> --validate-only\nKhông kết nối CSDL. Báo cáo JSON ra stdout. Sau bước này chạy dry-run bộ nạp trên CSDL kiểm thử đã chuẩn bị. Xem docs/CHUYEN_DOI_DANH_MUC_KD1.md.";
@@ -211,6 +211,12 @@ struct Record<'a> {
 }
 
 fn source_records<'a>(bytes: &'a [u8], report: &mut Report) -> Vec<Record<'a>> {
+    // The splitter and csv::Reader must never disagree about a record boundary.
+    if let Some(line) = bare_cr_line(bytes) {
+        report.source_error(line, None, None, BARE_CR_MESSAGE);
+        report.count_complete = false;
+        return Vec::new();
+    }
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut records = Vec::new();
     let mut state = State::Start;
@@ -425,11 +431,11 @@ fn convert(
     let source = source_records(bytes, r);
     r.input_rows = source.len().saturating_sub(1);
     r.rejected_rows = r.input_rows;
-    if source.is_empty() {
-        r.source_error(1, None, None, "Tệp nguồn rỗng hoặc thiếu tiêu đề.");
+    if !r.count_complete {
         return None;
     }
-    if !r.count_complete {
+    if source.is_empty() {
+        r.source_error(1, None, None, "Tệp nguồn rỗng hoặc thiếu tiêu đề.");
         return None;
     }
     if canonical_only && source[0].raw != kind.header().as_bytes() {

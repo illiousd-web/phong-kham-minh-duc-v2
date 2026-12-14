@@ -244,6 +244,9 @@ fn parse(bytes: &[u8], services: &HashMap<String, bool>) -> Result<Batch> {
 /// Offline KD1 syntax, row and cross-row checks. Actual service presence/
 /// activity must still be checked with import-lab --dry-run on the target.
 pub fn validate_lab_conversion(bytes: &[u8]) -> Result<Vec<Value>> {
+    if let Some(issue) = input::bare_cr_issue(bytes) {
+        return Ok(vec![issue]);
+    }
     let codes = super::candidate_codes(bytes)
         .into_iter()
         .map(|code| (code, true))

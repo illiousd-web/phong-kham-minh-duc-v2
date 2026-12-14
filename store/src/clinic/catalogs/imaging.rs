@@ -165,6 +165,9 @@ fn parse(bytes: &[u8], active: &HashSet<String>) -> Result<Batch> {
 
 /// Offline KD1 syntax and cross-row checks, not a target DB check.
 pub fn validate_imaging_conversion(bytes: &[u8]) -> Result<Vec<Value>> {
+    if let Some(issue) = input::bare_cr_issue(bytes) {
+        return Ok(vec![issue]);
+    }
     Ok(parse(bytes, &super::candidate_codes(bytes))?.issues)
 }
 

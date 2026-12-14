@@ -38,6 +38,10 @@ fn valid_code(s: &str) -> bool {
 fn parse(bytes: &[u8]) -> (IcdValidation, Vec<Row>) {
     let mut report = IcdValidation::default();
     let mut rows = Vec::new();
+    if let Some(line) = crate::clinic::catalogs::bare_cr_line(bytes) {
+        report.issue(line as u64, "line_ending", "bare_cr");
+        return (report, rows);
+    }
     let mut seen = HashSet::new();
     const COLUMNS: [&str; 3] = ["code", "name", "parent"];
     let mut csv = csv::ReaderBuilder::new()

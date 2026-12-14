@@ -290,3 +290,171 @@ fn validate_finished_csv_without_mapping_never_writes_and_checks_header_order() 
     assert_eq!(r["rejected_rows"], 1);
     assert_eq!(r["issues"][0]["line"], 1);
 }
+
+fn fake_record_pairs() -> [(&'static str, &'static str, &'static str, &'static str); 3] {
+    [
+        (
+            "icd",
+            "code,name,parent",
+            "KD1,Mục GIẢ A,",
+            "KD2,Mục GIẢ B,",
+        ),
+        (
+            "lab",
+            LAB_HEADING,
+            "0000001,KD1,Mục GIẢ A,GIẢ,number,0,1,true,,,,8,9,,",
+            "0000001,KD2,Mục GIẢ B,GIẢ,number,0,2,true,,,,8,9,,",
+        ),
+        (
+            "imaging",
+            IMG_HEADING,
+            r#"0000001,ultrasound,KD1,Mục GIẢ A,"[{""key"":""conclusion"",""label"":""GIẢ"",""required"":true}]""#,
+            r#"0000001,ultrasound,KD2,Mục GIẢ B,"[{""key"":""conclusion"",""label"":""GIẢ"",""required"":true}]""#,
+        ),
+    ]
+}
+
+fn validate_canonical(dir: &Path, group: &str, csv: &str) -> (Output, Value) {
+    fs::write(dir.join("canonical.csv"), csv).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_api"))
+        .current_dir(dir)
+        .env_remove("V2_DATABASE_URL")
+        .args([
+            "convert-v1",
+            group,
+            "--input",
+            "canonical.csv",
+            "--validate-only",
+        ])
+        .output()
+        .unwrap();
+    let report = serde_json::from_slice(&out.stdout).unwrap();
+    (out, report)
+}
+
+#[test]
+fn bare_cr_between_valid_rows_cannot_drop_the_second_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (group, header, first, second) = fake_record_pairs()[0];
+    let csv = format!("{header}\n{first}\r{second}\n");
+    let (out, r) = call(
+        dir.path(),
+        group,
+        csv.as_bytes(),
+        &identity(header),
+        Some("result.csv"),
+    );
+    assert!(
+        !out.status.success(),
+        "Must not succeed with a dropped record: {r}"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("từ chối toàn bộ lô"));
+    assert_eq!(r["issues"][0]["line"], 2);
+    assert!(
+        r["issues"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("CR đơn")
+    );
+    assert_eq!(r["count_complete"], false);
+    assert_eq!(r["output_rows"], 0);
+    assert!(!dir.path().join("result.csv").exists());
+}
+
+#[test]
+fn bare_cr_in_any_context_rejects_all_three_groups_without_touching_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing.csv");
+    fs::write(&existing, b"previous synthetic output").unwrap();
+    for (group, header, first, second) in fake_record_pairs() {
+        let quoted = first.replace("Mục GIẢ A", "\"Mục GIẢ\rA\"");
+        let unquoted = first.replace("Mục GIẢ A", "Mục GIẢ\rA");
+        let bad = [
+            (format!("{header}\r{first}\r{second}\r"), 1),
+            (format!("{header}\r\n{first}\n{second}\r"), 3),
+            (format!("{header}\n{first}\r{second}\r\n"), 2),
+            (format!("{header}\n{quoted}\n{second}"), 2),
+            (format!("{header}\n{unquoted}\n{second}"), 2),
+            (format!("{header}\n{first}\r\n{second}\r\n\r"), 4),
+        ];
+        for (csv, line) in bad {
+            for (out, r) in [
+                call(
+                    dir.path(),
+                    group,
+                    csv.as_bytes(),
+                    &identity(header),
+                    Some("existing.csv"),
+                ),
+                call(dir.path(), group, csv.as_bytes(), &identity(header), None),
+                validate_canonical(dir.path(), group, &csv),
+            ] {
+                assert!(!out.status.success(), "{group}: {r}");
+                assert_eq!(r["issues"][0]["line"], line);
+                assert!(
+                    r["issues"][0]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("CR đơn"),
+                    "{r}"
+                );
+                assert_eq!(r["count_complete"], false);
+                assert_eq!(r["accepted_rows"], 0);
+                assert_eq!(r["output_rows"], 0);
+                assert_eq!(r["output"], "none");
+            }
+            assert_eq!(fs::read(&existing).unwrap(), b"previous synthetic output");
+        }
+    }
+}
+
+#[test]
+fn lf_and_crlf_preserve_count_order_and_fields_without_reinterpreting_blank_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    for (group, header, first, second) in fake_record_pairs() {
+        let name = format!("{group}.csv");
+        for (a, b, eof) in [
+            ("\n", "\n", "\n"),
+            ("\r\n", "\r\n", "\r\n"),
+            ("\n", "\r\n", ""),
+            ("\r\n", "\n", "\r\n"),
+        ] {
+            let csv = format!("{header}{a}{first}{b}{second}{eof}");
+            let (out, r) = call(
+                dir.path(),
+                group,
+                csv.as_bytes(),
+                &identity(header),
+                Some(&name),
+            );
+            assert!(out.status.success(), "{group}: {r}");
+            check_total(&r);
+            assert_eq!(r["input_rows"], 2);
+            assert_eq!(r["output_rows"], 2);
+            let bytes = fs::read(dir.path().join(&name)).unwrap();
+            let mut reader = csv::Reader::from_reader(bytes.as_slice());
+            let rows = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(rows.len(), 2);
+            let idx = if group == "icd" {
+                1
+            } else if group == "imaging" {
+                3
+            } else {
+                2
+            };
+            assert_eq!(&rows[0][idx], "Mục GIẢ A");
+            assert_eq!(&rows[1][idx], "Mục GIẢ B");
+            let (ok, r) = validate_canonical(dir.path(), group, &csv);
+            assert!(ok.status.success(), "{r}");
+            assert_eq!(r["accepted_rows"], 2);
+        }
+        let (bad, r) = validate_canonical(
+            dir.path(),
+            group,
+            &format!("{header}\n{first}\n{second}\n\n"),
+        );
+        assert!(!bad.status.success(), "{r}");
+        assert_eq!(r["issues"][0]["line"], 4);
+        assert_eq!(r["issues"][0]["reason"], "Dòng CSV trống.");
+    }
+}

@@ -3,6 +3,26 @@
 use super::*;
 use csv::StringRecord;
 
+pub const BARE_CR_MESSAGE: &str = "CSV có CR đơn; dùng LF hoặc CRLF, kể cả trong ô có ngoặc kép.";
+
+/// One-based physical line of the first CR not followed immediately by LF.
+/// Scan raw bytes before CSV parsing or trimming can change record boundaries.
+pub fn bare_cr_line(bytes: &[u8]) -> Option<usize> {
+    let mut line = 1;
+    for (offset, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\r' if bytes.get(offset + 1) != Some(&b'\n') => return Some(line),
+            b'\n' => line += 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(super) fn bare_cr_issue(bytes: &[u8]) -> Option<Value> {
+    bare_cr_line(bytes).map(|line| json!({"line":line,"field":"bare_cr","reason":BARE_CR_MESSAGE}))
+}
+
 pub const MAX_BYTES: u64 = 12 * 1024 * 1024;
 const ETHNIC: &str = "Mã dân tộc,Tên dân tộc,Tên gọi khác";
 const GEO: &str = "Mã tỉnh (BNV),Tên tỉnh/TP mới,Mã phường/xã mới,Tên Phường/Xã mới,Tên Quận huyện TMS (cũ),Nguồn mã xã,Mã ĐVHC chính thức";

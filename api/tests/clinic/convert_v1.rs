@@ -90,3 +90,61 @@ async fn converted_catalogs_pass_three_real_loader_dry_runs_without_persisting_r
         AND NOT EXISTS(SELECT FROM v2.imaging_imports)
         AND NOT EXISTS(SELECT FROM v2.audit_log WHERE action IN ('icd.import','lab.import','imaging.import'))").await;
 }
+
+#[tokio::test]
+async fn kd1_loader_dry_runs_reject_bare_cr_before_writing_any_catalog_rows() {
+    let a = App::start().await;
+    let manager = a.actor("manager").await;
+    catalogs::seed(
+        &a,
+        &manager,
+        "import-qd1227",
+        include_str!("../../../docs/qd1227.fake.csv"),
+    )
+    .await;
+    let admin = a.actor("admin").await;
+    let mut db = store::connect(&std::env::var("V2_API_TEST_URL").unwrap())
+        .await
+        .unwrap();
+    let session = Session::begin(&mut db, &admin, Permission::Admin)
+        .await
+        .unwrap();
+    let report = session
+        .stage_icd_csv(b"code,name,parent\nKD1,FAKE A,\rKD2,FAKE B,\n")
+        .await
+        .unwrap();
+    assert_eq!(report.input_rows, 0);
+    assert_eq!(report.issues.len(), 1);
+    assert_eq!(report.issues[0].line, 2);
+    assert_eq!(report.issues[0].code, "bare_cr");
+    // Commit to prove staging the invalid batch did not write either row.
+    session.commit().await.unwrap();
+    for (command, valid) in [
+        ("import-lab", include_str!("../../../docs/lab.fake.csv")),
+        (
+            "import-imaging",
+            include_str!("../../../docs/imaging.fake.csv"),
+        ),
+    ] {
+        let bad = format!("{}\r", valid.trim_end_matches(['\r', '\n']));
+        for dry_run in [true, false] {
+            let session = Session::begin(&mut db, &manager, Permission::Session)
+                .await
+                .unwrap();
+            let report = session
+                .load_catalog(command, "GIẢ KD1", "2030-01-01", bad.as_bytes(), dry_run)
+                .await
+                .unwrap();
+            assert_eq!(report["errors"], 1, "{report}");
+            assert_eq!(report["added"], 0);
+            assert_eq!(report["versions"], json!([]));
+            assert_eq!(report["issues"][0]["line"], valid.lines().count());
+            assert_eq!(report["issues"][0]["field"], "bare_cr");
+            session.commit().await.unwrap();
+        }
+    }
+    a.check("SELECT NOT EXISTS(SELECT FROM v2.icd)
+        AND NOT EXISTS(SELECT FROM v2.lab_imports)
+        AND NOT EXISTS(SELECT FROM v2.imaging_imports)
+        AND NOT EXISTS(SELECT FROM v2.audit_log WHERE action IN ('icd.import','lab.import','imaging.import'))").await;
+}
