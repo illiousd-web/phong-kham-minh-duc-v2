@@ -6,6 +6,8 @@ Chỉ dùng dữ liệu giả. Xem [câu hỏi mở](CAU_HOI_MO.md). Chạy `car
 
 Chạy `cargo run --locked -p api -- import-icd <đường-dẫn-CSV>` trên máy chủ. Nhập token phiên quản trị tại lời nhắc ẩn. Không đặt token trên dòng lệnh. CSV UTF-8 phân cách bằng dấu phẩy, tiêu đề `code,name,parent`. Để trống parent ở cấp gốc. Mã dài 1–20 ký tự chữ hoa ASCII hoặc số, cho phép dấu chấm và gạch nối sau ký tự đầu. Tên tiếng Việt tối đa 300 ký tự. Cả tệp và audit cùng giao dịch. Trùng mã trong tệp, thiếu cha hay có vòng lặp đều hủy. Không tải danh mục qua mạng. Test tự sinh FAKE00 đến FAKE29, hoàn toàn giả lập.
 
+KD1 bổ sung `api import-icd <tệp.csv> --dry-run`: kiểm cùng quy tắc và mã cha sẵn có, hoàn tác toàn bộ; xem [quy trình KD1](CHUYEN_DOI_DANH_MUC_KD1.md).
+
 ## Phiếu và quyền
 
 Tất cả tuyến dưới `/api/v2/` yêu cầu bác sĩ. Với phiếu cụ thể phải là bác sĩ phụ trách hiện tại của lượt. Nếu bác sĩ ghi phiếu không phải chủ lượt, trả HTTP 403 `khong_phai_chu_luot`. Chủ ban đầu là bác sĩ bắt đầu khám; xem quy tắc chuyển lượt và hủy trong [tài liệu hàng chờ](BENH_NHAN.md#phân-quyền-thay-đổi-lượt-và-phiếu). Thời điểm lưu timestamptz. Ngày phục vụ dùng nguyên ngày của lượt theo Asia/Ho_Chi_Minh.

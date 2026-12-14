@@ -526,6 +526,11 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    pub async fn rollback(self) -> Result<()> {
+        self.tx.rollback().await?;
+        Ok(())
+    }
+
     async fn record(&self, event: &'static str, target: i64) -> Result<()> {
         audit(&self.tx, Some(self.user.id), event, Some(target)).await
     }

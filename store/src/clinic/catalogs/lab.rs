@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use time::Date;
 
-const HEADER: &str = "service_code,code,name,unit,value_type,decimals,display_order,active,sex,min_age_days,max_age_days,low,high,critical_low,critical_high";
+pub const LAB_CONVERT_HEADER: &str = "service_code,code,name,unit,value_type,decimals,display_order,active,sex,min_age_days,max_age_days,low,high,critical_low,critical_high";
 type Checked<T> = std::result::Result<T, &'static str>;
 
 #[derive(PartialEq, Eq, Serialize)]
@@ -217,7 +217,7 @@ fn parse(bytes: &[u8], services: &HashMap<String, bool>) -> Result<Batch> {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let checked = match std::str::from_utf8(line) {
             Err(_) => Err("utf8"),
-            Ok(HEADER) if n == 0 => Ok(()),
+            Ok(LAB_CONVERT_HEADER) if n == 0 => Ok(()),
             Ok(_) if n == 0 => Err("header"),
             Ok(s) if !input::well_quoted(s) => Err("csv"),
             Ok(_) => {
@@ -239,6 +239,19 @@ fn parse(bytes: &[u8], services: &HashMap<String, bool>) -> Result<Batch> {
         batch.issues.push(json!({"line":2,"field":"items"}));
     }
     Ok(batch)
+}
+
+/// Offline KD1 syntax, row and cross-row checks. Actual service presence/
+/// activity must still be checked with import-lab --dry-run on the target.
+pub fn validate_lab_conversion(bytes: &[u8]) -> Result<Vec<Value>> {
+    if let Some(issue) = input::bare_cr_issue(bytes) {
+        return Ok(vec![issue]);
+    }
+    let codes = super::candidate_codes(bytes)
+        .into_iter()
+        .map(|code| (code, true))
+        .collect();
+    Ok(parse(bytes, &codes)?.issues)
 }
 
 impl Session<'_> {

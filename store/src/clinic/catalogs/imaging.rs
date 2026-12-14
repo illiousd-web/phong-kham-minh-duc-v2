@@ -7,7 +7,7 @@ use csv::StringRecord;
 use sha2::{Digest, Sha256};
 use time::Date;
 
-const HEADER: &str = "service_code,modality,code,name,sections";
+pub const IMAGING_CONVERT_HEADER: &str = "service_code,modality,code,name,sections";
 type Checked<T> = std::result::Result<T, &'static str>;
 
 #[derive(Deserialize, Serialize)]
@@ -139,7 +139,7 @@ fn parse(bytes: &[u8], active: &HashSet<String>) -> Result<Batch> {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let checked = match std::str::from_utf8(line) {
             Err(_) => Err("utf8"),
-            Ok(HEADER) if n == 0 => Ok(()),
+            Ok(IMAGING_CONVERT_HEADER) if n == 0 => Ok(()),
             Ok(_) if n == 0 => Err("header"),
             Ok(s) if !input::well_quoted(s) => Err("csv"),
             Ok(_) => {
@@ -161,6 +161,20 @@ fn parse(bytes: &[u8], active: &HashSet<String>) -> Result<Batch> {
         batch.issues.push(json!({"line":2,"field":"items"}));
     }
     Ok(batch)
+}
+
+/// Offline KD1 syntax and cross-row checks, not a target DB check.
+pub fn validate_imaging_conversion(bytes: &[u8]) -> Result<Vec<Value>> {
+    if let Some(issue) = input::bare_cr_issue(bytes) {
+        return Ok(vec![issue]);
+    }
+    Ok(parse(bytes, &super::candidate_codes(bytes))?.issues)
+}
+
+/// Use the same typed decoder as import-imaging (including duplicate field
+/// and section checks), then strip JSON formatting outside strings.
+pub fn compact_imaging_sections(value: &str) -> std::result::Result<String, &'static str> {
+    serde_json::to_string(&sections(value)?).map_err(|_| "sections")
 }
 
 impl Session<'_> {

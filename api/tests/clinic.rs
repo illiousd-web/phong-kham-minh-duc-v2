@@ -726,6 +726,8 @@ mod inventory;
 mod catalogs;
 #[path = "clinic/cls.rs"]
 mod cls;
+#[path = "clinic/convert_v1.rs"]
+mod convert_v1;
 #[path = "clinic/imaging.rs"]
 mod imaging;
 #[path = "clinic/lab.rs"]

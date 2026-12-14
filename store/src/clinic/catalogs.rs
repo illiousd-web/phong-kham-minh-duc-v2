@@ -10,7 +10,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod imaging;
 mod input;
 mod lab;
-pub use input::MAX_BYTES;
+pub use imaging::{IMAGING_CONVERT_HEADER, compact_imaging_sections, validate_imaging_conversion};
+pub use lab::{LAB_CONVERT_HEADER, validate_lab_conversion};
+
+// Only provisional seven-digit service keys for offline validation. Never
+// used for an import or a PostgreSQL dry run; those use the actual catalogue.
+fn candidate_codes(bytes: &[u8]) -> HashSet<String> {
+    csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .from_reader(bytes)
+        .records()
+        .filter_map(std::result::Result::ok)
+        .filter_map(|row| row.get(0).filter(|s| digits(s, 7)).map(str::to_owned))
+        .collect()
+}
+pub use input::{BARE_CR_MESSAGE, MAX_BYTES, bare_cr_line};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +107,13 @@ impl Session<'_> {
         let effective = date(effective_from).ok_or(invalid("effective_from"))?;
         if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
             return Err(invalid("csv"));
+        }
+        // Reject before the replay-by-hash check, even for an earlier import.
+        if matches!(command, "import-lab" | "import-imaging")
+            && let Some(issue) = input::bare_cr_issue(bytes)
+        {
+            return Ok(json!({"added":0,"updated":0,"inactive":0,"errors":1,
+                "issues":[issue],"dry_run":dry_run,"versions":[]}));
         }
         // One local writer at a time, with fresh snapshots after waiting.
         // There is no HTTP write operation for standard catalogs.
