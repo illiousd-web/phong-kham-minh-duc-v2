@@ -1,4 +1,6 @@
 //! K21: deterministic, offline PDF from trusted server-only document lines.
+mod form03;
+
 use pdf_writer::{
     Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr,
     types::{CidFontType, FontFlags, SystemInfo},
@@ -88,6 +90,35 @@ fn glyph(face: &Face<'_>, ch: char) -> (GlyphId, char) {
         .or_else(|| face.glyph_index('?').map(|id| (id, '?')))
         .unwrap_or((GlyphId(0), '?'))
 }
+
+// Mẫu 03 contains identity-bearing names. Use the same embedded font and
+// canonical normalization as `text`, but never its replacement glyph or
+// dropped controls. This renderer does not shape residual combining marks.
+pub(crate) fn validate_form03_text(doc: &Document) -> Result<()> {
+    let font = Face::parse(FONT, 0).map_err(|_| Error::Unavailable)?;
+    for ch in doc
+        .title
+        .nfc()
+        .chain(doc.lines.iter().flat_map(|line| line.nfc()))
+    {
+        let printable = !ch.is_control()
+            && !matches!(ch, '\u{00ad}' | '\u{fffd}')
+            && !unicode_normalization::char::is_combining_mark(ch)
+            && font.glyph_index(ch).is_some_and(|id| {
+                id.0 != 0
+                    && font.glyph_hor_advance(id).unwrap_or(0) > 0
+                    && (ch == ' '
+                        || font
+                            .glyph_bounding_box(id)
+                            .is_some_and(|b| b.x_min < b.x_max && b.y_min < b.y_max))
+            });
+        if !printable {
+            return Err(Error::Print("KSK_FORM03_PRINT_TEXT"));
+        }
+    }
+    Ok(())
+}
+
 fn units(face: &Face<'_>, g: GlyphId) -> f32 {
     f32::from(face.glyph_hor_advance(g).unwrap_or(face.units_per_em()))
         / f32::from(face.units_per_em())
@@ -146,7 +177,28 @@ fn text(
         .end_text();
 }
 
-pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> Result<Vec<u8>> {
+pub(crate) fn render(
+    doc: &Document,
+    paper: Paper,
+    mark: Mark,
+    issue: &str,
+    set_code: Option<&str>,
+) -> Result<Vec<u8>> {
+    render_with_page_input(doc, paper, mark, issue, set_code, |pages| pages)
+}
+
+fn render_with_page_input(
+    doc: &Document,
+    paper: Paper,
+    mark: Mark,
+    issue: &str,
+    set_code: Option<&str>,
+    page_input: impl FnOnce(Vec<form03::Page>) -> Vec<form03::Page>,
+) -> Result<Vec<u8>> {
+    if doc.provisional_ksk != set_code.is_some() || set_code.is_some_and(|c| !form03::valid_code(c))
+    {
+        return Err(form03::INVALID_SET);
+    }
     let (w, h) = paper.size_mm();
     let (width, height) = (w * 72.0 / 25.4, h * 72.0 / 25.4);
     let cancelled = doc.visit_cancelled || doc.appointment_cancelled;
@@ -164,13 +216,21 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
     let [root, pages, font, cid, descriptor, font_data, unicode] =
         [1, 2, 3, 4, 5, 6, 7].map(Ref::new);
     pdf.catalog(root).pages(pages).lang(TextStr("vi"));
-    let n = lines.len().div_ceil(lines_per_page) as i32;
+    let n = if doc.provisional_ksk {
+        if !matches!(paper, Paper::A4) || lines.len() > form03::MAX_ADMIN_LINES {
+            return Err(Error::Print("PRINT_TOO_LONG"));
+        }
+        form03::PAGES as i32
+    } else {
+        lines.len().div_ceil(lines_per_page) as i32
+    };
     let logo_id = Ref::new(8 + 2 * n);
     pdf.pages(pages)
         .kids((0..n).map(|i| Ref::new(8 + 2 * i)))
         .count(n);
     let mut used = BTreeMap::new();
-    for (i, rows) in lines.chunks(lines_per_page).enumerate() {
+    let mut form_pages = Vec::new();
+    for i in 0..n as usize {
         let page = Ref::new(8 + 2 * i as i32);
         let body = Ref::new(9 + 2 * i as i32);
         let mut sheet = pdf.page(page);
@@ -218,25 +278,39 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
             text(&mut c, &f, &mut used, height - offset, 13.0, "TỰ DUYỆT");
         }
         c.set_fill_rgb(0.05, 0.08, 0.11);
-        for (row, line) in rows.iter().enumerate() {
+        if let Some(code) = set_code {
+            form03::paint(&mut c, &f, &mut used, height, i, &lines)?;
+            form_pages.push(form03::Page::finish(c, &f, &mut used, height, code, i));
+        } else {
+            let rows = &lines[i * lines_per_page..lines.len().min((i + 1) * lines_per_page)];
+            for (row, line) in rows.iter().enumerate() {
+                text(
+                    &mut c,
+                    &f,
+                    &mut used,
+                    height - first_line - row as f32 * LINE_HEIGHT,
+                    BODY_SIZE,
+                    line,
+                );
+            }
             text(
                 &mut c,
                 &f,
                 &mut used,
-                height - first_line - row as f32 * LINE_HEIGHT,
-                BODY_SIZE,
-                line,
+                30.0,
+                9.0,
+                &format!("Trang {}/{} · {}", i + 1, n, paper.code()),
             );
+            pdf.stream(body, &c.finish());
         }
-        text(
-            &mut c,
-            &f,
-            &mut used,
-            30.0,
-            9.0,
-            &format!("Trang {}/{} · {}", i + 1, n, paper.code()),
-        );
-        pdf.stream(body, &c.finish());
+    }
+    if let Some(code) = set_code {
+        for (i, body) in form03::assemble(code, page_input(form_pages))?
+            .iter()
+            .enumerate()
+        {
+            pdf.stream(Ref::new(9 + 2 * i as i32), body);
+        }
     }
     let mut image = pdf.image_xobject(logo_id, &logo.compressed);
     image.filter(Filter::FlateDecode);

@@ -68,6 +68,7 @@ public sealed record GroupBalance([property: JsonRequired] Money Due, [property:
 
 public static class GroupRules
 {
+    public const string Form03Notice = "[CẦN ĐỐI CHIẾU] — bản tạm, chưa phải mẫu pháp lý đã duyệt";
     public const int MaxBytes = 256 * 1024;
     public static bool Operations(IReadOnlyCollection<string> roles) => roles.Any(r => r is "ksk" or "manager");
     public static bool Finance(IReadOnlyCollection<string> roles) =>
@@ -364,7 +365,8 @@ public sealed class GroupExamDesk(ClinicApi api, Func<string, string, string, Ta
 
     public async Task<GroupMember> RecordAsync(GroupMember member, CancellationToken ct)
     {
-        Require(Operations && member.Id > 0 && member.VisitId > 0);
+        Require(Operations && member.Status == "admitted" && member.BatchId > 0 &&
+            member.Id > 0 && member.PatientId > 0 && member.VisitId > 0);
         var row = await api.GroupQueryAsync<GroupMember>(new { action = "record", member_id = member.Id, member.VisitId }, ct);
         if (row.Id != member.Id || row.VisitId != member.VisitId || row.PatientId != member.PatientId ||
             row.BatchId != member.BatchId || row.Status != "admitted")

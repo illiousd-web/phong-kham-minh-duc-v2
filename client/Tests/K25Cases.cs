@@ -51,7 +51,7 @@ internal static class K25Cases
         {
             var allowed = role is "ksk" or "cashier" or "manager";
             Check(NavigationPolicy.Allows(Screen.GroupExam, [role]) == allowed, role);
-            Check(NavigationPolicy.CanPrint(Screen.GroupExam, [role]) == (role is "cashier" or "manager"), "print " + role);
+            Check(NavigationPolicy.CanPrint(Screen.GroupExam, [role]) == allowed, "print " + role);
         }
         using var mixed = new Server("manager", "reception", "cashier");
         var dual = await mixed.Open();

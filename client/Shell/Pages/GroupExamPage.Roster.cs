@@ -129,10 +129,16 @@ internal sealed partial class GroupExamPage
             right.Children.Add(Link($"Mở hồ sơ đoàn · Lượt #{member.VisitId}", async () =>
             {
                 var row = await desk.RecordAsync(member, scope);
+                if (scope.IsCancellationRequested) return;
                 Edit($"Thành viên #{row.Id} · Lượt khám #{row.VisitId}");
                 right.Children.Add(Text(BatchLabel(batch)));
                 right.Children.Add(Text($"{row.MemberCode} · BN {row.PatientCode}\n{row.FullName}\n" +
                     $"Ngày sinh: {GroupRules.Display(row.BirthDate)}\n{GroupRules.Status(row.Status)}"));
+                // The K25 record response verifies the exact member/visit pair; never print from a patient search.
+                documents([new PrintChoice(PrintKind.KskForm03, row.Id, $"Mẫu 03 · Thành viên #{row.Id} · Lượt #{row.VisitId}")]);
+                right.Children.Add(Text(GroupRules.Form03Notice));
+                right.Children.Add(Text("Nhấn F4 để xem trước Mẫu 03 khổ A4 cho người từ đủ 18 tuổi. " +
+                    "Ô số căn cước và chữ ký để trống, ghi tay trên giấy.", true));
             }));
     }
 }

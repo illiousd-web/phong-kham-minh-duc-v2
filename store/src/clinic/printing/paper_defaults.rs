@@ -44,13 +44,15 @@ impl Session<'_> {
         kind: Kind,
         explicit: Option<&str>,
     ) -> Result<Paper> {
-        // Internal appointment notices and K25 group receipts both have fixed
+        // Appointment notices, group receipts and provisional forms have fixed
         // A4 portrait and do not alter the ten configurable K21 defaults.
-        if matches!(kind, Kind::Appointment | Kind::KskReceipt) {
+        if matches!(kind, Kind::Appointment | Kind::KskReceipt | Kind::KskForm03) {
             return match explicit {
                 None | Some("A4") => Ok(Paper::A4),
                 Some(_) => Err(Error::Field(if matches!(kind, Kind::Appointment) {
                     "appointment_paper"
+                } else if matches!(kind, Kind::KskForm03) {
+                    "ksk_form03_paper"
                 } else {
                     "ksk_receipt_paper"
                 })),

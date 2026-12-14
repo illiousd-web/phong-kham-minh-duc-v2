@@ -92,3 +92,81 @@ impl Session<'_> {
         Ok(source)
     }
 }
+
+// Each rendered set gets a fresh opaque code, with no patient data embedded.
+pub(super) fn form03_set_code() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
+    Ok(hex::encode_upper(bytes))
+}
+
+// Project only the names required on the temporary administrative sheet.
+// A legacy free-text name with an apparent personal number is not a source
+// of identification data. Refuse the sheet; do not log or echo the value.
+fn form_name(name: &str) -> Result<&str> {
+    if name.chars().filter(|c| c.is_numeric()).count() >= 12 || name.chars().any(char::is_control) {
+        return Err(Error::Print("KSK_FORM03_SOURCE"));
+    }
+    Ok(name)
+}
+
+impl Session<'_> {
+    pub(super) async fn ksk_form03_visit(&self, member: i64) -> Result<i64> {
+        self.tx
+            .query_opt(
+                "SELECT visit_id FROM v2.ksk_members WHERE id=$1 AND visit_id IS NOT NULL",
+                &[&member],
+            )
+            .await?
+            .map(|r| r.get(0))
+            .ok_or_else(not_ready)
+    }
+
+    pub(super) async fn ksk_form03_document(&self, member: i64, visit: i64) -> Result<Document> {
+        self.require(Permission::GroupAdmin)?;
+        // BB-S1: only this member and its locked, admitted visit. Read no
+        // patient profile, contacts, member code, clinical notes or prices.
+        let r = self
+            .tx
+            .query_opt(
+                "SELECT m.full_name,to_char(m.birth_date,'DD/MM/YYYY'),
+                extract(year FROM age(v.service_date::timestamp,m.birth_date::timestamp))::integer,
+                to_char(v.service_date,'DD/MM/YYYY'),co.name,
+                (SELECT name FROM v2.clinic_profile ORDER BY version DESC LIMIT 1)
+             FROM v2.ksk_members m
+             JOIN v2.visits v ON (v.id,v.patient_id)=(m.visit_id,m.patient_id)
+             JOIN v2.ksk_batches b ON b.id=m.batch_id
+             JOIN v2.ksk_contracts c ON c.id=b.contract_id
+             JOIN v2.ksk_companies co ON co.id=c.company_id
+             WHERE m.id=$1 AND m.visit_id=$2 AND m.admitted_at IS NOT NULL
+             FOR SHARE OF co",
+                &[&member, &visit],
+            )
+            .await?
+            .ok_or_else(not_ready)?;
+        let age = r
+            .get::<_, Option<i32>>(2)
+            .filter(|years| *years >= 18)
+            .ok_or(Error::Print("KSK_FORM03_AGE"))?;
+        let name = form_name(r.get(0))?;
+        let company = form_name(r.get(4))?;
+        let clinic = form_name(r.get::<_, Option<&str>>(5).unwrap_or("Chưa cấu hình cơ sở"))?;
+        Ok(Document {
+            title: Kind::KskForm03.title().into(),
+            lines: vec![
+                format!("Cơ sở khám: {clinic}"),
+                format!("Đơn vị tổ chức: {company}"),
+                format!("Họ và tên: {name}"),
+                format!(
+                    "Ngày sinh: {}     ·     Tuổi: {age}     ·     Ngày tiếp nhận: {}",
+                    r.get::<_, &str>(1),
+                    r.get::<_, &str>(3)
+                ),
+            ],
+            visit_cancelled: false,
+            self_approved: false,
+            appointment_cancelled: false,
+            provisional_ksk: true,
+        })
+    }
+}
