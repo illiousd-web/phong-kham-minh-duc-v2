@@ -504,14 +504,15 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
                 move |state: State<Arc<str>>,
                       uri: Uri,
                       headers: HeaderMap,
-                      gate: Option<axum::Extension<IntegrityGate>>,
+                      ticket: Option<axum::Extension<auth::CommitTicket>>,
                       body: std::result::Result<
                     Bytes,
                     axum::extract::rejection::BytesRejection,
                 >| async move {
                     // A slow upload may have started before KN2 closed admission.
-                    if let Some(response) = gate.and_then(|g| g.rejection(op == Health, expires)) {
-                        return response;
+                    let ticket = ticket.map(|axum::Extension(t)| t);
+                    if ticket.as_ref().is_some_and(|t| t.check().is_err()) {
+                        return integrity_gate::blocked(op == Health, expires);
                     }
                     let body = match body {
                         Ok(body) => body,
@@ -540,10 +541,11 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
                     if op == Health && op.access() == Access::Public {
                         return health(state, expires).await;
                     }
-                    let mut response = match dispatch(&state.0, op, uri, headers, body).await {
-                        Ok(value) => Json(value).into_response(),
-                        Err(e) => failure(e),
-                    };
+                    let mut response =
+                        match dispatch(&state.0, op, uri, headers, body, ticket).await {
+                            Ok(value) => Json(value).into_response(),
+                            Err(e) => failure(e),
+                        };
                     response
                         .headers_mut()
                         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1134,6 +1136,7 @@ fn failure(e: Error) -> Response {
             "USER_NOT_FOUND",
             "Không tìm thấy người dùng",
         ),
+        IntegrityFailed => return integrity_gate::blocked(false, None),
         Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             "UNAVAILABLE",
@@ -1326,12 +1329,13 @@ async fn dispatch(
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
+    ticket: Option<auth::CommitTicket>,
 ) -> Result<Value> {
     let permission = match op.access() {
         Access::Public if op == Login => {
             let c: Credentials = parse(&body)?;
             let mut client = store::connect(url).await.map_err(|_| Error::Unavailable)?;
-            let token = auth::login(&mut client, &c.username, c.password).await?;
+            let token = auth::login_request(&mut client, &c.username, c.password, ticket).await?;
             return Ok(json!({"token":token}));
         }
         Access::Public => return Err(Error::Forbidden),
@@ -1377,14 +1381,11 @@ async fn dispatch(
             .batch_execute("SET default_transaction_isolation TO 'read committed'")
             .await?;
     }
-    let session = if matches!(
+    let reporting = matches!(
         op,
         SettlementDay | SettlementReports | SettlementCorrections
-    ) {
-        Session::begin_settlement_read(&mut client, token, permission).await?
-    } else {
-        Session::begin(&mut client, token, permission).await?
-    };
+    );
+    let session = Session::begin_request(&mut client, token, permission, reporting, ticket).await?;
     let result = perform(&session, op, &uri, &headers, &body).await?;
     session.commit().await?;
     Ok(result)

@@ -27,14 +27,22 @@ deploy và không gửi SMS/Zalo.
   hoặc sai ràng buộc. Trình xác minh đồng thời kiểm cấu trúc K24/KN2 và đối
   soát sổ thuốc kiểm soát với biến động kho.
 - Kiểm trước listener/worker, rồi mỗi 5 phút và trong giao dịch ghi liên
-  quan thuốc kiểm soát. Các đường hoàn/hủy K15, kể cả duyệt hoàn, kiểm
-  trong giao dịch trước commit; nếu không đạt thì không ghi khoản tiền,
-  trạng thái, audit hay biên nhận gửi lại. Sai khóa/hỏng toàn vẹn khiến
-  tiến trình không mở cổng lúc khởi động. Khi đang chạy, monitor/health
-  có thời hạn riêng, không chờ khóa do request giữ; khi monitor phát
-  hiện lỗi thì trả 503 cho yêu cầu mới đến lần xác minh đạt. Các thao
-  tác đã bắt đầu không bị hủy tùy tiện; giao dịch được bảo vệ vẫn kiểm
-  toàn vẹn trước commit. Không ghi giá trị khóa/DSN vào thông báo hoặc log.
+  quan thuốc kiểm soát. K15 kiểm các đường yêu cầu, duyệt, từ chối hoàn,
+  hủy và **xác nhận tiêu hủy thuốc trả** trước tra biên nhận và trước
+  commit. Nếu không đạt thì không ghi khoản tiền, mã chuyển, sổ, trạng
+  thái, audit hay biên nhận gửi lại. Sai khóa/hỏng toàn vẹn khiến tiến
+  trình không mở cổng lúc khởi động.
+- Khi đang chạy, monitor/health có thời hạn probe riêng, không chờ các
+  khóa nghiệp vụ của request. Sau khi phát hiện lỗi, monitor đóng cổng
+  và vô hiệu hóa lượt cho phép của các request đã vào. Giao dịch đã
+  chờ khóa không được gửi COMMIT khi cổng đóng **hoặc đã đóng rồi mở
+  lại**; phải hoàn tác và không báo thành công. Sau khi các thao tác
+  có thể chờ khóa hoàn tất (kể cả kiểm ràng buộc hoãn), máy chủ xét
+  lượt cho phép và gửi lệnh COMMIT dưới cùng khóa ngắn mà monitor
+  dùng để đóng cổng. Không giữ khóa cổng trong lúc chờ
+  PostgreSQL trả lời. COMMIT đã gửi hợp lệ trước khi đóng cổng vẫn
+  có thể hoàn tất; không báo ngược thành thất bại. Không ghi giá trị
+  khóa/DSN vào thông báo hoặc log.
 - `api verify-integrity` (và kiểm triển khai `schema-version`) chỉ đọc,
   cần DSN cục bộ và khóa. Mã khác 0 hoặc health 503: dừng ghi, kiểm các
   bí mật từ kho, đối chiếu bản sao K10. Không sửa tay sổ/thẻ xác thực.
@@ -67,6 +75,10 @@ Kiểm thử chỉ dùng dữ liệu giả: schema 029/030 và schema ghi 030 sa
 role app không thể disable trigger/drop bảng, thao tác hợp lệ chạy được,
 khóa sai khi khởi động/định kỳ/giao dịch không để lại ghi dở, K10 phục hồi
 ra DB có ràng buộc đúng, dấu chéo giữa hai cụm khởi tạo độc lập bị từ
-chối và request bị giữ không ngăn được monitor/health. Trước dữ liệu thật: nghiệm thu DBA/app ACL và khóa
+chối. Xác nhận tiêu hủy sai toàn vẹn không thay dữ liệu kể cả khi gửi
+lại cùng khóa. Test giữ khóa PostgreSQL chứng minh giao dịch bị chặn
+sau một lần đóng cổng (kể cả đã mở lại), trong khi monitor/health vẫn
+hoạt động; giao dịch giữ nguyên lượt cho phép hợp lệ được commit.
+Trước dữ liệu thật: nghiệm thu DBA/app ACL và khóa
 trên máy cài Windows, backup/restore thực hành trên DB giả, và kiểm lượng dữ
 liệu sổ trong thời gian cho phép của probe.

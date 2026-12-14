@@ -8,6 +8,8 @@ use drug_sales::{fixture, payment};
 mod identity;
 #[path = "../common/integrity.rs"]
 mod integrity;
+#[path = "controlled_monitor.rs"]
+mod monitor;
 
 const QUERY: &str = "controlled-stock/query";
 const POLICY: &str = "controlled-stock/policy";
@@ -109,6 +111,7 @@ async fn k15_counts(a: &App) -> Vec<i64> {
         "SELECT ARRAY[(SELECT count(*) FROM v2.drug_return_requests),
             (SELECT count(*) FROM v2.drug_rejections), (SELECT count(*) FROM v2.drug_refunds),
             (SELECT count(*) FROM v2.drug_cancellations), (SELECT count(*) FROM v2.stock_return_disposals),
+            (SELECT count(*) FROM v2.stock_disposal_acknowledgments),
             (SELECT count(*) FROM v2.transfer_references), (SELECT count(*) FROM v2.audit_log),
             (SELECT count(*) FROM v2.request_receipts), (SELECT count(*) FROM v2.stock_entries),
             (SELECT count(*) FROM v2.controlled_ledger)]",
@@ -179,10 +182,80 @@ async fn guarded_adjustment(a: &App, actor: &str, path: &str, body: Value) -> Va
     let after = k15_counts(a).await;
     a.db.execute(set_tag, &[&bad]).await.unwrap();
     a.send(actor, "POST", path, &key, body.clone(), 503).await;
+    // A changed payload would return 409 before commit. With a bad key,
+    // 503 must win even over that conflict: verify before receipt lookup.
+    let mut changed = body.clone();
+    changed["reason"] = json!("Lý do giả khác");
+    a.send(actor, "POST", path, &key, changed.clone(), 503)
+        .await;
     a.db.execute(set_tag, &[&good]).await.unwrap();
+    assert_eq!(
+        a.send(actor, "POST", path, &key, changed, 409).await["code"],
+        "IDEMPOTENCY_CONFLICT"
+    );
     assert_eq!(a.send(actor, "POST", path, &key, body, 200).await, saved);
     assert_eq!(k15_counts(a).await, after);
     saved
+}
+
+#[tokio::test]
+async fn kn2_k15_dispose_checks_before_replay_and_rolls_back_ack_audit_and_receipt() {
+    let f = fixture().await;
+    let (a, m, r) = (&f.app, &f.manager, &f.reception);
+    let keeper = a.actor("stockkeeper").await;
+    f.stock("GIẢ-HỦY-KN2", "2030-04-02", 4).await;
+    f.prices(0, 100).await;
+    for controlled in [false, true] {
+        if controlled {
+            a.post(m, POLICY, policy(0, Some(3))).await;
+        }
+        let visit = f.visit(true, true, 1).await;
+        let sale = a
+            .post(
+                r,
+                "drug-sales/pay",
+                payment(&f.preview(visit, 1).await, 1, "cash", Value::Null),
+            )
+            .await;
+        let request = a
+            .post(
+                r,
+                "drug-sales/request",
+                json!({
+                    "sale_id":sale["sale_id"], "reason":"Trả giả",
+                    "items":[{"drug_code":"FAKE01","quantity":1,"returned":0}]
+                }),
+            )
+            .await;
+        let refund = a
+            .post(
+                m,
+                "drug-sales/approve",
+                json!({"request_id":request["request_id"],"reason":"Duyệt giả","method":"cash"}),
+            )
+            .await;
+        // Approval already posted a non-stock disposal. Confirming it is
+        // a separate operation: it cannot change the lot balance again.
+        let ack = guarded_adjustment(
+            a,
+            &keeper,
+            "drug-sales/dispose",
+            json!({"refund_id":refund["refund_id"],"reason":"Xác nhận tiêu hủy giả"}),
+        )
+        .await;
+        assert_eq!(
+            ack,
+            json!({"refund_id":refund["refund_id"],"acknowledged":true})
+        );
+    }
+    a.check(
+        "SELECT (SELECT count(*) FROM v2.stock_disposal_acknowledgments)=2
+         AND (SELECT count(*) FROM v2.stock_return_disposals)=2
+         AND (SELECT count(*) FROM v2.audit_log WHERE action='stock.disposal_ack')=2
+         AND (SELECT count(*) FROM v2.request_receipts WHERE operation='sale.dispose')=2",
+    )
+    .await;
+    reconciled(a, m, &[2]).await;
 }
 
 #[tokio::test]

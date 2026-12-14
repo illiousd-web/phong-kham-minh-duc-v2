@@ -174,9 +174,9 @@ impl Session<'_> {
         if !(32..=64).contains(&key.len()) || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(Error::KeyRequired);
         }
-        // K15 returns and cancellations never put units back in stock, so
-        // they bypass lock_stock. Guard the entire financial workflow, even
-        // ordinary or mixed sales, before replay and again at Session::commit.
+        // K15 returns, cancellations and disposal acknowledgments don't
+        // move stock, so they bypass lock_stock. Guard all five operations
+        // even on ordinary/mixed sales, before replay and at Session::commit.
         if matches!(
             command,
             Creation::Sale(
@@ -184,6 +184,7 @@ impl Session<'_> {
                     | sales::Command::Approve(_)
                     | sales::Command::Reject(_)
                     | sales::Command::Cancel(_)
+                    | sales::Command::Dispose(_)
             )
         ) {
             self.guard_controlled().await?;

@@ -1,13 +1,6 @@
 //! One gate per listener. Database-backed "read" endpoints may extend sessions;
 //! pause all such operations while verification is failing.
-use std::{
-    future::Future,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{future::Future, time::Duration};
 
 use axum::{
     Json, Router,
@@ -22,37 +15,33 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 const PERIOD: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone)]
-pub struct IntegrityGate(Arc<AtomicBool>);
+pub struct IntegrityGate(store::auth::CommitGate);
 
 impl IntegrityGate {
     pub fn protect(router: Router, expires: Option<i64>) -> (Router, Self) {
-        let gate = Self(Arc::new(AtomicBool::new(true)));
+        let gate = Self(store::auth::CommitGate::default());
         let shared = gate.clone();
         let guarded = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
             let shared = shared.clone();
             async move {
                 let health = req.uri().path() == "/api/v2/health";
-                if let Some(response) = shared.rejection(health, expires) {
-                    return response;
-                }
-                // No lock/permit spans a slow upload or database operation.
-                // The registered routes recheck admission after body extraction.
-                req.extensions_mut().insert(shared.clone());
+                let Some(ticket) = shared.0.admit() else {
+                    return blocked(health, expires);
+                };
+                // Keep the original epoch through body extraction and commit.
+                // The ticket is a value, not a lock on the monitor or health.
+                req.extensions_mut().insert(ticket.clone());
                 let response = next.run(req).await;
                 // Do not return a stale healthy response if the gate closed
                 // during the probe. Never rewrite a committed write's response.
-                if health {
-                    shared.rejection(true, expires).unwrap_or(response)
+                if health && ticket.check().is_err() {
+                    blocked(true, expires)
                 } else {
                     response
                 }
             }
         }));
         (guarded, gate)
-    }
-
-    pub(super) fn rejection(&self, health: bool, expires: Option<i64>) -> Option<Response> {
-        (!self.0.load(Ordering::Acquire)).then(|| blocked(health, expires))
     }
 
     pub async fn monitor(&self, url: &str, changed: impl Fn(bool)) {
@@ -75,14 +64,14 @@ impl IntegrityGate {
             // The DB probe has its own deadline. Publish only completed
             // verdicts; never wait for in-flight HTTP handlers to drain.
             let good = verify().await;
-            if self.0.swap(good, Ordering::AcqRel) != good {
+            if self.0.publish(good) {
                 changed(good);
             }
         }
     }
 }
 
-fn blocked(health: bool, expires: Option<i64>) -> Response {
+pub(super) fn blocked(health: bool, expires: Option<i64>) -> Response {
     let mut body = json!({
         "code":"KN2_INTEGRITY_FAILED",
         "message":"Không xác minh được toàn vẹn CSDL. Đã khóa ghi; liên hệ quản trị viên kiểm tra quy trình KN2/K10.",
@@ -107,7 +96,10 @@ fn blocked(health: bool, expires: Option<i64>) -> Response {
 mod tests {
     use super::*;
     use axum::{body::Body, http::Request as HttpRequest, routing::post};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
     use tower::ServiceExt;
 
     #[tokio::test(start_paused = true)]
