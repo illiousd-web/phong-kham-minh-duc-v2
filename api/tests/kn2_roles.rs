@@ -22,6 +22,7 @@ async fn dedicated_owner_and_runtime_login_enforce_least_privilege() {
               CREATE ROLE v2_api_test_owner LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
            END IF;
          END $$;
+         GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO v2_api_test_owner;
          DROP SCHEMA IF EXISTS v2 CASCADE;
          ALTER DATABASE v2_api_test OWNER TO v2_api_test_owner;",
         )

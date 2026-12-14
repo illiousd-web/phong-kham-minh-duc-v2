@@ -26,13 +26,26 @@
    các cụm cũ có quyền CREATE trên schema public cho mọi người, DBA
    kiểm tra và thu hồi quyền đó trong **DB riêng của V2** trước khi cấp
    quyền dịch vụ. App chỉ cần CONNECT trên DB, không cần CREATE.
-4. Mở phiên bảo trì riêng. Nạp `V2_OWNER_DATABASE_URL` và
+4. Trong đúng DB đích, DBA kiểm hai vai đọc được định danh cụm. Nếu
+   cấu hình đã thu hẹp quyền mặc định và hai vai thiếu quyền, chỉ cấp
+   EXECUTE trên hàm sau (thay tên ví dụ cho đúng vai owner/app):
+
+   ```sql
+   GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system()
+       TO minhduc_v2_owner, minhduc_v2_app;
+   ```
+
+   Chỉ cấp quyền trên hàm này, không cấp `pg_monitor`, superuser hay
+   quyền cấp tiếp. Xem [tài liệu PostgreSQL](https://www.postgresql.org/docs/17/functions-info.html#FUNCTIONS-CONTROLDATA)
+   về trường `system_identifier`. Kiểm bước này cả trên cụm mới chuẩn bị
+   nhận bản phục hồi K10. Thiếu quyền thì không khởi động và không đóng dấu.
+5. Mở phiên bảo trì riêng. Nạp `V2_OWNER_DATABASE_URL` và
    `V2_INTEGRITY_KEY` từ kho bí mật, chạy `api migrate` thủ công. Đây
    là đường cấp quyền sau migration; chạy lại khi đã đúng quyền không
    thay đổi dữ liệu. Nếu DBA chưa tạo vai app, có thể chuẩn bị schema
    ngoại tuyến nhưng không thể khởi động dịch vụ: tạo vai, chạy lại
    migrate. Không sửa bảng phân quyền bằng tay để né kiểm tra.
-5. Đóng phiên bảo trì. Nạp `V2_DATABASE_URL` của **app** cùng khóa toàn
+6. Đóng phiên bảo trì. Nạp `V2_DATABASE_URL` của **app** cùng khóa toàn
    vẹn vào cấu hình dịch vụ đã bảo vệ ACL. Không đưa DSN owner vào dịch
    vụ. Kiểm tra khởi động và health như [triển khai](TRIEN_KHAI.md).
    [K10](SAO_LUU.md) dùng phiên bảo trì riêng với DSN owner và cấp lại

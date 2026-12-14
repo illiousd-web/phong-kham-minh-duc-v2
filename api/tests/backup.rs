@@ -15,6 +15,8 @@ use tokio::{net::TcpStream, task::JoinHandle};
 use tokio_postgres::{Client, Config, NoTls, config::Host};
 use tower::ServiceExt;
 
+#[path = "backup/kn2_clusters.rs"]
+mod kn2_clusters;
 #[path = "common/roles.rs"]
 mod roles;
 #[path = "../../store/tests/fixtures/ecg_pdf.rs"]
@@ -1224,6 +1226,7 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
     let rebound: bool = restored.db.query_one(
         "SELECT tag<>$1 AND database_name=current_database() AND schema_oid='v2'::regnamespace::oid::bigint
              AND database_oid=(SELECT oid::bigint FROM pg_database WHERE datname=current_database())
+             AND system_identifier=(SELECT system_identifier FROM pg_catalog.pg_control_system())
            FROM v2.legacy_binding WHERE singleton",
         &[&source_seal]).await.unwrap().get(0);
     assert!(

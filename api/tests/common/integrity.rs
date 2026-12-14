@@ -6,7 +6,7 @@ use tokio_postgres::Client;
 
 pub async fn wrong_tag(db: &Client) -> Vec<u8> {
     let row = db.query_one(
-        "SELECT database_name,database_oid,schema_oid,nonce,tag
+        "SELECT database_name,database_oid,schema_oid,nonce,tag,system_identifier
          FROM v2.legacy_binding
          WHERE database_name='v2_api_test' AND current_database()=database_name
            AND NOT EXISTS (SELECT FROM v2.controlled_identity_events WHERE reason='legacy_binding')",
@@ -16,10 +16,12 @@ pub async fn wrong_tag(db: &Client) -> Vec<u8> {
     let oid: i64 = row.get(1);
     let schema: i64 = row.get(2);
     let nonce: &[u8] = row.get(3);
+    let system_identifier: i64 = row.get(5);
     let proof = |bytes: &[u8]| {
         let mut mac = Hmac::<Sha256>::new_from_slice(bytes).unwrap();
-        mac.update(b"minhduc-v2/kn2/legacy-binding/v1\0");
+        mac.update(b"minhduc-v2/kn2/legacy-binding/v2\0");
         mac.update(nonce);
+        mac.update(&system_identifier.to_be_bytes());
         mac.update(&oid.to_be_bytes());
         mac.update(&schema.to_be_bytes());
         mac.update(&(name.len() as u64).to_be_bytes());

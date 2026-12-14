@@ -21,16 +21,20 @@ deploy và không gửi SMS/Zalo.
   app và bảo trì K10; không tự đổi khóa, không có giá trị mặc định. Với SCM,
   chỉ nạp khóa và DSN app vào `service.env` đã bảo vệ ACL.
 - Migration 030 tạo ràng buộc DB `v2.legacy_binding` và chốt bằng HMAC-SHA-256
-  trên định danh DB/schema, nonce và tập sự kiện `legacy_binding` K24 theo
+  trên định danh cụm PostgreSQL (`pg_control_system().system_identifier`),
+  tên/OID DB, OID schema, nonce và tập sự kiện `legacy_binding` K24 theo
   thứ tự ổn định (kể cả tập rỗng). Không chốt lại DB đã ghi 030 nếu thiếu
   hoặc sai ràng buộc. Trình xác minh đồng thời kiểm cấu trúc K24/KN2 và đối
   soát sổ thuốc kiểm soát với biến động kho.
 - Kiểm trước listener/worker, rồi mỗi 5 phút và trong giao dịch ghi liên
-  quan thuốc kiểm soát. Sai khóa/hỏng toàn vẹn khiến tiến trình không mở
-  cổng lúc khởi động; khi đã chạy thì health 503 và đóng thao tác qua API
-  đến lần xác minh đạt. Giao dịch song song không được ghi thành công khi
-  kiểm trong chính giao dịch đó thất bại. Thông báo chỉ nêu nguyên nhân
-  nhóm và hướng xử lý, không ghi nội dung khóa/DSN.
+  quan thuốc kiểm soát. Các đường hoàn/hủy K15, kể cả duyệt hoàn, kiểm
+  trong giao dịch trước commit; nếu không đạt thì không ghi khoản tiền,
+  trạng thái, audit hay biên nhận gửi lại. Sai khóa/hỏng toàn vẹn khiến
+  tiến trình không mở cổng lúc khởi động. Khi đang chạy, monitor/health
+  có thời hạn riêng, không chờ khóa do request giữ; khi monitor phát
+  hiện lỗi thì trả 503 cho yêu cầu mới đến lần xác minh đạt. Các thao
+  tác đã bắt đầu không bị hủy tùy tiện; giao dịch được bảo vệ vẫn kiểm
+  toàn vẹn trước commit. Không ghi giá trị khóa/DSN vào thông báo hoặc log.
 - `api verify-integrity` (và kiểm triển khai `schema-version`) chỉ đọc,
   cần DSN cục bộ và khóa. Mã khác 0 hoặc health 503: dừng ghi, kiểm các
   bí mật từ kho, đối chiếu bản sao K10. Không sửa tay sổ/thẻ xác thực.
@@ -42,8 +46,13 @@ kiểm manifest, dùng `api restore` theo [SAO_LUU.md](SAO_LUU.md). Bản sao
 schema 030 chứa ràng buộc nguồn bên trong dữ liệu đã mã hóa/xác thực;
 K10 kiểm ràng buộc theo nguồn, phát hành lại cho đích trong giao dịch phục
 hồi, rồi mới cho kết nối lại. DB có số 030 nhưng thiếu/hỏng ràng buộc hoặc
-mang ràng buộc từ DB khác phải bị từ chối; không tự phục hồi lúc khởi động
-hoặc tự chạy migrate.
+mang ràng buộc từ DB/cụm độc lập khác phải bị từ chối, kể cả khi tên DB
+và OID trùng nhau. Không tự khôi phục lúc khởi động hay chạy migrate để
+ghi đè dấu. Bản sao vật lý/replica giữ cùng system identifier được xem là
+cùng định danh cụm; yêu cầu hai cụm độc lập cần hai lần khởi tạo riêng.
+DB/bản sao 030 từ head thử nghiệm trước thay đổi này không tương thích:
+dựng lại từ dữ liệu giả hoặc phục hồi bản 029 bằng binary tương ứng rồi
+migrate thủ công. Không ghi tay tăng số hoặc đổi dấu cho qua.
 
 Quyền app không ngăn được DBA/superuser PostgreSQL có quyền hệ điều hành
 và bí mật vận hành. Phải giữ riêng quyền owner và cả hai khóa; không dùng
@@ -57,6 +66,7 @@ thủ công có sao lưu trước.
 Kiểm thử chỉ dùng dữ liệu giả: schema 029/030 và schema ghi 030 sai,
 role app không thể disable trigger/drop bảng, thao tác hợp lệ chạy được,
 khóa sai khi khởi động/định kỳ/giao dịch không để lại ghi dở, K10 phục hồi
-ra DB có ràng buộc đúng. Trước dữ liệu thật: nghiệm thu DBA/app ACL và khóa
+ra DB có ràng buộc đúng, dấu chéo giữa hai cụm khởi tạo độc lập bị từ
+chối và request bị giữ không ngăn được monitor/health. Trước dữ liệu thật: nghiệm thu DBA/app ACL và khóa
 trên máy cài Windows, backup/restore thực hành trên DB giả, và kiểm lượng dữ
 liệu sổ trong thời gian cho phép của probe.

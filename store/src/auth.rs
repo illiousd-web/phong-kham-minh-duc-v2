@@ -557,8 +557,8 @@ impl<'a> Session<'a> {
         })
     }
 
-    // Called under the K8 catalog lock. Only sales touching controlled
-    // drugs pay for the check; multiple lots share one transaction.
+    // Called under the K8 lock for controlled inventory and also by K15
+    // returns/cancellations without a stock movement. Check once on entry.
     pub(crate) async fn guard_controlled(&self) -> Result<()> {
         if !self.controlled.load(Ordering::Relaxed) {
             crate::integrity::verify_integrity(&self.tx)

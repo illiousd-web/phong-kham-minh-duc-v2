@@ -1,6 +1,13 @@
 //! One gate per listener. Database-backed "read" endpoints may extend sessions;
 //! pause all such operations while verification is failing.
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -10,35 +17,42 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::json;
-use tokio::{
-    sync::RwLock,
-    time::{Instant, MissedTickBehavior, interval_at},
-};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 const PERIOD: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone)]
-pub struct IntegrityGate(Arc<RwLock<bool>>);
+pub struct IntegrityGate(Arc<AtomicBool>);
 
 impl IntegrityGate {
     pub fn protect(router: Router, expires: Option<i64>) -> (Router, Self) {
-        let gate = Self(Arc::new(RwLock::new(true)));
+        let gate = Self(Arc::new(AtomicBool::new(true)));
         let shared = gate.clone();
-        let guarded = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let guarded = router.layer(middleware::from_fn(move |mut req: Request, next: Next| {
             let shared = shared.clone();
             async move {
-                let pass = shared.0.read().await;
-                if !*pass {
-                    let health = req.uri().path() == "/api/v2/health";
-                    return blocked(health, expires);
+                let health = req.uri().path() == "/api/v2/health";
+                if let Some(response) = shared.rejection(health, expires) {
+                    return response;
                 }
-                // Keep the permit until all request-side DB writes have finished.
+                // No lock/permit spans a slow upload or database operation.
+                // The registered routes recheck admission after body extraction.
+                req.extensions_mut().insert(shared.clone());
                 let response = next.run(req).await;
-                drop(pass);
-                response
+                // Do not return a stale healthy response if the gate closed
+                // during the probe. Never rewrite a committed write's response.
+                if health {
+                    shared.rejection(true, expires).unwrap_or(response)
+                } else {
+                    response
+                }
             }
         }));
         (guarded, gate)
+    }
+
+    pub(super) fn rejection(&self, health: bool, expires: Option<i64>) -> Option<Response> {
+        (!self.0.load(Ordering::Acquire)).then(|| blocked(health, expires))
     }
 
     pub async fn monitor(&self, url: &str, changed: impl Fn(bool)) {
@@ -58,11 +72,10 @@ impl IntegrityGate {
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            // Don't race a new write with transition to the closed state.
-            let mut guard = self.0.write().await;
+            // The DB probe has its own deadline. Publish only completed
+            // verdicts; never wait for in-flight HTTP handlers to drain.
             let good = verify().await;
-            if *guard != good {
-                *guard = good;
+            if self.0.swap(good, Ordering::AcqRel) != good {
                 changed(good);
             }
         }
@@ -94,7 +107,7 @@ fn blocked(health: bool, expires: Option<i64>) -> Response {
 mod tests {
     use super::*;
     use axum::{body::Body, http::Request as HttpRequest, routing::post};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use tower::ServiceExt;
 
     #[tokio::test(start_paused = true)]
@@ -142,5 +155,84 @@ mod tests {
         assert_eq!(write().await.unwrap().status(), StatusCode::NO_CONTENT);
         assert_eq!(probes.load(Ordering::Relaxed), 2);
         task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_monitor_does_not_block_health_and_late_body_rechecks_gate() {
+        use tokio::{
+            sync::Notify,
+            time::{advance, timeout},
+        };
+        let waiting = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        // Pause between admission and the real registered route, like a body
+        // which has not finished uploading. No real login or DB is needed.
+        let slow = crate::router(String::new()).layer(middleware::from_fn({
+            let (waiting, resume) = (waiting.clone(), resume.clone());
+            move |req: Request, next: Next| {
+                let (waiting, resume) = (waiting.clone(), resume.clone());
+                async move {
+                    if req.uri().path() == "/api/v2/health" {
+                        return StatusCode::OK.into_response();
+                    }
+                    waiting.notify_one();
+                    resume.notified().await;
+                    next.run(req).await
+                }
+            }
+        }));
+        let (router, gate) = IntegrityGate::protect(slow, None);
+        let late = tokio::spawn(
+            router.clone().oneshot(
+                HttpRequest::post("/api/v2/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
+        let bound = Duration::from_secs(1);
+        timeout(bound, waiting.notified()).await.unwrap();
+        let verifying = Arc::new(Notify::new());
+        let verdict = Arc::new(Notify::new());
+        let published = Arc::new(Notify::new());
+        let monitor = tokio::spawn({
+            let published = published.clone();
+            let (gate, verifying, verdict) = (gate.clone(), verifying.clone(), verdict.clone());
+            async move {
+                gate.schedule(
+                    || async {
+                        verifying.notify_one();
+                        verdict.notified().await;
+                        false
+                    },
+                    |_| published.notify_one(),
+                )
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+        advance(PERIOD).await;
+        timeout(bound, verifying.notified())
+            .await
+            .expect("monitor blocked by pending request");
+        // Simulate a separate, already-ready health handler while the monitor
+        // is waiting on I/O. A lock read here would hang behind the verifier.
+        let health = || async {
+            let request = HttpRequest::get("/api/v2/health")
+                .body(Body::empty())
+                .unwrap();
+            timeout(bound, router.clone().oneshot(request))
+                .await
+                .unwrap()
+                .unwrap()
+                .status()
+        };
+        assert_eq!(health().await, StatusCode::OK);
+        verdict.notify_one();
+        timeout(bound, published.notified()).await.unwrap();
+        assert_eq!(health().await, StatusCode::SERVICE_UNAVAILABLE);
+        resume.notify_one();
+        let delayed = timeout(bound, late).await.unwrap().unwrap().unwrap();
+        assert_eq!(delayed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        monitor.abort();
     }
 }

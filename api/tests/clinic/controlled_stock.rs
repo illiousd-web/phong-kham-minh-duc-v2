@@ -102,6 +102,160 @@ async fn kn2_bad_proof_before_or_inside_controlled_issue_rolls_back_the_entire_r
     reconciled(a, m, &[2]).await;
 }
 
+// All of these are append-only. Compare counts before and after every
+// failure, including the transfer claim, disposal, audit and receipt.
+async fn k15_counts(a: &App) -> Vec<i64> {
+    a.db.query_one(
+        "SELECT ARRAY[(SELECT count(*) FROM v2.drug_return_requests),
+            (SELECT count(*) FROM v2.drug_rejections), (SELECT count(*) FROM v2.drug_refunds),
+            (SELECT count(*) FROM v2.drug_cancellations), (SELECT count(*) FROM v2.stock_return_disposals),
+            (SELECT count(*) FROM v2.transfer_references), (SELECT count(*) FROM v2.audit_log),
+            (SELECT count(*) FROM v2.request_receipts), (SELECT count(*) FROM v2.stock_entries),
+            (SELECT count(*) FROM v2.controlled_ledger)]",
+        &[],
+    ).await.unwrap().get(0)
+}
+
+async fn guarded_adjustment(a: &App, actor: &str, path: &str, body: Value) -> Value {
+    let key = random();
+    let before = k15_counts(a).await;
+    let good: Vec<u8> =
+        a.db.query_one("SELECT tag FROM v2.legacy_binding", &[])
+            .await
+            .unwrap()
+            .get(0);
+    let bad = integrity::wrong_tag(&a.db).await;
+    let set_tag = "UPDATE v2.legacy_binding SET tag=$1";
+    a.db.execute(set_tag, &[&bad]).await.unwrap();
+    a.send(actor, "POST", path, &key, body.clone(), 503).await;
+    a.db.execute(set_tag, &[&good]).await.unwrap();
+    assert_eq!(k15_counts(a).await, before);
+
+    a.db.batch_execute("ALTER TABLE v2.controlled_ledger DISABLE TRIGGER keep_controlled_ledger")
+        .await
+        .unwrap();
+    a.send(actor, "POST", path, &key, body.clone(), 503).await;
+    a.db.batch_execute("ALTER TABLE v2.controlled_ledger ENABLE TRIGGER keep_controlled_ledger")
+        .await
+        .unwrap();
+    assert_eq!(k15_counts(a).await, before);
+
+    // Damage only this transaction, after the last write: a separate
+    // connection would not see the wrong-key tag or missing KN2 constraint.
+    for fault in [
+        format!(
+            "UPDATE v2.legacy_binding SET tag=decode('{}','hex')",
+            hex::encode(&bad)
+        ),
+        "ALTER TABLE v2.legacy_binding DROP CONSTRAINT legacy_binding_tag_check".to_owned(),
+    ] {
+        a.db.batch_execute(&format!(
+            "CREATE SEQUENCE v2.kn2_test_seen;
+             CREATE FUNCTION v2.kn2_test_after_receipt() RETURNS trigger
+                LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$ BEGIN
+                  {fault}; PERFORM nextval('v2.kn2_test_seen'); RETURN NEW; END; $$;
+             CREATE TRIGGER kn2_test_after_receipt AFTER INSERT ON v2.request_receipts
+               FOR EACH ROW EXECUTE FUNCTION v2.kn2_test_after_receipt()"
+        ))
+        .await
+        .unwrap();
+        a.send(actor, "POST", path, &key, body.clone(), 503).await;
+        // nextval survives rollback: prove the handler reached its receipt
+        // write, rather than rejecting the fixture at an earlier check.
+        a.check("SELECT is_called FROM v2.kn2_test_seen").await;
+        a.db.batch_execute(
+            "DROP TRIGGER kn2_test_after_receipt ON v2.request_receipts;
+             DROP FUNCTION v2.kn2_test_after_receipt();
+             DROP SEQUENCE v2.kn2_test_seen",
+        )
+        .await
+        .unwrap();
+        assert_eq!(k15_counts(a).await, before);
+    }
+
+    // No manual repair: both the bad tag and the business transaction rolled
+    // back. Reuse the original idempotency key, then check replay too.
+    let saved = a.send(actor, "POST", path, &key, body.clone(), 200).await;
+    let after = k15_counts(a).await;
+    a.db.execute(set_tag, &[&bad]).await.unwrap();
+    a.send(actor, "POST", path, &key, body.clone(), 503).await;
+    a.db.execute(set_tag, &[&good]).await.unwrap();
+    assert_eq!(a.send(actor, "POST", path, &key, body, 200).await, saved);
+    assert_eq!(k15_counts(a).await, after);
+    saved
+}
+
+#[tokio::test]
+async fn kn2_k15_returns_refunds_and_cancellations_recheck_before_commit() {
+    let f = fixture().await;
+    let (a, m, r) = (&f.app, &f.manager, &f.reception);
+    f.stock("GIẢ-KN2", "2030-04-02", 6).await;
+    f.prices(0, 100).await;
+    // In both cases K15 has no physical stock movement on return or void.
+    // The first sale is ordinary and the second one controlled.
+    for controlled in [false, true] {
+        if controlled {
+            a.post(m, POLICY, policy(0, Some(3))).await;
+        }
+        let visit = f.visit(true, true, 2).await;
+        let sale = a
+            .post(
+                r,
+                "drug-sales/pay",
+                payment(&f.preview(visit, 2).await, 2, "cash", Value::Null),
+            )
+            .await;
+        let request = guarded_adjustment(
+            a,
+            r,
+            "drug-sales/request",
+            json!({
+                "sale_id":sale["sale_id"],"reason":"Trả giả",
+                "items":[{"drug_code":"FAKE01","quantity":1,"returned":0}]
+            }),
+        )
+        .await;
+        if controlled {
+            let refund = guarded_adjustment(
+                a,
+                m,
+                "drug-sales/approve",
+                json!({
+                    "request_id":request["request_id"],"reason":"Duyệt hoàn giả",
+                    "method":"transfer","transaction_code":"KN2-GIA-HOAN"
+                }),
+            )
+            .await;
+            assert_eq!(refund["amount"], 100);
+        } else {
+            guarded_adjustment(
+                a,
+                m,
+                "drug-sales/reject",
+                json!({"request_id":request["request_id"],"reason":"Từ chối giả"}),
+            )
+            .await;
+            guarded_adjustment(
+                a,
+                m,
+                "drug-sales/cancel",
+                json!({"sale_id":sale["sale_id"],"reason":"Hủy giả"}),
+            )
+            .await;
+        }
+    }
+    a.check(
+        "SELECT (SELECT count(*) FROM v2.drug_return_requests)=2
+        AND (SELECT count(*) FROM v2.drug_rejections)=1
+        AND (SELECT count(*) FROM v2.drug_cancellations)=1
+        AND (SELECT count(*) FROM v2.drug_refunds)=1
+        AND (SELECT count(*) FROM v2.transfer_references WHERE source='drug_refund')=1
+        AND (SELECT count(*) FROM v2.stock_return_disposals)=1",
+    )
+    .await;
+    reconciled(a, m, &[2]).await;
+}
+
 #[tokio::test]
 async fn k24_policy_authorization_validation_idempotency_and_audit() {
     let f = fixture().await;

@@ -734,7 +734,6 @@ async fn kn2_binary_requires_real_030_valid_binding_right_key_and_non_owner() {
 #[tokio::test]
 async fn kn2_periodic_real_binding_failure_and_recovery_gate_writes() {
     use axum::{
-        Router,
         body::Body,
         http::{Request, StatusCode},
         routing::post,
@@ -762,17 +761,37 @@ async fn kn2_periodic_real_binding_failure_and_recovery_gate_writes() {
 
     let handled = Arc::new(AtomicUsize::new(0));
     let counted = handled.clone();
+    // Hold a distinct advisory lock on the disposable database. The slow
+    // request uses an actual app connection and cannot finish until released.
+    db.query_one("SELECT pg_advisory_lock(20261212,9730)", &[])
+        .await
+        .unwrap();
+    let slow_db = Arc::new(store::connect(&app_url).await.unwrap());
     let (router, gate) = api::IntegrityGate::protect(
-        Router::new().route(
-            "/write",
-            post(move || {
-                let counted = counted.clone();
-                async move {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::NO_CONTENT
-                }
-            }),
-        ),
+        api::router(app_url.clone())
+            .route(
+                "/slow",
+                post(move || {
+                    let slow_db = slow_db.clone();
+                    async move {
+                        slow_db
+                            .query_one("SELECT pg_advisory_xact_lock(20261212,9730)", &[])
+                            .await
+                            .unwrap();
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/write",
+                post(move || {
+                    let counted = counted.clone();
+                    async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            ),
         None,
     );
     let write = || {
@@ -780,6 +799,34 @@ async fn kn2_periodic_real_binding_failure_and_recovery_gate_writes() {
             .clone()
             .oneshot(Request::post("/write").body(Body::empty()).unwrap())
     };
+    let slow = tokio::spawn(
+        router
+            .clone()
+            .oneshot(Request::post("/slow").body(Body::empty()).unwrap()),
+    );
+    // Synchronize on PostgreSQL's lock graph, not a timing assumption.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !db.query_one(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted
+               AND classid=20261212 AND objid=9730 AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            &[]
+        ).await.unwrap().get::<_,bool>(0) {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("slow request never reached database lock");
+    let health = || async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            router
+                .clone()
+                .oneshot(Request::get("/api/v2/health").body(Body::empty()).unwrap()),
+        )
+        .await
+        .expect("health must not queue behind /slow")
+        .unwrap()
+        .status()
+    };
+    assert_eq!(health().await, StatusCode::OK);
     let (changed, mut states) = tokio::sync::mpsc::unbounded_channel();
     let monitor = tokio::spawn(async move {
         gate.monitor(&app_url, |healthy| changed.send(healthy).unwrap())
@@ -807,6 +854,8 @@ async fn kn2_periodic_real_binding_failure_and_recovery_gate_writes() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(handled.load(Ordering::SeqCst), 1);
+    assert!(!slow.is_finished());
+    assert_eq!(health().await, StatusCode::SERVICE_UNAVAILABLE);
 
     db.execute("UPDATE v2.legacy_binding SET tag=$1", &[&tag])
         .await
@@ -826,6 +875,18 @@ async fn kn2_periodic_real_binding_failure_and_recovery_gate_writes() {
     );
     assert_eq!(write().await.unwrap().status(), StatusCode::NO_CONTENT);
     assert_eq!(handled.load(Ordering::SeqCst), 2);
+    assert!(!slow.is_finished());
+    assert_eq!(health().await, StatusCode::OK);
+    db.query_one("SELECT pg_advisory_unlock(20261212,9730)", &[])
+        .await
+        .unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), slow)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::NO_CONTENT);
+    assert_eq!(health().await, StatusCode::OK);
     monitor.abort();
     let _ = monitor.await;
     db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();

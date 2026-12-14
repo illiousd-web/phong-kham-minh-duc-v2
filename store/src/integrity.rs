@@ -40,13 +40,18 @@ struct Database {
     name: String,
     oid: i64,
     schema: i64,
+    system_identifier: i64,
 }
 
 impl Database {
     async fn current(tx: &Transaction<'_>) -> Result<Self> {
+        // OIDs are only unique within one cluster. Fetch its identity from
+        // PostgreSQL itself, never from the archive, a GUC or a fallback.
+        // Missing EXECUTE permission must also fail verification.
         let row = tx
             .query_one(
-                "SELECT datname::text, oid::bigint, 'v2'::regnamespace::oid::bigint
+                "SELECT datname::text, oid::bigint, 'v2'::regnamespace::oid::bigint,
+                        (SELECT system_identifier FROM pg_catalog.pg_control_system())
                  FROM pg_catalog.pg_database WHERE datname=current_database()",
                 &[],
             )
@@ -56,6 +61,7 @@ impl Database {
             name: row.try_get(0).map_err(|_| INVALID)?,
             oid: row.try_get(1).map_err(|_| INVALID)?,
             schema: row.try_get(2).map_err(|_| INVALID)?,
+            system_identifier: row.try_get(3).map_err(|_| INVALID)?,
         })
     }
 
@@ -64,8 +70,9 @@ impl Database {
     // as wire bytes, independent of TimeZone and DateStyle on the connection.
     async fn proof(&self, tx: &Transaction<'_>, key: &Key, nonce: &[u8]) -> Result<Hmac<Sha256>> {
         let mut mac = Hmac::new_from_slice(key.0.as_ref()).map_err(|_| INVALID)?;
-        mac.update(b"minhduc-v2/kn2/legacy-binding/v1\0");
+        mac.update(b"minhduc-v2/kn2/legacy-binding/v2\0");
         mac.update(nonce);
+        mac.update(&self.system_identifier.to_be_bytes());
         mac.update(&self.oid.to_be_bytes());
         mac.update(&self.schema.to_be_bytes());
         mac.update(&(self.name.len() as u64).to_be_bytes());
@@ -102,7 +109,8 @@ impl Database {
 async fn authenticate(tx: &Transaction<'_>, key: &Key) -> Result<Database> {
     let row = tx
         .query_one(
-            "SELECT database_name,database_oid,schema_oid,nonce,tag,singleton FROM v2.legacy_binding",
+            "SELECT database_name,database_oid,schema_oid,nonce,tag,singleton,system_identifier
+             FROM v2.legacy_binding",
             &[],
         )
         .await
@@ -111,6 +119,7 @@ async fn authenticate(tx: &Transaction<'_>, key: &Key) -> Result<Database> {
         name: row.try_get(0).map_err(|_| INVALID)?,
         oid: row.try_get(1).map_err(|_| INVALID)?,
         schema: row.try_get(2).map_err(|_| INVALID)?,
+        system_identifier: row.try_get(6).map_err(|_| INVALID)?,
     };
     let nonce: &[u8] = row.try_get(3).map_err(|_| INVALID)?;
     let tag: &[u8] = row.try_get(4).map_err(|_| INVALID)?;
@@ -132,7 +141,14 @@ async fn bind(tx: &Transaction<'_>, key: &Key, statement: &str) -> Result<()> {
     let changed = tx
         .execute(
             statement,
-            &[&db.name, &db.oid, &db.schema, &&nonce[..], &&tag[..]],
+            &[
+                &db.name,
+                &db.oid,
+                &db.schema,
+                &&nonce[..],
+                &&tag[..],
+                &db.system_identifier,
+            ],
         )
         .await
         .map_err(|_| INVALID)?;
@@ -146,8 +162,8 @@ pub(crate) async fn initialize_integrity(tx: &Transaction<'_>) -> Result<()> {
     bind(
         tx,
         &key()?,
-        "INSERT INTO v2.legacy_binding(singleton,database_name,database_oid,schema_oid,nonce,tag)
-         VALUES(true,$1,$2,$3,$4,$5)",
+        "INSERT INTO v2.legacy_binding(singleton,database_name,database_oid,schema_oid,nonce,tag,system_identifier)
+         VALUES(true,$1,$2,$3,$4,$5,$6)",
     )
     .await
 }
@@ -158,8 +174,8 @@ pub(crate) async fn rebind_restored(tx: &Transaction<'_>) -> Result<()> {
     // Verify the source proof against the replayed events BEFORE rebinding.
     authenticate(tx, &key).await?;
     bind(tx, &key,
-        "UPDATE v2.legacy_binding SET database_name=$1,database_oid=$2,schema_oid=$3,nonce=$4,tag=$5
-         WHERE singleton").await
+        "UPDATE v2.legacy_binding SET database_name=$1,database_oid=$2,schema_oid=$3,nonce=$4,tag=$5,
+                                      system_identifier=$6 WHERE singleton").await
 }
 
 pub async fn verify_integrity(tx: &Transaction<'_>) -> Result<()> {
@@ -170,7 +186,16 @@ pub async fn verify_with_key(tx: &Transaction<'_>, key: &Key) -> Result<()> {
     tx.batch_execute("SET LOCAL search_path = pg_catalog; SET LOCAL quote_all_identifiers = off")
         .await
         .map_err(|_| INVALID)?;
-    if authenticate(tx, key).await? != Database::current(tx).await?
+    // This entry point is also called inside a business transaction, not
+    // only from startup: a still-valid MAC cannot excuse missing DDL guards.
+    let binding_layout: bool = tx
+        .query_one(include_str!("schema/kn2.sql"), &[])
+        .await
+        .map_err(|_| INVALID)?
+        .try_get(0)
+        .map_err(|_| INVALID)?;
+    if !binding_layout
+        || authenticate(tx, key).await? != Database::current(tx).await?
         || !crate::schema::checked_k24(tx).await.map_err(|_| INVALID)?
     {
         return Err(INVALID);

@@ -174,6 +174,20 @@ impl Session<'_> {
         if !(32..=64).contains(&key.len()) || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(Error::KeyRequired);
         }
+        // K15 returns and cancellations never put units back in stock, so
+        // they bypass lock_stock. Guard the entire financial workflow, even
+        // ordinary or mixed sales, before replay and again at Session::commit.
+        if matches!(
+            command,
+            Creation::Sale(
+                sales::Command::Request(_)
+                    | sales::Command::Approve(_)
+                    | sales::Command::Reject(_)
+                    | sales::Command::Cancel(_)
+            )
+        ) {
+            self.guard_controlled().await?;
+        }
         let key_hash = Sha256::digest(key.as_bytes());
         // Stable field order from the typed command. No raw body, key or
         // clinical data in the receipt. The random client key is never stored.

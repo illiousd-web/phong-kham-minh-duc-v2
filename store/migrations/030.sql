@@ -5,6 +5,7 @@ CREATE TABLE v2.legacy_binding (
     database_name text NOT NULL,
     database_oid bigint NOT NULL,
     schema_oid bigint NOT NULL,
+    system_identifier bigint NOT NULL,
     nonce bytea NOT NULL CHECK (octet_length(nonce) = 32),
     tag bytea NOT NULL CHECK (octet_length(tag) = 32)
 );

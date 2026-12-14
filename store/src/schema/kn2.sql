@@ -3,7 +3,7 @@ WITH relation AS (
     WHERE n.nspname='v2' AND c.relname='legacy_binding' AND c.relkind='r'
 ), expected(name, type) AS (VALUES
     ('singleton','boolean'),('database_name','text'),('database_oid','bigint'),
-    ('schema_oid','bigint'),('nonce','bytea'),('tag','bytea')
+    ('schema_oid','bigint'),('system_identifier','bigint'),('nonce','bytea'),('tag','bytea')
 ), required_check(expression) AS (VALUES
     ('CHECK (singleton)'),
     ('CHECK ((octet_length(nonce) = 32))'),

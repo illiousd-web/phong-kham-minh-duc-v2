@@ -504,10 +504,15 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
                 move |state: State<Arc<str>>,
                       uri: Uri,
                       headers: HeaderMap,
+                      gate: Option<axum::Extension<IntegrityGate>>,
                       body: std::result::Result<
                     Bytes,
                     axum::extract::rejection::BytesRejection,
                 >| async move {
+                    // A slow upload may have started before KN2 closed admission.
+                    if let Some(response) = gate.and_then(|g| g.rejection(op == Health, expires)) {
+                        return response;
+                    }
                     let body = match body {
                         Ok(body) => body,
                         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {

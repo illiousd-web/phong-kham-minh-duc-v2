@@ -11,7 +11,8 @@ pub async fn prepare(url: &str) -> String {
                     NOINHERIT NOREPLICATION NOBYPASSRLS;
             END IF;
         END $$;
-        REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+        REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO v2_api_test_app",
     )
     .await
     .unwrap();

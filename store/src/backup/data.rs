@@ -26,7 +26,7 @@ const TABLES: &[Table] = &[
     // Rebinding to the new schema is the last step after data verification.
     Table(
         "legacy_binding",
-        "singleton:bool database_name:text database_oid:int8 schema_oid:int8 nonce:bytea tag:bytea",
+        "singleton:bool database_name:text database_oid:int8 schema_oid:int8 system_identifier:int8 nonce:bytea tag:bytea",
     ),
     Table("roles", "code:text title:text"),
     Table(
@@ -654,7 +654,10 @@ impl<'a> Rows<'a> {
                         .and_then(|s| s.parse::<u32>().ok())
                         .is_some_and(|oid| oid != 0)
                 })
-                || !values[4..].iter().all(|v| {
+                || !values[4]
+                    .as_deref()
+                    .is_some_and(|id| id.parse::<i64>().is_ok_and(|n| n.to_string() == id))
+                || !values[5..].iter().all(|v| {
                     v.as_deref()
                         .and_then(|s| s.strip_prefix(r"\x"))
                         .is_some_and(|hex| {
@@ -971,7 +974,7 @@ mod tests {
             } else if table.0 == "legacy_binding" {
                 writeln!(
                     bytes,
-                    r#"["true","v2_store_test","1","2","\\x{}","\\x{}"]"#,
+                    r#"["true","v2_store_test","1","2","777","\\x{}","\\x{}"]"#,
                     "ab".repeat(32),
                     "cd".repeat(32)
                 )
@@ -1007,6 +1010,8 @@ mod tests {
             ("version:int4", "version:text"),
             (r#"tag:bytea","count":1"#, r#"tag:bytea","count":0"#),
             (r#"["true","v2_store_test""#, r#"["false","v2_store_test""#),
+            (r#""777""#, r#""invalid""#),
+            (" system_identifier:int8", ""),
             (r#"\\xabab"#, r#"\\xab"#),
             (r#"["1"]"#, r#"["2"]"#),
             (r#""name":"patients""#, r#""name":"unmanaged""#),
@@ -1063,15 +1068,20 @@ mod tests {
         let tx = db.transaction().await.unwrap();
         let mut bytes = Vec::new();
         dump(&tx, &mut bytes).await.unwrap();
-        let tag: String = tx
-            .query_one("SELECT encode(tag,'hex') FROM v2.legacy_binding", &[])
+        let binding = tx
+            .query_one(
+                "SELECT encode(tag,'hex'),system_identifier FROM v2.legacy_binding",
+                &[],
+            )
             .await
-            .unwrap()
-            .get(0);
+            .unwrap();
+        let tag: String = binding.get(0);
+        let system_id: i64 = binding.get(1);
         tx.commit().await.unwrap();
         let archive = String::from_utf8(bytes).unwrap();
         for altered in [
             archive.replacen(&tag, &"0".repeat(64), 1),
+            archive.replacen(&system_id.to_string(), &(system_id ^ 1).to_string(), 1),
             archive.replacen("Phân loại GIẢ", "Đã thay GIẢ", 1),
         ] {
             assert!(archive != altered);
