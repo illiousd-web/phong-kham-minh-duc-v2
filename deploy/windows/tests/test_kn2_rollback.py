@@ -22,6 +22,7 @@ from zipfile import ZipFile
 
 
 passes = 0
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
 def check(ok, name):
@@ -35,10 +36,34 @@ def check(ok, name):
 def run(*args, env=None, stdin="", reject=False):
     # Do not include stderr, stdin or the environment in failure diagnostics.
     result = subprocess.run(args, env=env, input=stdin, encoding="utf-8", errors="replace",
-                            capture_output=True, timeout=120)
+                            capture_output=True, timeout=120, creationflags=NO_WINDOW)
     if (result.returncode > 0 if reject else result.returncode == 0):
         return result.stdout.strip()
-    raise RuntimeError(f"Unexpected exit {result.returncode}: {Path(args[0]).name} {args[1]}")
+    # Only emit a fixed category, never raw PG diagnostics (paths, SQL or keys).
+    category = next((label for label in ("permission denied", "access is denied",
+                     "no such file", "invalid locale", "no space left", "already exists",
+                     "could not open", "could not create", "could not connect", "authentication failed",
+                     "bootstrap failed", "post-bootstrap initialization failed")
+                     if label in result.stderr.lower()), "command failed")
+    raise RuntimeError(f"Unexpected exit {result.returncode}: {Path(args[0]).name} {args[1]} ({category})")
+
+
+@contextlib.contextmanager
+def scratch():
+    if os.name != "nt":
+        with tempfile.TemporaryDirectory(prefix="ke1-kn2-") as tmp:
+            yield Path(tmp).resolve()
+        return
+    # Match Test-UatBootstrap: Windows initdb relaunches with a restricted
+    # token. Inherit the disposable test directory ACL, not Python's 0700.
+    path = Path(run("pwsh", "-NoProfile", "-NonInteractive", "-Command",
+                    "[IO.Directory]::CreateTempSubdirectory('ke1-kn2-').FullName"))
+    if not path.is_absolute() or not path.name.startswith("ke1-kn2-") or not path.is_dir():
+        raise RuntimeError("Could not create Windows test directory")
+    try:
+        yield path.resolve()
+    finally:
+        shutil.rmtree(path)
 
 
 def digest(path):
@@ -110,10 +135,11 @@ def cluster(pg, root, stage, package, db, port, integrity):
     dba, owner, app = key(), key(), key()
     pwfile = root / f"{db}.secret"
     try:
-        pwfile.touch(exist_ok=False)
-        protect(pwfile)
-        pwfile.write_text(dba + "\n", encoding="ascii")
-        run(initdb, "-D", data, "-A", "scram-sha-256", "-U", "postgres",
+        # Only this synthetic, single-use input to initdb inherits the test
+        # directory ACL. Keep owner-only ACLs on service config and K10 files.
+        with pwfile.open("xb") as stream:
+            stream.write((dba + "\n").encode("utf-8"))
+        run(initdb, "-D", data, "-U", "postgres", "-A", "scram-sha-256",
             "-E", "UTF8", "--locale=C", f"--pwfile={pwfile}")
     finally:
         pwfile.unlink(missing_ok=True)
@@ -132,7 +158,7 @@ def cluster(pg, root, stage, package, db, port, integrity):
     try:
         # Windows postgres children can hold an inherited pipe open past pg_ctl.
         subprocess.run([pg_ctl, "-D", data, "-l", root / f"{db}.log", "-o", opts,
-                        "-w", "-t", "30", "start"], check=True, timeout=45,
+                        "-w", "-t", "30", "start"], check=True, timeout=45, creationflags=NO_WINDOW,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         check(Path(sql("SHOW data_directory;", "postgres")).resolve() == data, f"{stage}: disposable cluster")
         while True:
@@ -393,7 +419,6 @@ if __name__ == "__main__":
     for name in list(os.environ):
         if name.startswith(("PG", "V2_")) or name == "SSLKEYLOGFILE":
             del os.environ[name]
-    with tempfile.TemporaryDirectory(prefix="ke1-kn2-") as tmp:
-        rehearse(args.ke1_package.resolve(), args.kn2_package.resolve(), args.pg_bin.resolve(),
-                 Path(tmp).resolve())
+    with scratch() as tmp:
+        rehearse(args.ke1_package.resolve(), args.kn2_package.resolve(), args.pg_bin.resolve(), tmp)
     print(f"KE1 full KN2 -> KE1 -> KN2 package rehearsal: {passes}/{passes} passed")
