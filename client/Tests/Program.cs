@@ -99,7 +99,7 @@ foreach (var (name, run) in cases)
     try { await run(); Console.WriteLine("PASS " + name); }
     catch (Exception e) { failures++; Console.Error.WriteLine($"FAIL {name}: {e.GetType().Name}: {e.Message}"); }
 }
-Console.WriteLine($"Client K5/K6/K7/K9/K11/K12/K13/K14/K15/K16/K17/K18/K19/K20/K21/K22/K24/K25: {cases.Length - failures}/{cases.Length} passed");
+Console.WriteLine($"Client K5/K6/K7/K9/K11/K12/K13/K14/K15/K16/K17/K18/K19/K20/K21/K22/K24/K25/K26: {cases.Length - failures}/{cases.Length} passed");
 return failures == 0 ? 0 : 1;
 
 static void TestDeploymentEndpoint()

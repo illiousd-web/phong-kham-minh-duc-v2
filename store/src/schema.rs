@@ -17,6 +17,7 @@ pub enum StartupError {
     Newer(i32),
     InvalidHistory,
     K24Layout,
+    K26Layout,
 }
 
 impl fmt::Display for StartupError {
@@ -29,6 +30,7 @@ impl fmt::Display for StartupError {
             Self::Older(n) => write!(f, "CSDL đang ở phiên bản {n}, yêu cầu phiên bản {LATEST} (migration {LATEST:03}). Sao lưu và dừng dịch vụ rồi chạy api migrate hoặc cargo run --locked -p api -- migrate từ gốc repo."),
             Self::Newer(n) => write!(f, "CSDL mới hơn phiên bản ứng dụng (đã có {n}, bản này yêu cầu migration {LATEST:03}). Hãy dùng bản ứng dụng tương thích."),
             Self::InvalidHistory => write!(f, "Lịch sử migration không hợp lệ (yêu cầu migration {LATEST:03}). Sao lưu, kiểm tra và sửa theo quy trình; không tự thay sổ phiên bản."),
+            Self::K26Layout => f.write_str("CSDL ghi migration 028 nhưng cấu trúc K26 thiếu hoặc không khớp. Dừng dịch vụ, sao lưu và đối chiếu cấu trúc với migration 028; không sửa sổ phiên bản để bỏ qua migrate."),
             Self::K24Layout => f.write_str("CSDL ghi migration 027 nhưng cấu trúc K24 thiếu hoặc không khớp. Dừng dịch vụ và sao lưu; chạy migrate thủ công nếu là bản nháp 027, nếu không hãy đối chiếu cấu trúc hoặc khôi phục bản sao hợp lệ trước khi chạy lại."),
         }
     }
@@ -74,6 +76,15 @@ async fn inspect_catalog(tx: &Transaction<'_>) -> Result<(), StartupError> {
     {
         return Err(StartupError::K24Layout);
     }
+    let compatible: bool = tx
+        .query_one(include_str!("schema/k26.sql"), &[])
+        .await
+        .map_err(|_| StartupError::Inspection)?
+        .try_get(0)
+        .map_err(|_| StartupError::Inspection)?;
+    if !compatible {
+        return Err(StartupError::K26Layout);
+    }
     Ok(())
 }
 
@@ -113,6 +124,12 @@ async fn startup_lease(c: &mut Client) -> Result<(), StartupError> {
     )
     .await
     .map_err(lock_error)?;
+    tx.batch_execute("LOCK TABLE v2.document_prints IN SHARE UPDATE EXCLUSIVE MODE NOWAIT")
+        .await
+        .map_err(|err| match err.code() {
+            Some(&SqlState::UNDEFINED_TABLE) => StartupError::K26Layout,
+            _ => lock_error(err),
+        })?;
     inspect_catalog(&tx).await?;
     tx.commit().await.map_err(|_| StartupError::Inspection)?;
     Ok(())
@@ -132,13 +149,13 @@ pub async fn open_ready_database(url: &str) -> Result<Client, StartupError> {
 
 /// Point-in-time readiness probe without retaining a server lease or taking
 /// startup's stronger table locks. The write-side migration gate excludes a
-/// migration during the probe; the structural contract uses one catalog query.
+/// migration during the probe; the structural checks share a repeatable snapshot.
 pub async fn check_readiness(url: &str) -> Result<i32, StartupError> {
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut c = connect(url).await.map_err(StartupError::Connection)?;
         let tx = c
             .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
+            .isolation_level(IsolationLevel::RepeatableRead)
             .read_only(true)
             .start()
             .await

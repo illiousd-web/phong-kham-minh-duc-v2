@@ -833,6 +833,7 @@ fn failure(e: Error) -> Response {
             match field {
                 "paper" => "Chỉ hỗ trợ khổ giấy A4, A5 hoặc F4.",
                 "appointment_paper" => "Giấy hẹn chỉ hỗ trợ khổ A4 dọc.",
+                "ksk_form03_paper" => "Mẫu 03 bản tạm chỉ hỗ trợ khổ A4 dọc.",
                 "ksk_receipt_paper" => "Biên nhận khám đoàn chỉ hỗ trợ khổ A4 dọc.",
                 _ => "Giá trị trường không hợp lệ hoặc còn thiếu",
             },
@@ -886,6 +887,12 @@ fn failure(e: Error) -> Response {
             StatusCode::CONFLICT,
             code,
             match code {
+                "KSK_FORM03_AGE" => {
+                    "Mẫu 03 bản tạm cần ngày sinh trên danh sách đoàn và thành viên đủ 18 tuổi tại ngày tiếp nhận."
+                }
+                "KSK_FORM03_SOURCE" => {
+                    "Có thông tin không phù hợp trong tên trên hồ sơ nguồn. Cần kiểm tra lại trước khi in Mẫu 03."
+                }
                 "PRINT_CHANGED" => "Chứng từ hoặc lượt in đã thay đổi. Hãy xem trước lại.",
                 "PRINT_TOO_LONG" => {
                     "Chứng từ vượt số trang cho phép. Không có bản in nào được cấp."

@@ -28,6 +28,7 @@ pub enum Kind {
     Settlement,
     Appointment,
     KskReceipt,
+    KskForm03,
 }
 impl Kind {
     fn code(self) -> &'static str {
@@ -46,6 +47,7 @@ impl Kind {
             Self::Settlement => "settlement",
             Self::Appointment => "appointment",
             Self::KskReceipt => "ksk_receipt",
+            Self::KskForm03 => "ksk_form03",
         }
     }
     fn title(self) -> &'static str {
@@ -62,12 +64,18 @@ impl Kind {
             Self::Settlement => "BẢNG QUYẾT TOÁN",
             Self::Appointment => "GIẤY HẸN",
             Self::KskReceipt => "CHỨNG TỪ THANH TOÁN KHÁM ĐOÀN",
+            Self::KskForm03 => "MẪU 03 · KHÁM SỨC KHỎE ĐOÀN",
         }
     }
     fn is_clinical(self) -> bool {
         matches!(
             self,
-            Self::Exam | Self::Prescription | Self::ClsOrder | Self::Lab | Self::Imaging
+            Self::Exam
+                | Self::Prescription
+                | Self::ClsOrder
+                | Self::Lab
+                | Self::Imaging
+                | Self::KskForm03
         )
     }
     fn permission(self) -> Permission {
@@ -79,6 +87,7 @@ impl Kind {
             Self::ClsOrder => Permission::Examine,
             Self::Appointment => Permission::ManageAppointments,
             Self::KskReceipt => Permission::GroupFinance,
+            Self::KskForm03 => Permission::GroupAdmin,
             Self::Refund | Self::ServiceRefund | Self::DrugRefund | Self::Settlement => {
                 Permission::BillManage
             }
@@ -155,6 +164,8 @@ pub struct Document {
     pub self_approved: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub appointment_cancelled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional_ksk: bool,
 }
 pub struct Packet {
     pub paper: Paper,
@@ -526,6 +537,12 @@ impl Session<'_> {
             Kind::Exam | Kind::Prescription | Kind::Lab | Kind::Imaging => {
                 self.clinical_print_source(target.kind, id, cancelled).await
             }
+            Kind::KskForm03 => {
+                // The admitted member-to-visit FK is immutable in K25. This
+                // source is pinned once, independent of later profile edits.
+                let visit = self.ksk_form03_visit(id).await?;
+                Ok(Source::new(visit, format!("k26-v1/{visit}")))
+            }
             _ => self.extra_print_source(target.kind, id, cancelled).await,
         }
     }
@@ -571,6 +588,7 @@ impl Session<'_> {
             visit_cancelled: false,
             self_approved: src.self_approved,
             appointment_cancelled: false,
+            provisional_ksk: false,
         })
     }
 
@@ -616,6 +634,7 @@ impl Session<'_> {
             } else {
                 let visit = match target.kind {
                     Kind::Exam | Kind::Prescription | Kind::ServiceReceipt => Some(id),
+                    Kind::KskForm03 => Some(self.ksk_form03_visit(id).await?),
                     Kind::Lab | Kind::Imaging => Some(
                         self.tx
                             .query_opt("SELECT visit_id FROM v2.cls_orders WHERE id=$1", &[&id])
@@ -707,8 +726,16 @@ impl Session<'_> {
             .await?;
         let mut document = match frozen {
             Some(row) => serde_json::from_value(row.get(0)).map_err(|_| Error::Unavailable)?,
+            None if matches!(target.kind, Kind::KskForm03) => {
+                self.ksk_form03_document(id, src.visit.ok_or_else(not_ready)?)
+                    .await?
+            }
             None => self.print_document(target.kind, &src).await?,
         };
+        if document.provisional_ksk != matches!(target.kind, Kind::KskForm03) {
+            // Never render a partial/mismatched snapshot without its warning.
+            return Err(not_ready());
+        }
         // The content stays frozen, but the cancellation label reflects the
         // latest locked visit state and is recorded in this new issue only.
         document.visit_cancelled = cancelled;

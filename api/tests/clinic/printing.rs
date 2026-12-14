@@ -7,6 +7,8 @@ use std::collections::HashMap;
 mod appointment;
 #[path = "printing/cancelled.rs"]
 mod cancelled;
+#[path = "printing/form03.rs"]
+mod form03;
 
 fn path(kind: &str, id: i64) -> String {
     format!("printing/preview?kind={kind}&id={id}")

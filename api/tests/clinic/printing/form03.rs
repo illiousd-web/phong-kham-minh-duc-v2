@@ -1,0 +1,258 @@
+//! K26: real router + disposable PostgreSQL; ALL persons and names are fake.
+use super::*;
+
+const KIND: &str = "ksk_form03";
+const ISSUE: &str = "printing/issue";
+const WARNING: &str = "[CẦN ĐỐI CHIẾU] — bản tạm, chưa phải mẫu pháp lý đã duyệt";
+
+async fn setup(a: &App, actor: &str) -> (i64, i64) {
+    let batch = group_exam::admitted(a, actor, 100).await;
+    let r =
+        a.db.query_one(
+            "SELECT id,visit_id FROM v2.ksk_members WHERE batch_id=$1 AND member_code='GIA01'",
+            &[&batch],
+        )
+        .await
+        .unwrap();
+    a.db.batch_execute(
+        "INSERT INTO v2.clinic_profile(version,name,reason,actor_id)
+         VALUES(1,'Cơ sở GIẢ K26','Thiết lập GIẢ',1)",
+    )
+    .await
+    .unwrap();
+    (r.get(0), r.get(1))
+}
+
+fn inspect(v: &Value) -> String {
+    assert_eq!(v["paper"], "A4");
+    let text = text_from_pdf(v);
+    assert_eq!(text.matches(WARNING).count(), 4);
+    for part in [
+        "MẪU 03",
+        "Họ và tên: NGƯỜI GIẢ MỘT",
+        "29/02/2000",
+        "Đơn vị tổ chức: Đơn vị giả",
+        "Cơ sở khám: Cơ sở GIẢ K26",
+        "TIỀN SỬ",
+        "THỂ LỰC",
+        "KHÁM LÂM SÀNG",
+        "CẬN LÂM SÀNG",
+        "KẾT LUẬN",
+        "Người kết luận (ký tay và ghi họ tên)",
+        "Con dấu: [CẦN ĐỐI CHIẾU]",
+        "Trang 4/4 · A4",
+    ] {
+        assert!(text.contains(part), "Thiếu {part}");
+    }
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.contains("CCCD"))
+            .collect::<Vec<_>>(),
+        ["CCCD (ghi tay)"]
+    );
+    let bytes = STANDARD.decode(v["data_base64"].as_str().unwrap()).unwrap();
+    let pdf = String::from_utf8_lossy(&bytes);
+    // 12 blank 24x26 point rectangles, no interactive identifiers or signature objects.
+    assert_eq!(pdf.matches(" 24 26 re").count(), 12);
+    assert!(!pdf.contains("/AcroForm") && !pdf.contains("/Sig "));
+    for forbidden in [
+        "GIẢ HAI",
+        "GIA01",
+        "0000000",
+        "example.invalid",
+        "đồng",
+        "012345678901",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "Unexpected print data: {forbidden}"
+        );
+    }
+    text
+}
+
+#[tokio::test]
+async fn k26_admitted_member_a4_preview_issue_reprint_frozen_and_audited() {
+    let a = App::start().await;
+    let u = a.actor("ksk").await;
+    let manager = a.actor("manager").await;
+    let (member, visit) = setup(&a, &u).await;
+    let url = path(KIND, member);
+    let preview = a.get(&u, &url).await;
+    assert_eq!(preview["print_count"], 0);
+    assert!(inspect(&preview).contains("XEM TRƯỚC"));
+    save_evidence(&preview, "K26-Mau03-GIA-xem-truoc");
+    a.check("SELECT NOT EXISTS(SELECT FROM v2.document_prints)")
+        .await;
+    let mut req = issue(KIND, member, &preview);
+    req["paper"] = json!("A4");
+    let (left, right) = tokio::join!(
+        call(&a.router, &u, "POST", ISSUE, "", req.clone()),
+        call(&a.router, &u, "POST", ISSUE, "", req)
+    );
+    let first = winner(left, right, "PRINT_CHANGED");
+    assert_eq!(first["print_count"], 1);
+    assert!(!inspect(&first).contains("BẢN IN LẠI"));
+    save_evidence(&first, "K26-Mau03-GIA-cap-dau");
+
+    a.db.batch_execute("UPDATE v2.ksk_companies SET name='Tên mới GIẢ';
+        INSERT INTO v2.clinic_profile(version,name,reason,actor_id) VALUES(2,'Cơ sở đổi GIẢ','Thử GIẢ',1)").await.unwrap();
+    let preview = a.get(&manager, &url).await;
+    let again = a.post(&manager, ISSUE, issue(KIND, member, &preview)).await;
+    assert_eq!(again["print_count"], 2);
+    assert_eq!(inspect(&again).matches("BẢN IN LẠI").count(), 4);
+    save_evidence(&again, "K26-Mau03-GIA-in-lai");
+    a.check(&format!("SELECT count(*)=2 AND count(DISTINCT d.actor_id)=2 AND
+        bool_and(d.visit_id={visit} AND a.visit_id=d.visit_id AND d.document_id={member}
+         AND d.paper='A4' AND d.actor_id=a.actor_id AND d.snapshot->>'provisional_ksk'='true'
+         AND d.snapshot::text NOT ILIKE '%cccd%' AND a.action=CASE WHEN d.print_number=1 THEN 'print.issue' ELSE 'print.reissue' END)
+        FROM v2.document_prints d JOIN v2.audit_log a ON a.document_print_id=d.id WHERE d.kind='ksk_form03'")).await;
+    a.db.execute(
+        "UPDATE v2.visits SET status='cancelled' WHERE id=$1",
+        &[&visit],
+    )
+    .await
+    .unwrap();
+    let preview = a.get(&manager, &url).await;
+    let cancelled = a.post(&manager, ISSUE, issue(KIND, member, &preview)).await;
+    let out = inspect(&cancelled);
+    assert_eq!(out.matches("LƯỢT ĐÃ HỦY").count(), 4);
+    assert_eq!(out.matches("BẢN IN LẠI").count(), 4);
+    save_evidence(&cancelled, "K26-Mau03-GIA-in-lai-da-huy");
+}
+
+#[tokio::test]
+async fn k26_unauthorized_wrong_paper_unknown_identifiers_cancelled_first_issue_leave_no_copy() {
+    let a = App::start().await;
+    let u = a.actor("manager").await;
+    let (member, visit) = setup(&a, &u).await;
+    let url = path(KIND, member);
+    let p = a.get(&u, &url).await;
+    let req = issue(KIND, member, &p);
+    for role in ["reception", "cashier", "doctor", "admin", "pharmacy"] {
+        let actor = a.actor(role).await;
+        a.send(&actor, "GET", &url, "", Value::Null, 403).await;
+        a.send(&actor, "POST", ISSUE, "", req.clone(), 403).await;
+    }
+    for paper in ["A5", "F4", "A3"] {
+        a.send(
+            &u,
+            "GET",
+            &format!("{url}&paper={paper}"),
+            "",
+            Value::Null,
+            400,
+        )
+        .await;
+        let mut bad = req.clone();
+        bad["paper"] = json!(paper);
+        a.send(&u, "POST", ISSUE, "", bad, 400).await;
+    }
+    for field in [
+        "cccd",
+        "identity_number",
+        "signature",
+        "visit_id",
+        "patient_id",
+        "q",
+    ] {
+        let fake = "0".repeat(12);
+        let mut bad = req.clone();
+        bad[field] = json!(fake);
+        let err = a.send(&u, "POST", ISSUE, "", bad, 400).await;
+        assert!(!err.to_string().contains(&fake));
+        let err = a
+            .send(
+                &u,
+                "GET",
+                &format!("{url}&{field}={fake}"),
+                "",
+                Value::Null,
+                400,
+            )
+            .await;
+        assert!(!err.to_string().contains(&fake));
+    }
+    a.db.execute("UPDATE v2.ksk_companies SET name=repeat('0',12)", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        a.send(&u, "GET", &url, "", Value::Null, 409).await["code"],
+        "KSK_FORM03_SOURCE"
+    );
+    a.db.execute(
+        "UPDATE v2.visits SET status='cancelled' WHERE id=$1",
+        &[&visit],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        a.send(&u, "GET", &url, "", Value::Null, 409).await["code"],
+        "PRINT_NOT_READY"
+    );
+    assert_eq!(
+        a.send(&u, "POST", ISSUE, "", req, 409).await["code"],
+        "PRINT_NOT_READY"
+    );
+    a.check("SELECT NOT EXISTS(SELECT FROM v2.document_prints) AND NOT EXISTS(
+        SELECT FROM v2.audit_log a WHERE a.document_print_id IS NOT NULL OR to_jsonb(a)::text LIKE '%000000000000%')").await;
+}
+
+#[tokio::test]
+async fn k26_pending_missing_birth_and_vietnam_visit_date_age_boundary() {
+    let a = App::start().await;
+    let u = a.actor("ksk").await;
+    let (member, visit) = setup(&a, &u).await;
+    let row =
+        a.db.query_one(
+            "SELECT id FROM v2.ksk_members WHERE member_code='GIA02'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let err = a
+        .send(&u, "GET", &path(KIND, row.get(0)), "", Value::Null, 409)
+        .await;
+    assert_eq!(err["code"], "KSK_FORM03_AGE");
+    a.db.batch_execute(
+        "INSERT INTO v2.ksk_members(batch_id,member_code,full_name,search_name,amount)
+        SELECT id,'GIA03','Người GIẢ Ba','nguoi gia ba',amount FROM v2.ksk_batches",
+    )
+    .await
+    .unwrap();
+    let row =
+        a.db.query_one(
+            "SELECT id FROM v2.ksk_members WHERE member_code='GIA03'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        a.send(&u, "GET", &path(KIND, row.get(0)), "", Value::Null, 409)
+            .await["code"],
+        "PRINT_NOT_READY"
+    );
+    let url = path(KIND, member);
+    // 29/02/2000 -> not yet 18 at 23:59:59 VN on 28/02/2018. Next day is 01/03.
+    a.db.execute(
+        "UPDATE v2.visits SET registered_at='2018-02-28 16:59:59+00' WHERE id=$1",
+        &[&visit],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        a.send(&u, "GET", &url, "", Value::Null, 409).await["code"],
+        "KSK_FORM03_AGE"
+    );
+    a.db.execute(
+        "UPDATE v2.visits SET registered_at='2018-02-28 17:00:00+00' WHERE id=$1",
+        &[&visit],
+    )
+    .await
+    .unwrap();
+    let preview = a.get(&u, &url).await;
+    let text = inspect(&preview);
+    assert!(text.contains("Tuổi: 18") && text.contains("01/03/2018"));
+    a.check("SELECT NOT EXISTS(SELECT FROM v2.document_prints)")
+        .await;
+}

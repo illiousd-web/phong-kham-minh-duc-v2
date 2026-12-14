@@ -237,7 +237,7 @@ fn rejects_non_loopback_before_database_or_listener_startup() {
 
 // Real binary and disposable local PostgreSQL only. Do not use api::router
 // to simulate the process: the regression is *before* the listener exists.
-async fn k24_database() -> (String, tokio_postgres::Client) {
+async fn startup_database() -> (String, tokio_postgres::Client) {
     let url = std::env::var("V2_API_TEST_URL").unwrap();
     assert!(url.ends_with("/v2_api_test"));
     let db = store::connect(&url).await.unwrap();
@@ -323,7 +323,7 @@ async fn reject_before_listen(url: &str, cause: &str, health_code: &str) {
 
 #[tokio::test]
 async fn k24_binary_refuses_pre_027_partial_and_numbered_draft_until_explicit_migration() {
-    let (url, mut db) = k24_database().await;
+    let (url, mut db) = startup_database().await;
     // Let the real runner commit 001..026, then make registration of 027
     // fail in its own transaction. Rollback must leave no K24 structures.
     db.batch_execute(concat!(
@@ -359,7 +359,15 @@ async fn k24_binary_refuses_pre_027_partial_and_numbered_draft_until_explicit_mi
     db.batch_execute("INSERT INTO v2.schema_migrations VALUES(27)")
         .await
         .unwrap();
+    reject_before_listen(&url, "phiên bản 27", "DATABASE_OLDER").await;
+    // Even a fabricated current version must not hide the old K24 draft.
+    db.batch_execute("INSERT INTO v2.schema_migrations VALUES(28)")
+        .await
+        .unwrap();
     reject_before_listen(&url, "cấu trúc K24", "K24_SCHEMA_INCOMPATIBLE").await;
+    db.batch_execute("DELETE FROM v2.schema_migrations WHERE version=28")
+        .await
+        .unwrap();
     db.query_one(
         "SELECT WHERE to_regclass('v2.controlled_identity_events') IS NULL",
         &[],
@@ -400,7 +408,7 @@ async fn k24_binary_refuses_pre_027_partial_and_numbered_draft_until_explicit_mi
 
 #[tokio::test]
 async fn k24_binary_refuses_in_flight_migration_disabled_trigger_and_replaced_function() {
-    let (url, mut db) = k24_database().await;
+    let (url, mut db) = startup_database().await;
     store::migrate(&mut db).await.unwrap();
 
     // The committed schema is healthy; only the migration lock can warn
@@ -428,5 +436,101 @@ async fn k24_binary_refuses_in_flight_migration_disabled_trigger_and_replaced_fu
     .await
     .unwrap();
     reject_before_listen(&url, "cấu trúc K24", "K24_SCHEMA_INCOMPATIBLE").await;
+    db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
+}
+
+#[tokio::test]
+async fn k26_binary_requires_real_028_preserves_k25_prints_and_restarts() {
+    let (url, mut db) = startup_database().await;
+    // Fail the registration of step 28 after running its DDL. The whole
+    // step must roll back, leaving the actual 027 schema, not just its number.
+    db.batch_execute(concat!(
+        include_str!("../../store/migrations/001.sql"),
+        "INSERT INTO v2.schema_migrations VALUES(1);
+         ALTER TABLE v2.schema_migrations ADD CONSTRAINT fixture_through_027 CHECK(version<=27);"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        store::migrate(&mut db).await,
+        Err(store::MigrationError::Database)
+    );
+    assert_eq!(store::version(&db).await.unwrap(), 27);
+    db.query_one(
+        "SELECT FROM pg_constraint WHERE conrelid='v2.document_prints'::regclass
+         AND conname='document_prints_kind_check' AND pg_get_constraintdef(oid) NOT LIKE '%ksk_form03%'",
+        &[],
+    ).await.unwrap();
+    db.batch_execute(
+        "ALTER TABLE v2.schema_migrations DROP CONSTRAINT fixture_through_027;
+         INSERT INTO v2.users(username,display_name,password_hash)
+          VALUES ('k26_fake','Người GIẢ','$argon2id$fixture');
+         INSERT INTO v2.document_prints(kind,document_id,revision,print_number,actor_id,snapshot,paper)
+          VALUES('ksk_receipt',1,'1',1,1,'{\"title\":\"K25 GIẢ\"}','A4');
+         INSERT INTO v2.audit_log(actor_id,action,document_print_id) VALUES(1,'print.issue',1);",
+    ).await.unwrap();
+    let lookup = "SELECT jsonb_build_array(to_jsonb(d),to_jsonb(a)) FROM v2.document_prints d
+                  JOIN v2.audit_log a ON a.document_print_id=d.id";
+    let before: Value = db.query_one(lookup, &[]).await.unwrap().get(0);
+    reject_before_listen(&url, "phiên bản 27", "DATABASE_OLDER").await;
+    db.batch_execute("INSERT INTO v2.schema_migrations VALUES(28)")
+        .await
+        .unwrap();
+    reject_before_listen(&url, "cấu trúc K26", "K26_SCHEMA_INCOMPATIBLE").await;
+    db.batch_execute("DELETE FROM v2.schema_migrations WHERE version=28")
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = reserved.local_addr().unwrap();
+        let result = server_command(&url, addr).arg("migrate").output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(store::version(&db).await.unwrap(), 28);
+        assert_eq!(
+            db.query_one(lookup, &[]).await.unwrap().get::<_, Value>(0),
+            before
+        );
+        drop(reserved);
+        let running = verify_binary_health(server_command(&url, addr), addr).await;
+        drop(running);
+    }
+
+    // Keeping the right names and version is not sufficient.
+    db.batch_execute(
+        "ALTER TABLE v2.document_prints DROP CONSTRAINT document_prints_form03_paper,
+         ADD CONSTRAINT document_prints_form03_paper CHECK(kind <> 'ksk_form03' OR paper='A5')",
+    )
+    .await
+    .unwrap();
+    reject_before_listen(&url, "cấu trúc K26", "K26_SCHEMA_INCOMPATIBLE").await;
+    for args in [["bootstrap-admin", "fake"], ["import-drugs", "fake.csv"]] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_api"))
+            .env("V2_DATABASE_URL", &url)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cấu trúc K26"));
+    }
+    db.batch_execute(
+        "ALTER TABLE v2.document_prints DROP CONSTRAINT document_prints_form03_paper,
+         ADD CONSTRAINT document_prints_form03_paper CHECK(kind <> 'ksk_form03' OR paper='A4');
+         ALTER TABLE v2.document_prints DISABLE TRIGGER keep_document_prints",
+    )
+    .await
+    .unwrap();
+    reject_before_listen(&url, "cấu trúc K26", "K26_SCHEMA_INCOMPATIBLE").await;
+    db.batch_execute(
+        "ALTER TABLE v2.document_prints ENABLE TRIGGER keep_document_prints;
+         ALTER TABLE v2.document_prints RENAME COLUMN snapshot TO broken_snapshot",
+    )
+    .await
+    .unwrap();
+    reject_before_listen(&url, "cấu trúc K26", "K26_SCHEMA_INCOMPATIBLE").await;
     db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
 }

@@ -36,7 +36,7 @@ public static class NavigationPolicy
             // Screen-level eligibility only. Each desk supplies the specific
             // closed documents for the selected source and the session roles.
             Screen.Billing or Screen.DrugSales or Screen.Appointments => roles.Contains("reception") || roles.Contains("manager"),
-            Screen.GroupExam => GroupRules.Finance(roles),
+            Screen.GroupExam => Allows(screen, roles),
             Screen.Settlement => roles.Contains("manager"),
             Screen.Exam or Screen.Prescription or Screen.Lab or Screen.Imaging or Screen.Cls or Screen.Reports =>
                 Allows(screen, roles),

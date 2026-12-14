@@ -7,13 +7,16 @@ namespace MinhDuc.Core;
 public enum PrintKind
 {
     Exam, Prescription, Lab, Imaging, ServiceReceipt, DrugReceipt, ClsOrder, ClsReceipt,
-    Refund, ServiceRefund, DrugRefund, Settlement, Appointment, KskReceipt
+    Refund, ServiceRefund, DrugRefund, Settlement, Appointment, KskReceipt, KskForm03
 }
 
 public enum PrintPaper { F4, A4, A5 }
 
 public static class PaperSizes
 {
+    public static bool FixedA4(this PrintKind kind) =>
+        kind is PrintKind.Appointment or PrintKind.KskReceipt or PrintKind.KskForm03;
+
     internal static PrintPaper? Parse(string? value) => value switch
     {
         "A4" => PrintPaper.A4, "A5" => PrintPaper.A5, "F4" => PrintPaper.F4, _ => null
@@ -77,6 +80,7 @@ public sealed partial class ClinicApi
         PrintKind.Refund => "refund", PrintKind.ServiceRefund => "service_refund",
         PrintKind.DrugRefund => "drug_refund", PrintKind.Settlement => "settlement",
         PrintKind.Appointment => "appointment", PrintKind.KskReceipt => "ksk_receipt",
+        PrintKind.KskForm03 => "ksk_form03",
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
@@ -99,10 +103,18 @@ public sealed partial class ClinicApi
         return new(kind, id, paper, data, reply.PrintCount, reply.PreviewVersion, reply.Issued, reply.Reprint);
     }
 
+    private void CheckGroupPrintRole(PrintKind kind)
+    {
+        if ((kind == PrintKind.KskForm03 && !GroupRules.Operations(User.Roles)) ||
+            (kind == PrintKind.KskReceipt && !GroupRules.Finance(User.Roles)))
+            throw new ClinicProblem(403, null);
+    }
+
     public async Task<PrintTicket> PreviewPrintAsync(PrintKind kind, long id, CancellationToken ct, PrintPaper? paper = null)
     {
         if (id < 1) throw new DocumentPrintError("Chọn chứng từ đã chốt trước khi in.");
-        if (kind is PrintKind.Appointment or PrintKind.KskReceipt)
+        CheckGroupPrintRole(kind);
+        if (kind.FixedA4())
         {
             if (paper is not (null or PrintPaper.A4)) throw new DocumentPrintError("Chứng từ này chỉ dùng khổ A4.");
             paper = PrintPaper.A4;
@@ -121,6 +133,7 @@ public sealed partial class ClinicApi
 
     public async Task<PrintTicket> IssuePrintAsync(PrintTicket preview, CancellationToken ct)
     {
+        CheckGroupPrintRole(preview.Kind);
         if (preview.Issued || !preview.Consume())
             throw new DocumentPrintError("Yêu cầu này đã được dùng. Hãy xem trước lại, không gửi lặp.");
         var result = await session.CallAsync<PrintReply>(HttpMethod.Post, "printing/issue",

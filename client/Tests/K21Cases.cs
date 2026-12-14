@@ -14,6 +14,8 @@ internal static class K21Cases
         yield return ("K21: invalid and mismatched sizes fail closed; dimensions exact, portrait only", InvalidPaper);
         yield return ("K21: preview does not issue; original, reprint and no duplicate request", Issue);
         yield return ("K21: stale or lost issuance never retried; errors remain distinct", Failure);
+        yield return ("K26: member-bound provisional form on A4 only, no added fields, preview/issue/reprint", GroupForm);
+        yield return ("K26: roster and finance roles remain distinct, including fixed A4 and failure paths", GroupFormSafety);
         yield return ("K21: native in-memory PDF and A4/A5/F4 safety without client stamp", Structure);
     }
 
@@ -38,7 +40,7 @@ internal static class K21Cases
         using var mock = new PrintServer();
         using var session = await Open(mock);
         var api = new ClinicApi(session);
-        foreach (var kind in Enum.GetValues<PrintKind>().Where(k => k is not (PrintKind.Appointment or PrintKind.KskReceipt)))
+        foreach (var kind in Enum.GetValues<PrintKind>().Where(k => k is not (PrintKind.Appointment or PrintKind.KskReceipt or PrintKind.KskForm03)))
         {
             using var preview = await api.PreviewPrintAsync(kind, 91, default);
             Check(mock.Last == "printing/preview?kind=" + Sources[(int)kind] + "&id=91" &&
@@ -127,7 +129,7 @@ internal static class K21Cases
 
     private static async Task PaperRoundTrip()
     {
-        foreach (var kind in Enum.GetValues<PrintKind>().Where(k => k is not (PrintKind.Appointment or PrintKind.KskReceipt)))
+        foreach (var kind in Enum.GetValues<PrintKind>().Where(k => k is not (PrintKind.Appointment or PrintKind.KskReceipt or PrintKind.KskForm03)))
         {
             using var mock = new PrintServer();
             using var session = await Open(mock);
@@ -211,6 +213,72 @@ internal static class K21Cases
         await Reject<HttpRequestException>(() => api.IssuePrintAsync(p2, default));
         await Reject<DocumentPrintError>(() => api.IssuePrintAsync(p2, default));
         Check(mock.Writes == 2, "no automatic writes");
+    }
+
+    private static async Task GroupForm()
+    {
+        foreach (var role in new[] { "ksk", "manager" })
+        {
+            using var mock = new PrintServer { Role = role };
+            using var session = await Open(mock);
+            var api = new ClinicApi(session);
+            Check(NavigationPolicy.Resolve(true, [role], Screen.GroupExam, 4) == Shortcut.PrintPreview, "F4");
+            foreach (var other in new[] { PrintPaper.F4, PrintPaper.A5 })
+                await Reject<DocumentPrintError>(() => api.PreviewPrintAsync(PrintKind.KskForm03, 37, default, other));
+            Check(mock.Reads == 0 && mock.Writes == 0, "invalid sizes never sent");
+            for (int previous = 0; previous <= 1; previous++)
+            {
+                using var p = await api.PreviewPrintAsync(PrintKind.KskForm03, 37, default);
+                Check(mock.Last == "printing/preview?kind=ksk_form03&id=37&paper=A4" &&
+                    p.Count == previous && !p.Issued && p.Paper == PrintPaper.A4 && mock.Writes == previous,
+                    "member ID only, fixed A4 preview");
+                using var issued = await api.IssuePrintAsync(p, default);
+                Check(issued.Paper == PrintPaper.A4 && issued.Reprint == (previous > 0) &&
+                    mock.Body.GetProperty("kind").GetString() == "ksk_form03" &&
+                    mock.Body.GetProperty("id").GetInt64() == 37 &&
+                    mock.Body.GetProperty("paper").GetString() == "A4" &&
+                    mock.Body.GetProperty("expected_count").GetInt64() == previous &&
+                    mock.Body.GetProperty("reprint").GetBoolean() == (previous > 0) &&
+                    mock.Body.GetProperty("preview_version").GetString() == new string('a', 64) &&
+                    mock.Body.EnumerateObject().Count() == 6, "no identity document, extra data or client-side content");
+                await Reject<DocumentPrintError>(() => api.IssuePrintAsync(p, default));
+            }
+            Check(mock.Writes == 2 && mock.Reads == 2 && mock.SettingsReads == 0, "no retries or paper overrides");
+        }
+        var roster = File.ReadAllText("client/Shell/Pages/GroupExamPage.Roster.cs");
+        var preview = File.ReadAllText("client/Shell/DocumentPdfPrint.cs");
+        Check(roster.Contains("desk.RecordAsync(member, scope)") && roster.Contains("PrintKind.KskForm03, row.Id") &&
+            roster.Contains("GroupRules.Form03Notice") && preview.Contains("GroupRules.Form03Notice") &&
+            GroupRules.Form03Notice == "[CẦN ĐỐI CHIẾU] — bản tạm, chưa phải mẫu pháp lý đã duyệt",
+            "selected record only and visible provisional notice");
+    }
+
+    private static async Task GroupFormSafety()
+    {
+        foreach (var role in AccountRules.Roles.Keys)
+        {
+            using var mock = new PrintServer { Role = role };
+            using var session = await Open(mock);
+            var api = new ClinicApi(session);
+            if (role is not ("ksk" or "manager"))
+                await Reject<ClinicProblem>(() => api.PreviewPrintAsync(PrintKind.KskForm03, 17, default));
+            if (role is not ("manager" or "cashier"))
+                await Reject<ClinicProblem>(() => api.PreviewPrintAsync(PrintKind.KskReceipt, 17, default));
+            Check(mock.Reads == 0 && mock.Writes == 0, "ineligible role " + role);
+        }
+        using var manager = new PrintServer { Role = "manager", WrongPaper = true };
+        using var signedIn = await Open(manager);
+        var printer = new ClinicApi(signedIn);
+        await Reject<ArgumentException>(() => printer.SavePaperDefaultsAsync([new(PrintKind.KskForm03, PrintPaper.F4)], default));
+        await Reject<DocumentPrintError>(() => printer.PreviewPrintAsync(PrintKind.KskForm03, 37, default));
+        manager.WrongPaper = false;
+        using var p = await printer.PreviewPrintAsync(PrintKind.KskForm03, 37, default);
+        manager.Fail = 409;
+        await Reject<ClinicProblem>(() => printer.IssuePrintAsync(p, default));
+        await Reject<DocumentPrintError>(() => printer.IssuePrintAsync(p, default));
+        Check(manager.Writes == 1 && manager.Patches == 0 &&
+            new ClinicProblem(409, new ApiProblem { Code = "KSK_FORM03_AGE" }).UserMessage.Contains("18 tuổi"),
+            "mismatched PDF, stale preview, actionable age error");
     }
 
     private static Task Structure()

@@ -1,4 +1,6 @@
 //! K21: deterministic, offline PDF from trusted server-only document lines.
+mod form03;
+
 use pdf_writer::{
     Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr,
     types::{CidFontType, FontFlags, SystemInfo},
@@ -164,13 +166,20 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
     let [root, pages, font, cid, descriptor, font_data, unicode] =
         [1, 2, 3, 4, 5, 6, 7].map(Ref::new);
     pdf.catalog(root).pages(pages).lang(TextStr("vi"));
-    let n = lines.len().div_ceil(lines_per_page) as i32;
+    let n = if doc.provisional_ksk {
+        if !matches!(paper, Paper::A4) || lines.len() > form03::MAX_ADMIN_LINES {
+            return Err(Error::Print("PRINT_TOO_LONG"));
+        }
+        form03::PAGES
+    } else {
+        lines.len().div_ceil(lines_per_page) as i32
+    };
     let logo_id = Ref::new(8 + 2 * n);
     pdf.pages(pages)
         .kids((0..n).map(|i| Ref::new(8 + 2 * i)))
         .count(n);
     let mut used = BTreeMap::new();
-    for (i, rows) in lines.chunks(lines_per_page).enumerate() {
+    for i in 0..n as usize {
         let page = Ref::new(8 + 2 * i as i32);
         let body = Ref::new(9 + 2 * i as i32);
         let mut sheet = pdf.page(page);
@@ -218,15 +227,20 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
             text(&mut c, &f, &mut used, height - offset, 13.0, "TỰ DUYỆT");
         }
         c.set_fill_rgb(0.05, 0.08, 0.11);
-        for (row, line) in rows.iter().enumerate() {
-            text(
-                &mut c,
-                &f,
-                &mut used,
-                height - first_line - row as f32 * LINE_HEIGHT,
-                BODY_SIZE,
-                line,
-            );
+        if doc.provisional_ksk {
+            form03::paint(&mut c, &f, &mut used, height, i, &lines);
+        } else {
+            let rows = &lines[i * lines_per_page..lines.len().min((i + 1) * lines_per_page)];
+            for (row, line) in rows.iter().enumerate() {
+                text(
+                    &mut c,
+                    &f,
+                    &mut used,
+                    height - first_line - row as f32 * LINE_HEIGHT,
+                    BODY_SIZE,
+                    line,
+                );
+            }
         }
         text(
             &mut c,
