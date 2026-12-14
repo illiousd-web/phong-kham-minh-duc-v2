@@ -38,7 +38,10 @@ async fn legacy(a: &App) {
 fn migrate_cli() -> std::process::Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_api"))
         .arg("migrate")
-        .env("V2_DATABASE_URL", std::env::var("V2_API_TEST_URL").unwrap())
+        .env(
+            "V2_OWNER_DATABASE_URL",
+            std::env::var("V2_API_TEST_URL").unwrap(),
+        )
         .output()
         .unwrap()
 }

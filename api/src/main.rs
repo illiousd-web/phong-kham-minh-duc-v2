@@ -50,16 +50,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
         return Ok(());
     }
-    if args.as_slice() == ["schema-version"] {
+    if matches!(args.as_slice(), [command] if command == "schema-version" || command == "verify-integrity")
+    {
         let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
-        let schema = tokio::time::timeout(Duration::from_secs(10), async {
-            let client = store::connect(&url)
-                .await
-                .map_err(|_| "Kiểm tra V2_DATABASE_URL")?;
-            store::version(&client).await.map_err(|e| e.message())
-        })
-        .await
-        .map_err(|_| "Hết thời gian kiểm tra phiên bản CSDL")??;
+        let schema = store::check_readiness(&url)
+            .await
+            .map_err(|err| err.to_string())?;
         println!("{}", serde_json::json!({"schema":schema}));
         return Ok(());
     }
@@ -118,15 +114,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some("migrate") => Command::Migrate,
         _ => return Err(USAGE.into()),
     };
-    let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
-    // Import/bootstrap use the same compatibility gate as serving. The
-    // manual migration command must be able to open an old/draft schema.
-    let mut client = if matches!(&command, Command::Migrate) {
-        store::connect(&url).await?
+    let dsn_name = if matches!(&command, Command::Migrate) {
+        "V2_OWNER_DATABASE_URL"
     } else {
-        store::open_ready_database(&url)
+        "V2_DATABASE_URL"
+    };
+    let url = env::var(dsn_name).map_err(|_| format!("Thiếu {dsn_name}"))?;
+    // Only offline DDL management may use the owner credentials. Serving
+    // retains a non-owner session after schema and integrity verification.
+    let mut client = match &command {
+        Command::Migrate => store::connect(&url).await?,
+        Command::Serve(..) => store::open_runtime_database(&url)
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|e| e.to_string())?,
+        _ => store::open_runtime_database(&url)
+            .await
+            .map_err(|e| e.to_string())?,
     };
     match command {
         Command::Import(catalog) => {
@@ -192,7 +195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 })?;
         }
         Command::Migrate => {
-            if let Err(error) = store::migrate(&mut client).await {
+            if let Err(error) = store::migrate_as_owner(&mut client).await {
                 // Only the explicit local operator command can print these identifiers.
                 if let store::MigrationError::TransferCodes(report) = &error {
                     eprintln!("{}", report.for_operator());
@@ -208,17 +211,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Command::Serve(addr, tls) => {
             // Retain a dedicated PG session for the entire service lifetime,
             // including when the HTTP listener is idle. Never serve without it.
+            let expires = tls.as_ref().map(|tls| tls.expires);
+            let api = match expires {
+                Some(expires) => api::https_router(url.clone(), expires),
+                None => api::router(url.clone()),
+            };
+            let (api, integrity) = api::IntegrityGate::protect(api, expires);
+            let monitor = integrity.monitor(&url, |healthy| {
+                if healthy {
+                    eprintln!("KN2: kiểm tra toàn vẹn đã đạt; mở lại thao tác.");
+                } else {
+                    eprintln!("KN2: không xác minh được toàn vẹn; đã khóa thao tác.");
+                }
+            });
             let service = async {
                 if let Some(tls) = tls {
                     axum_server::bind_rustls(addr, tls.config)
-                        .serve(api::https_router(url, tls.expires).into_make_service())
+                        .serve(api.into_make_service())
                         .await
                         .map_err(|_| "Không mở được máy chủ HTTPS. Kiểm tra IP và cổng V2_BIND")?;
                 } else {
                     let listener = tokio::net::TcpListener::bind(addr)
                         .await
                         .map_err(|_| "Không mở được cổng HTTP cục bộ.")?;
-                    axum::serve(listener, api::router(url))
+                    axum::serve(listener, api)
                         .await
                         .map_err(|_| "Máy chủ HTTP đã dừng.")?;
                 }
@@ -246,6 +262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             tokio::select! {
                 result = service => result?,
                 result = lease => result?,
+                _ = monitor => return Err("Dừng kiểm tra toàn vẹn KN2".into()),
             }
         }
     }

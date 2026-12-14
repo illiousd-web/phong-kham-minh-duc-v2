@@ -47,7 +47,7 @@ pub(super) async fn run(args: &[String]) -> CliResult<()> {
         return Err("CSV rỗng hoặc quá 12 MiB".into());
     }
     let url = std::env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
-    let mut db = store::open_ready_database(&url)
+    let mut db = store::open_runtime_database(&url)
         .await
         .map_err(|error| error.to_string())?;
     let token = rpassword::prompt_password("Token phiên quản lý (nhập ẩn trên console): ")

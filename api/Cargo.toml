@@ -35,6 +35,8 @@ ttf-parser = "0.25"
 unicode-normalization = "0.1"
 
 [dev-dependencies]
+hmac = "0.13"
+tokio = { workspace = true, features = ["test-util"] }
 getrandom = "0.4"
 tokio-postgres = "0.7"
 tower = { version = "0.5", features = ["util"] }

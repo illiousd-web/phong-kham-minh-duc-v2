@@ -1,6 +1,7 @@
 //! Logical K10 backup of the migration-managed v2 database. CLI only.
 mod archive;
 mod data;
+pub(crate) use data::check_controlled_stock;
 
 use std::{
     io::BufReader,
@@ -70,9 +71,9 @@ async fn layout(client: &Client) -> Result<bool, String> {
             OR EXISTS(SELECT FROM pg_catalog.pg_event_trigger)
             OR EXISTS(SELECT FROM pg_catalog.pg_default_acl)
             OR EXISTS (SELECT FROM pg_catalog.pg_namespace n
-                         WHERE n.nspname='v2' AND (n.nspacl IS NOT NULL OR n.nspowner<>(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user)))
+                         WHERE n.nspname='v2' AND n.nspowner<>(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user))
             OR EXISTS(SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-              WHERE n.nspname='v2' AND (c.relacl IS NOT NULL OR c.relowner<>(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user)
+              WHERE n.nspname='v2' AND (c.relowner<>(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user)
                                       OR c.relrowsecurity OR c.relforcerowsecurity OR c.relkind NOT IN ('r','S','i')))
             OR EXISTS(SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
               WHERE n.nspname='v2' AND (p.proacl IS NOT NULL OR p.proowner<>(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user)
@@ -104,10 +105,18 @@ async fn layout(client: &Client) -> Result<bool, String> {
                     coalesce(pg_catalog.to_regprocedure('v2.require_stock_postings()')::oid,0))))",
         &[],
     ).await.map_err(|_| METADATA)?;
-    if row.get::<_, bool>(1) {
+    // The only additional grants K10 knows how to recreate are the exact
+    // KN2 application-role grants. Never discard custom permissions.
+    let populated = row.get::<_, bool>(0);
+    if row.get::<_, bool>(1)
+        || (populated
+            && !crate::roles::acl_supported(client)
+                .await
+                .map_err(|_| METADATA)?)
+    {
         return Err(UNSUPPORTED.into());
     }
-    Ok(row.get(0))
+    Ok(populated)
 }
 
 async fn snapshot(
@@ -205,7 +214,9 @@ async fn no_other_sessions(maintenance: &Client, db: &str, t: &Target) -> Result
 
 async fn prepare_target(client: &Client) -> Result<(), String> {
     client.batch_execute("SET search_path=pg_catalog; SET row_security=off; SET idle_session_timeout=0; SET idle_in_transaction_session_timeout=0")
-        .await.map_err(|_| METADATA.into())
+        .await.map_err(|_| METADATA)?;
+    crate::roles::owner(client).await?;
+    Ok(())
 }
 
 async fn fence_present(maintenance: &Client, name: &str, target: &Target) -> Result<(), String> {

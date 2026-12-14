@@ -192,9 +192,7 @@ impl Session<'_> {
         self.tx
             .query_one("SELECT pg_advisory_xact_lock_shared(20261212,17)", &[])
             .await?;
-        self.tx
-            .batch_execute("LOCK TABLE v2.price_books IN SHARE MODE")
-            .await?;
+        self.price_fence(super::SERVICE_PRICE_FENCE, false).await?;
         let row=self.tx.query_opt(
             "INSERT INTO v2.cls_orders(visit_id,code,name,price_version,price_key,total,actor_id)
              SELECT $1,c.code,c.name,p.version,p.code,p.price,$3

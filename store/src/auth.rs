@@ -1,9 +1,12 @@
 //! Authentication and user mutations. Lock users before updating their sessions.
+mod commit_gate;
 use argon2::{
     Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version,
     password_hash::SaltString,
 };
+pub use commit_gate::{CommitGate, CommitTicket};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Transaction, error::SqlState};
 
@@ -95,6 +98,7 @@ pub enum Error {
     Unauthorized,
     Forbidden,
     NotFound,
+    IntegrityFailed,
     Unavailable,
 }
 pub type Result<T> = std::result::Result<T, Error>;
@@ -234,6 +238,15 @@ async fn revoke(tx: &Transaction<'_>, id: i64) -> Result<()> {
 }
 
 pub async fn login(client: &mut Client, username: &str, password: String) -> Result<String> {
+    login_request(client, username, password, None).await
+}
+
+pub async fn login_request(
+    client: &mut Client,
+    username: &str,
+    password: String,
+    ticket: Option<CommitTicket>,
+) -> Result<String> {
     let tx = client.transaction().await?;
     let row = tx
         .query_opt(
@@ -246,7 +259,7 @@ pub async fn login(client: &mut Client, username: &str, password: String) -> Res
     let valid = verify(password, row.as_ref().map(|r| r.get(1))).await?;
     let Some(row) = row else {
         audit(&tx, None, "login.failed", None).await?;
-        tx.commit().await?;
+        commit_gate::commit(tx, ticket.as_ref(), false).await?;
         return Err(Error::Login);
     };
     let id: i64 = row.get(0);
@@ -272,7 +285,7 @@ pub async fn login(client: &mut Client, username: &str, password: String) -> Res
             }
         }
         audit(&tx, None, event, Some(id)).await?;
-        tx.commit().await?;
+        commit_gate::commit(tx, ticket.as_ref(), false).await?;
         return Err(Error::Login);
     }
     let token = hex::encode(random::<32>()?);
@@ -288,7 +301,7 @@ pub async fn login(client: &mut Client, username: &str, password: String) -> Res
     )
     .await?;
     audit(&tx, Some(id), "login", Some(id)).await?;
-    tx.commit().await?;
+    commit_gate::commit(tx, ticket.as_ref(), false).await?;
     Ok(token)
 }
 
@@ -390,6 +403,8 @@ pub struct Session<'a> {
     pub(crate) tx: Transaction<'a>,
     pub(crate) user: User,
     digest: Vec<u8>,
+    controlled: AtomicBool,
+    ticket: Option<CommitTicket>,
 }
 
 const USERS: &str = "SELECT id,username,display_name,locked,
@@ -411,7 +426,7 @@ impl<'a> Session<'a> {
         token: &str,
         permission: Permission,
     ) -> Result<Self> {
-        Self::authenticate(client, token, permission, false).await
+        Self::begin_request(client, token, permission, false, None).await
     }
 
     /// A K16 read needs one database snapshot across all report queries.
@@ -421,18 +436,19 @@ impl<'a> Session<'a> {
         token: &str,
         permission: Permission,
     ) -> Result<Self> {
-        if !matches!(permission, Permission::BillRead | Permission::BillManage) {
-            return Err(Error::Forbidden);
-        }
-        Self::authenticate(client, token, permission, true).await
+        Self::begin_request(client, token, permission, true, None).await
     }
 
-    async fn authenticate(
+    pub async fn begin_request(
         client: &'a mut Client,
         token: &str,
         permission: Permission,
         reporting: bool,
+        ticket: Option<CommitTicket>,
     ) -> Result<Self> {
+        if reporting && !matches!(permission, Permission::BillRead | Permission::BillManage) {
+            return Err(Error::Forbidden);
+        }
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Unauthorized);
         }
@@ -544,19 +560,37 @@ impl<'a> Session<'a> {
                 Some(id),
             )
             .await?;
-            tx.commit().await?;
+            commit_gate::commit(tx, ticket.as_ref(), false).await?;
             return Err(Error::Forbidden);
         }
         Ok(Self {
             tx,
             user: actor,
             digest,
+            controlled: AtomicBool::new(false),
+            ticket,
         })
     }
 
-    pub async fn commit(self) -> Result<()> {
-        self.tx.commit().await?;
+    // Called under the K8 lock for controlled inventory and also by K15
+    // returns, cancellations and disposal acknowledgements without a stock movement.
+    pub(crate) async fn guard_controlled(&self) -> Result<()> {
+        if let Some(ticket) = &self.ticket {
+            ticket.check()?;
+        }
+        if !self.controlled.load(Ordering::Relaxed) {
+            crate::integrity::verify_integrity(&self.tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            self.controlled.store(true, Ordering::Relaxed);
+        }
         Ok(())
+    }
+
+    pub async fn commit(self) -> Result<()> {
+        // Includes uncommitted ledger, audit and request receipt writes.
+        // Dropping the transaction on any error rolls back the entire unit.
+        commit_gate::commit(self.tx, self.ticket.as_ref(), self.controlled.into_inner()).await
     }
 
     pub async fn rollback(self) -> Result<()> {

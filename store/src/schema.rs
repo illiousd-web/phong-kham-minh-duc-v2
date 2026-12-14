@@ -7,6 +7,10 @@ use tokio_postgres::{Client, IsolationLevel, Transaction, error::SqlState};
 
 mod k24;
 
+pub(crate) async fn checked_k24(tx: &Transaction<'_>) -> Result<bool, tokio_postgres::Error> {
+    k24::compatible(tx).await
+}
+
 #[derive(Debug)]
 pub enum StartupError {
     Connection(&'static str),
@@ -19,6 +23,9 @@ pub enum StartupError {
     K24Layout,
     K26Layout,
     K27Layout,
+    Kn2Layout,
+    Integrity,
+    RuntimeRole,
 }
 
 impl fmt::Display for StartupError {
@@ -31,6 +38,9 @@ impl fmt::Display for StartupError {
             Self::Older(n) => write!(f, "CSDL đang ở phiên bản {n}, yêu cầu phiên bản {LATEST} (migration {LATEST:03}). Sao lưu và dừng dịch vụ rồi chạy api migrate hoặc cargo run --locked -p api -- migrate từ gốc repo."),
             Self::Newer(n) => write!(f, "CSDL mới hơn phiên bản ứng dụng (đã có {n}, bản này yêu cầu migration {LATEST:03}). Hãy dùng bản ứng dụng tương thích."),
             Self::InvalidHistory => write!(f, "Lịch sử migration không hợp lệ (yêu cầu migration {LATEST:03}). Sao lưu, kiểm tra và sửa theo quy trình; không tự thay sổ phiên bản."),
+            Self::Kn2Layout => f.write_str("CSDL ghi migration 030 nhưng cấu trúc KN2 thiếu hoặc không khớp. Dừng dịch vụ và kiểm tra bản sao K10; không sửa sổ migration."),
+            Self::Integrity => f.write_str("Không xác minh được toàn vẹn KN2 hoặc legacy_binding. Khóa ghi; kiểm tra cấu hình khóa và dùng K10 để khôi phục."),
+            Self::RuntimeRole => f.write_str("Vai PostgreSQL chạy ứng dụng không đạt phân quyền KN2. Dùng vai app riêng; không dùng vai owner hoặc quản trị."),
             Self::K27Layout => f.write_str("CSDL ghi migration 029 nhưng cấu trúc K27 thiếu hoặc không khớp. Dừng dịch vụ, sao lưu và đối chiếu cấu trúc với migration 029; không sửa sổ phiên bản để bỏ qua migrate."),
             Self::K26Layout => f.write_str("CSDL ghi migration 028 nhưng cấu trúc K26 thiếu hoặc không khớp. Dừng dịch vụ, sao lưu và đối chiếu cấu trúc với migration 028; không sửa sổ phiên bản để bỏ qua migrate."),
             Self::K24Layout => f.write_str("CSDL ghi migration 027 nhưng cấu trúc K24 thiếu hoặc không khớp. Dừng dịch vụ và sao lưu; chạy migrate thủ công nếu là bản nháp 027, nếu không hãy đối chiếu cấu trúc hoặc khôi phục bản sao hợp lệ trước khi chạy lại."),
@@ -44,6 +54,8 @@ fn history(e: MigrationError) -> StartupError {
     match e {
         MigrationError::Newer(n) => StartupError::Newer(n),
         MigrationError::InvalidHistory => StartupError::InvalidHistory,
+        MigrationError::Privileges => StartupError::RuntimeRole,
+        MigrationError::Integrity => StartupError::Integrity,
         MigrationError::Database | MigrationError::TransferCodes(_) => StartupError::Inspection,
     }
 }
@@ -66,7 +78,7 @@ fn expected(n: i32) -> Result<(), StartupError> {
     }
 }
 
-async fn inspect_catalog(tx: &Transaction<'_>) -> Result<(), StartupError> {
+pub(crate) async fn inspect_catalog(tx: &Transaction<'_>) -> Result<(), StartupError> {
     // Stable rendering of defaults and constraints across service search paths.
     tx.batch_execute("SET LOCAL search_path = pg_catalog; SET LOCAL quote_all_identifiers = off")
         .await
@@ -81,6 +93,7 @@ async fn inspect_catalog(tx: &Transaction<'_>) -> Result<(), StartupError> {
     for (check, mismatch) in [
         (include_str!("schema/k26.sql"), StartupError::K26Layout),
         (include_str!("schema/k27.sql"), StartupError::K27Layout),
+        (include_str!("schema/kn2.sql"), StartupError::Kn2Layout),
     ] {
         let compatible: bool = tx
             .query_one(check, &[])
@@ -92,6 +105,9 @@ async fn inspect_catalog(tx: &Transaction<'_>) -> Result<(), StartupError> {
             return Err(mismatch);
         }
     }
+    crate::integrity::verify_integrity(tx)
+        .await
+        .map_err(|_| StartupError::Integrity)?;
     Ok(())
 }
 
@@ -127,11 +143,11 @@ async fn startup_lease(c: &mut Client) -> Result<(), StartupError> {
         "LOCK TABLE v2.schema_migrations,v2.drugs,v2.drug_ingredients,
             v2.stock_units,v2.stock_lots,v2.stock_documents,v2.stock_approvals,v2.stock_entries,
             v2.users,v2.request_receipts,v2.controlled_policies,v2.controlled_ledger,v2.controlled_identity_events
-         IN SHARE UPDATE EXCLUSIVE MODE NOWAIT",
+         IN ACCESS SHARE MODE NOWAIT",
     )
     .await
     .map_err(lock_error)?;
-    tx.batch_execute("LOCK TABLE v2.document_prints IN SHARE UPDATE EXCLUSIVE MODE NOWAIT")
+    tx.batch_execute("LOCK TABLE v2.document_prints IN ACCESS SHARE MODE NOWAIT")
         .await
         .map_err(|err| match err.code() {
             Some(&SqlState::UNDEFINED_TABLE) => StartupError::K26Layout,
@@ -139,7 +155,7 @@ async fn startup_lease(c: &mut Client) -> Result<(), StartupError> {
         })?;
     tx.batch_execute(
         "LOCK TABLE v2.ksk_contracts,v2.ksk_postings,v2.ksk_events,v2.ksk_contract_settlements
-         IN SHARE UPDATE EXCLUSIVE MODE NOWAIT",
+         IN ACCESS SHARE MODE NOWAIT",
     )
     .await
     .map_err(|err| match err.code() {
@@ -163,10 +179,28 @@ pub async fn open_ready_database(url: &str) -> Result<Client, StartupError> {
     .map_err(|_| StartupError::Timeout)?
 }
 
+/// Production listeners must use the non-owner application role.
+pub async fn open_runtime_database(url: &str) -> Result<Client, StartupError> {
+    let c = open_ready_database(url).await?;
+    tokio::time::timeout(Duration::from_secs(3), crate::roles::runtime(&c))
+        .await
+        .map_err(|_| StartupError::Timeout)?
+        .map_err(|_| StartupError::RuntimeRole)?;
+    Ok(c)
+}
+
 /// Point-in-time readiness probe without retaining a server lease or taking
 /// startup's stronger table locks. The write-side migration gate excludes a
 /// migration during the probe; the structural checks share a repeatable snapshot.
 pub async fn check_readiness(url: &str) -> Result<i32, StartupError> {
+    probe(url, false).await
+}
+
+pub async fn check_runtime_readiness(url: &str) -> Result<i32, StartupError> {
+    probe(url, true).await
+}
+
+async fn probe(url: &str, runtime: bool) -> Result<i32, StartupError> {
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut c = connect(url).await.map_err(StartupError::Connection)?;
         let tx = c
@@ -189,7 +223,13 @@ pub async fn check_readiness(url: &str) -> Result<i32, StartupError> {
             if !shared {
                 return Err(StartupError::Busy);
             }
-            inspect_catalog(&tx).await
+            inspect_catalog(&tx).await?;
+            if runtime {
+                crate::roles::runtime(&tx)
+                    .await
+                    .map_err(|_| StartupError::RuntimeRole)?;
+            }
+            Ok(())
         }
         .await;
         // Release the transaction-scoped lease before responding, including

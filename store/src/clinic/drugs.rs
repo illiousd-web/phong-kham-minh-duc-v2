@@ -151,6 +151,18 @@ impl Session<'_> {
         // Check the entire batch against active keys *before* changing names:
         // never let an earlier rename silently free a name for another code.
         let codes: Vec<_> = drugs.iter().map(|d| d.code.as_str()).collect();
+        if self
+            .tx
+            .query_one(
+                "SELECT EXISTS(SELECT FROM v2.controlled_policies WHERE drug_code=ANY($1::text[]))",
+                &[&codes],
+            )
+            .await
+            .map_err(|_| db_error)?
+            .get(0)
+        {
+            self.guard_controlled().await.map_err(|_| db_error)?;
+        }
         let keys: Vec<_> = drugs.iter().map(|d| d.name_key.as_str()).collect();
         if let Some(row) = self
             .tx

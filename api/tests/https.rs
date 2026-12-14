@@ -1,3 +1,6 @@
+#[path = "common/roles.rs"]
+mod roles;
+
 use rcgen::{CertificateParams, Issuer, KeyPair};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned, SupportedProtocolVersion,
@@ -280,18 +283,19 @@ fn health(
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 
-#[test]
-fn verified_tls_versions_dns_ip_and_renewal_warning() {
+#[tokio::test]
+async fn verified_tls_versions_dns_ip_and_renewal_warning() {
     let url = std::env::var("V2_API_TEST_URL").unwrap();
     assert!(url.ends_with("/v2_api_test"));
     success(
         api()
             .arg("migrate")
-            .env("V2_DATABASE_URL", &url)
+            .env("V2_OWNER_DATABASE_URL", &url)
             .output()
             .unwrap(),
     );
     let f = Fixture::new();
+    let url = roles::prepare(&url).await;
     let (server, addr) = start(&f, &url);
     for (name, version) in [
         ("clinic.internal", &rustls::version::TLS13),

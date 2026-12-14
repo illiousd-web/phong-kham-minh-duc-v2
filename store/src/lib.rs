@@ -9,11 +9,16 @@ pub mod clinic;
 mod controlled_migration_tests;
 #[cfg(test)]
 mod group_exam_migration_tests;
+pub mod integrity;
 mod local;
 pub mod practitioner;
+pub mod roles;
 mod schema;
 pub mod transfer;
-pub use schema::{StartupError, check_readiness, open_ready_database};
+pub use schema::{
+    StartupError, check_readiness, check_runtime_readiness, open_ready_database,
+    open_runtime_database,
+};
 
 // Manual migrate() and the lifetime server lease must use the same key.
 const MIGRATION_LOCK: (i32, i32) = (20261212, 2);
@@ -63,6 +68,7 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/027.sql"),
     include_str!("../migrations/028.sql"),
     include_str!("../migrations/029.sql"),
+    include_str!("../migrations/030.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -80,6 +86,8 @@ pub async fn connect(url: &str) -> Result<Client, &'static str> {
 pub enum MigrationError {
     Database,
     InvalidHistory,
+    Integrity,
+    Privileges,
     TransferCodes(transfer::Report),
     Newer(i32),
 }
@@ -91,6 +99,12 @@ impl From<Error> for MigrationError {
 impl MigrationError {
     pub fn message(&self) -> &'static str {
         match self {
+            Self::Privileges => {
+                "Không áp dụng được quyền owner/app KN2. Kiểm tra vai owner thực và chính sách cấp quyền của vai app."
+            }
+            Self::Integrity => {
+                "Không tạo được ràng buộc toàn vẹn KN2. Kiểm tra khóa toàn vẹn và dùng quy trình K10 nếu cần khôi phục."
+            }
             Self::Database => "Không truy cập được siêu dữ liệu migration",
             Self::InvalidHistory => {
                 "Lịch sử migration không phải chuỗi liên tục từ 1, có phiên bản thiếu hoặc trùng"
@@ -143,6 +157,15 @@ pub async fn migrate(c: &mut Client) -> Result<(), MigrationError> {
     apply(c, STEPS).await
 }
 
+/// The administrative CLI verifies owner identity and provisions the
+/// dedicated role in the same transaction that installs migration 030.
+pub async fn migrate_as_owner(c: &mut Client) -> Result<(), MigrationError> {
+    roles::owner(c)
+        .await
+        .map_err(|_| MigrationError::Privileges)?;
+    apply_with_acl(c, STEPS, true).await
+}
+
 // Only the unreleased, pre-review K24 draft can have the old v27 layout.
 // Keep this in the explicit migration command, never in version()/startup.
 const K24_BINDING: &str = "-- K24_IDENTITY_BINDING";
@@ -187,6 +210,14 @@ async fn upgrade_draft_027(
 }
 
 async fn apply(c: &mut Client, steps: &[&str]) -> Result<(), MigrationError> {
+    apply_with_acl(c, steps, false).await
+}
+
+async fn apply_with_acl(
+    c: &mut Client,
+    steps: &[&str],
+    provision: bool,
+) -> Result<(), MigrationError> {
     loop {
         // Do not pin a snapshot before waiting for another migrator or a
         // legacy till. The v12 backfill must see every payment committed
@@ -207,6 +238,17 @@ async fn apply(c: &mut Client, steps: &[&str]) -> Result<(), MigrationError> {
             upgrade_draft_027(&tx, steps[26]).await?;
         }
         let Some(sql) = steps.get(current as usize) else {
+            if provision && current == 30 {
+                schema::inspect_catalog(&tx)
+                    .await
+                    .map_err(|error| match error {
+                        StartupError::Kn2Layout => MigrationError::Database,
+                        _ => MigrationError::Integrity,
+                    })?;
+                roles::provision(&tx)
+                    .await
+                    .map_err(|_| MigrationError::Privileges)?;
+            }
             tx.commit().await?;
             return Ok(());
         };
@@ -215,11 +257,30 @@ async fn apply(c: &mut Client, steps: &[&str]) -> Result<(), MigrationError> {
         } else {
             tx.batch_execute(sql).await?;
         }
+        if current + 1 == 30 {
+            integrity::initialize_integrity(&tx)
+                .await
+                .map_err(|_| MigrationError::Integrity)?;
+        }
         tx.execute(
             "INSERT INTO v2.schema_migrations(version) VALUES ($1)",
             &[&(current + 1)],
         )
         .await?;
+        if current + 1 == 30 {
+            // Do not mark a structurally different or corrupt database as
+            // successfully upgraded. Check before publishing 030.
+            schema::inspect_catalog(&tx)
+                .await
+                .map_err(|_| MigrationError::Integrity)?;
+            if provision {
+                roles::provision(&tx)
+                    .await
+                    .map_err(|_| MigrationError::Privileges)?;
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
         tx.commit().await?;
     }
 }
