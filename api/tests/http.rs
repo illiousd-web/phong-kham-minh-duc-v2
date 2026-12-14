@@ -63,14 +63,13 @@ async fn postgres_health() {
             .unwrap();
         let (_, error) = request(addr, "GET /api/v2/health", 503).await;
         for args in [vec![], vec!["migrate"]] {
-            let result = std::process::Command::new(env!("CARGO_BIN_EXE_api"))
-                .env("V2_DATABASE_URL", &url)
-                // Use the already occupied loopback port to avoid hanging on regression.
-                .env_remove("V2_TLS_DIR")
-                .env_remove("V2_TLS_NAME")
-                .env("V2_BIND", addr.to_string())
-                .args(args)
-                .output()
+            // Don't starve the in-process router's PostgreSQL connection
+            // driver while the migration subprocess requests its own lock.
+            let mut cmd = server_command(&url, addr);
+            cmd.args(args);
+            let result = tokio::task::spawn_blocking(move || cmd.output())
+                .await
+                .unwrap()
                 .unwrap();
             assert!(!result.status.success());
             assert!(String::from_utf8_lossy(&result.stderr).contains(message));
@@ -132,6 +131,15 @@ impl Drop for Server {
     }
 }
 
+fn server_command(url: &str, addr: SocketAddr) -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_api"));
+    cmd.env("V2_DATABASE_URL", url)
+        .env_remove("V2_TLS_DIR")
+        .env_remove("V2_TLS_NAME")
+        .env("V2_BIND", addr.to_string());
+    cmd
+}
+
 async fn verify_startup(url: &str) {
     let c = store::connect(url).await.unwrap();
     assert_eq!(
@@ -149,11 +157,7 @@ async fn verify_startup(url: &str) {
     // Reserve the port: a premature bind would give an address error instead.
     let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = reserved.local_addr().unwrap();
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_api"));
-    cmd.env("V2_DATABASE_URL", url)
-        .env_remove("V2_TLS_DIR")
-        .env_remove("V2_TLS_NAME")
-        .env("V2_BIND", addr.to_string());
+    let mut cmd = server_command(url, addr);
     let rejected = cmd.output().unwrap();
     assert!(!rejected.status.success());
     let error = String::from_utf8_lossy(&rejected.stderr);
@@ -183,6 +187,10 @@ async fn verify_startup(url: &str) {
             .success()
     );
     assert_eq!(store::version(&c).await.unwrap(), store::LATEST);
+    verify_binary_health(cmd, addr).await;
+}
+
+async fn verify_binary_health(mut cmd: std::process::Command, addr: SocketAddr) -> Server {
     let mut server = Server(cmd.spawn().unwrap());
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while TcpStream::connect(addr).await.is_err() {
@@ -195,6 +203,7 @@ async fn verify_startup(url: &str) {
     })
     .await
     .unwrap();
+    server
 }
 
 #[test]
@@ -224,4 +233,200 @@ fn rejects_non_loopback_before_database_or_listener_startup() {
             "{value}: {error}"
         );
     }
+}
+
+// Real binary and disposable local PostgreSQL only. Do not use api::router
+// to simulate the process: the regression is *before* the listener exists.
+async fn k24_database() -> (String, tokio_postgres::Client) {
+    let url = std::env::var("V2_API_TEST_URL").unwrap();
+    assert!(url.ends_with("/v2_api_test"));
+    let db = store::connect(&url).await.unwrap();
+    db.query_one(
+        "SELECT FROM pg_advisory_lock(20261212,4) WHERE current_database()='v2_api_test'",
+        &[],
+    )
+    .await
+    .unwrap();
+    db.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
+        .await
+        .unwrap();
+    (url, db)
+}
+
+async fn reject_before_listen(url: &str, cause: &str, health_code: &str) {
+    use std::{io::Read, process::Stdio, time::Duration};
+    use tower::ServiceExt;
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = reserved.local_addr().unwrap();
+    let mut cmd = server_command(url, addr);
+    cmd.stderr(Stdio::piped());
+    drop(reserved);
+
+    // Probe a free port while the process starts, not just after it exits.
+    let mut server = Server(cmd.spawn().unwrap());
+    let status = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(status) = server.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                TcpStream::connect(addr).await.is_err(),
+                "listener opened for {cause}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("server did not reject incompatible schema");
+    assert!(status.code().is_some_and(|n| n != 0));
+    let mut error = String::new();
+    server
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(!error.contains(url));
+    assert!(
+        error.contains(cause) && error.contains("migrate"),
+        "{error}"
+    );
+    assert_eq!(
+        TcpStream::connect(addr).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+
+    // A second launch with an occupied port detects even a transient attempt
+    // to bind first: it must still report the schema error, not a bind error.
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let out = server_command(url, occupied.local_addr().unwrap())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(cause));
+    drop(occupied);
+
+    // Independently exercise readiness in-process, without opening any port.
+    let probe = axum::http::Request::builder()
+        .uri("/api/v2/health")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = api::router(url.to_owned()).oneshot(probe).await.unwrap();
+    assert_eq!(response.status(), 503);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], health_code);
+}
+
+#[tokio::test]
+async fn k24_binary_refuses_pre_027_partial_and_numbered_draft_until_explicit_migration() {
+    let (url, mut db) = k24_database().await;
+    // Let the real runner commit 001..026, then make registration of 027
+    // fail in its own transaction. Rollback must leave no K24 structures.
+    db.batch_execute(concat!(
+        include_str!("../../store/migrations/001.sql"),
+        "INSERT INTO v2.schema_migrations VALUES(1);
+         ALTER TABLE v2.schema_migrations ADD CONSTRAINT fixture_through_026 CHECK(version<=26);"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        store::migrate(&mut db).await,
+        Err(store::MigrationError::Database)
+    );
+    db.batch_execute("ALTER TABLE v2.schema_migrations DROP CONSTRAINT fixture_through_026")
+        .await
+        .unwrap();
+    assert_eq!(store::version(&db).await.unwrap(), 26);
+    reject_before_listen(&url, "phiên bản 26", "DATABASE_OLDER").await;
+    db.query_one(
+        "SELECT WHERE to_regclass('v2.controlled_policies') IS NULL",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let (draft, _) = include_str!("../../store/migrations/027.sql")
+        .split_once("-- K24_IDENTITY_BINDING")
+        .unwrap();
+    db.batch_execute(draft).await.unwrap();
+    reject_before_listen(&url, "phiên bản 26", "DATABASE_OLDER").await;
+    assert_eq!(store::version(&db).await.unwrap(), 26);
+
+    db.batch_execute("INSERT INTO v2.schema_migrations VALUES(27)")
+        .await
+        .unwrap();
+    reject_before_listen(&url, "cấu trúc K24", "K24_SCHEMA_INCOMPATIBLE").await;
+    db.query_one(
+        "SELECT WHERE to_regclass('v2.controlled_identity_events') IS NULL",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // Starting must not repair the draft. Only the explicit CLI can do so.
+    assert!(
+        std::process::Command::new(env!("CARGO_BIN_EXE_api"))
+            .env("V2_DATABASE_URL", &url)
+            .arg("migrate")
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Harmless local additions or index names are not schema incompatibilities.
+    db.batch_execute(
+        "CREATE TABLE v2.unrelated_fixture(k integer);
+        ALTER INDEX v2.controlled_lot_chain RENAME TO fixture_lot_chain",
+    )
+    .await
+    .unwrap();
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let running = verify_binary_health(server_command(&url, addr), addr).await;
+    // The lease must still be held after validation, while traffic is served.
+    db.query_one(
+        "SELECT WHERE NOT pg_try_advisory_xact_lock(20261212,2)",
+        &[],
+    )
+    .await
+    .unwrap();
+    drop(running);
+    db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
+}
+
+#[tokio::test]
+async fn k24_binary_refuses_in_flight_migration_disabled_trigger_and_replaced_function() {
+    let (url, mut db) = k24_database().await;
+    store::migrate(&mut db).await.unwrap();
+
+    // The committed schema is healthy; only the migration lock can warn
+    // this launch that the posting trigger is being disabled concurrently.
+    let migration = db.transaction().await.unwrap();
+    migration
+        .batch_execute(
+            "SELECT pg_advisory_xact_lock(20261212,2);
+             ALTER TABLE v2.stock_entries DISABLE TRIGGER post_controlled_entry",
+        )
+        .await
+        .unwrap();
+    reject_before_listen(&url, "đang chạy migrate", "MIGRATION_IN_PROGRESS").await;
+    migration.commit().await.unwrap();
+
+    assert_eq!(store::version(&db).await.unwrap(), store::LATEST);
+    reject_before_listen(&url, "cấu trúc K24", "K24_SCHEMA_INCOMPATIBLE").await;
+    // Trigger, signature and return type all look right, but the ledger
+    // posting and safety checks have disappeared from the function body.
+    db.batch_execute(
+        "ALTER TABLE v2.stock_entries ENABLE TRIGGER post_controlled_entry;
+        CREATE OR REPLACE FUNCTION v2.post_controlled_entry() RETURNS trigger
+        LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;",
+    )
+    .await
+    .unwrap();
+    reject_before_listen(&url, "cấu trúc K24", "K24_SCHEMA_INCOMPATIBLE").await;
+    db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
 }

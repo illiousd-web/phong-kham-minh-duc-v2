@@ -8,6 +8,7 @@ use std::{
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
@@ -22,12 +23,17 @@ use windows_service::{
 };
 
 const NAME: &str = "MinhDucApi";
+static SERVICE_FAILED: AtomicBool = AtomicBool::new(false);
 type Result<T> = std::result::Result<T, Event>;
 
 pub fn dispatch() -> std::result::Result<(), &'static str> {
     // Neither panic payloads nor exception text are service log inputs.
     std::panic::set_hook(Box::new(|_| {}));
-    service_dispatcher::start(NAME, service_main).map_err(|_| "Cannot start MinhDucApi via SCM")
+    service_dispatcher::start(NAME, service_main).map_err(|_| "Cannot start MinhDucApi via SCM")?;
+    if SERVICE_FAILED.load(Ordering::Acquire) {
+        return Err("MinhDucApi failed; see the SCM service exit code and service log");
+    }
+    Ok(())
 }
 
 define_windows_service!(service_main, entry);
@@ -45,6 +51,7 @@ fn entry(_args: Vec<OsString>) {
         }
         _ => ServiceControlHandlerResult::NotImplemented,
     }) else {
+        SERVICE_FAILED.store(true, Ordering::Release);
         return;
     };
     // The channel and runtime are dropped on panic; no state is reused.
@@ -60,7 +67,9 @@ fn entry(_args: Vec<OsString>) {
         result
     }))
     .unwrap_or(Err(Event::Control));
-    let _ = report(&status, ServiceState::Stopped, result.err());
+    let failure = result.err();
+    SERVICE_FAILED.store(failure.is_some(), Ordering::Release);
+    let _ = report(&status, ServiceState::Stopped, failure);
 }
 
 fn report(status: &ServiceStatusHandle, state: ServiceState, error: Option<Event>) -> Result<()> {
@@ -190,20 +199,11 @@ async fn serve(
     status: &ServiceStatusHandle,
     stopped: oneshot::Receiver<()>,
 ) -> Result<()> {
-    let db = tokio::time::timeout(Duration::from_secs(10), async {
-        let connection = store::connect(&settings.url)
-            .await
-            .map_err(|_| Event::Database)?;
-        let schema = store::version(&connection)
-            .await
-            .map_err(|_| Event::Schema)?;
-        if schema != store::LATEST {
-            return Err(Event::Schema);
-        }
-        Ok(connection)
-    })
-    .await
-    .map_err(|_| Event::Database)??;
+    // Same fail-closed gate as the console; no listener or readiness signal
+    // is published while the schema is missing, stale or under migration.
+    let db = store::open_ready_database(&settings.url)
+        .await
+        .map_err(Event::for_schema)?;
 
     // The service can only reach the verified rustls listener; never loopback HTTP.
     let listener = TcpListener::bind(settings.bind).map_err(|_| Event::Listen)?;

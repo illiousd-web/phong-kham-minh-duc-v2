@@ -11,7 +11,12 @@ mod controlled_migration_tests;
 mod group_exam_migration_tests;
 mod local;
 pub mod practitioner;
+mod schema;
 pub mod transfer;
+pub use schema::{StartupError, check_readiness, open_ready_database};
+
+// Manual migrate() and the lifetime server lease must use the same key.
+const MIGRATION_LOCK: (i32, i32) = (20261212, 2);
 
 const STEPS: &[&str] = &[
     include_str!("../migrations/001.sql"),
@@ -190,8 +195,11 @@ async fn apply(c: &mut Client, steps: &[&str]) -> Result<(), MigrationError> {
             .start()
             .await?;
         // Re-read after obtaining the database-wide lock on every step.
-        tx.query_one("SELECT pg_advisory_xact_lock(20261212, 2)", &[])
-            .await?;
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock($1,$2)",
+            &[&MIGRATION_LOCK.0, &MIGRATION_LOCK.1],
+        )
+        .await?;
         let current = version(&tx).await?;
         if current == 27 && steps.len() >= 27 {
             upgrade_draft_027(&tx, steps[26]).await?;

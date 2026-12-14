@@ -6,12 +6,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::json;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -96,38 +93,33 @@ fn expiry_threshold() {
 
 async fn health(State(url): State<Arc<str>>, expires: Option<i64>) -> Response {
     let tls = certificate_status(expires, time::OffsetDateTime::now_utc().unix_timestamp());
-    let mut connected = false;
-    let probe = async {
-        let client = store::connect(&url).await.ok()?;
-        connected = true;
-        Some(store::version(&client).await)
-    };
-    match tokio::time::timeout(Duration::from_secs(3), probe).await {
-        Ok(Some(Ok(version))) => Json(json!({
+    match store::check_readiness(&url).await {
+        Ok(version) => Json(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "database_ok": true,
             "tls":tls,"migration_version": version
         }))
         .into_response(),
-        Ok(Some(Err(error))) => {
-            use store::MigrationError::*;
+        Err(error) => {
+            use store::StartupError::*;
             let (code, version) = match error {
                 Newer(n) => ("DATABASE_NEWER", Some(n)),
+                Older(n) => ("DATABASE_OLDER", Some(n)),
                 InvalidHistory => ("MIGRATION_HISTORY_INVALID", None),
-                Database | TransferCodes(_) => {
-                    return ApiError::Database(true, tls).into_response();
-                }
+                K24Layout => ("K24_SCHEMA_INCOMPATIBLE", Some(store::LATEST)),
+                Busy => ("MIGRATION_IN_PROGRESS", None),
+                Inspection => return ApiError::Database(true, tls).into_response(),
+                Connection(_) | Timeout => return ApiError::Database(false, tls).into_response(),
             };
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
                     "version":env!("CARGO_PKG_VERSION"), "database_ok":true,
-                    "tls":tls,"migration_version":version,"status":503,"code":code,"message":error.message()
+                    "tls":tls,"migration_version":version,"status":503,"code":code,"message":error.to_string()
                 })),
             )
                 .into_response()
         }
-        _ => ApiError::Database(connected, tls).into_response(),
     }
 }
 

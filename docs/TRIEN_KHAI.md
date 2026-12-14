@@ -48,7 +48,7 @@ if ($LASTEXITCODE) { throw 'Migration thất bại; chưa khởi động dịch 
 ```
 
 Không gõ bí mật trực tiếp vào lịch sử. Nếu là DB trống mới khởi tạo, dùng `bootstrap-admin <tên-đăng-nhập>` với prompt ẩn theo [K1](XAC_THUC.md). Không chạy lại bootstrap trên DB đã có tài khoản. Xóa biến bí mật khỏi phiên bảo trì khi dùng xong.
-3. Dịch vụ kiểm schema trước khi mở cổng; sai schema thì dừng, ghi mã sự kiện và trạng thái lỗi, không tự chỉnh DB và không fallback HTTP. Sau khi các kiểm tra ngoại tuyến đạt, chạy:
+3. Dịch vụ Windows và máy chủ chạy tay cùng kiểm chuỗi migration và cấu trúc K24 trọng yếu **trước khi mở cổng**. Không tự migrate, không mở cổng khi đang bảo trì schema, không fallback HTTP cho Windows Service. Dừng cả dịch vụ Windows, máy chủ chạy tay và lệnh nhập danh mục trước khi migrate: tiến trình đang phục vụ giữ khóa chia sẻ PostgreSQL cùng khóa mà CLI migrate cần lấy độc quyền. Kiểm xong mới báo `Running` với SCM. Nếu sai schema, tiến trình dừng lỗi; xem mã trạng thái SCM và `service.log`: 1213 = chưa tới 027, 1214 = DB mới hơn, 1215 = đang migrate/bảo trì, 1216 = có số 027 nhưng sai cấu trúc, 1217 = lịch sử sai. Không bỏ qua lỗi bằng cách ghi tay số migration. Bản nháp 027 đã được nhận diện có thể nâng theo lệnh migrate thủ công sau sao lưu; layout khác thì đối chiếu/khôi phục bản sao hợp lệ trước khi thử lại. Sau khi các kiểm tra ngoại tuyến đạt, chạy:
 
 ```powershell
 Start-Service MinhDucApi
@@ -76,7 +76,7 @@ Có thể đặt Automatic bằng chính sách vận hành sau khi nghiệm thu.
 .\Test-Deployment.ps1 -Mode Workstation
 ```
 
-Server kiểm danh tính/trạng thái SCM, quy tắc và cổng đang nghe, phiên bản schema yêu cầu/hiện tại (HTTPS health đọc DB, không migrate), HTTPS/chứng chỉ còn hạn, manifest/băm/tuổi bản sao mới nhất và dung lượng ổ đĩa. Workstation kiểm bản đã cài, địa chỉ cấu hình và kết nối HTTPS với xác minh chứng chỉ. Mặc định bản sao không quá 36 giờ và còn 5 GiB trống; tùy chỉnh bằng `-MaxAgeHours` và `-MinFreeGB`. Mã 0: các mục đạt; mã 1: có mục không đạt/không xác minh được. Checker không bật/tắt service, sửa tường lửa hoặc cấu hình, ghi CSDL hay đọc khóa. Nếu dịch vụ đã dừng (ví dụ sai schema), trên chính máy chủ có thể thêm `-SchemaViaCli` sau khi nạp riêng `V2_DATABASE_URL` từ kho bí mật. Checker dùng `api.exe schema-version` đã kiểm băm để đọc PostgreSQL cục bộ; mục HTTPS vẫn báo không đạt nếu không kết nối được. Băm khớp không chứng minh giải mã được; dùng riêng `backup-verify` và diễn tập phục hồi đúng K10.
+Server kiểm danh tính/trạng thái SCM, quy tắc và cổng đang nghe, phiên bản schema yêu cầu/hiện tại (HTTPS health xác minh tính sẵn sàng của DB/schema, không migrate), HTTPS/chứng chỉ còn hạn, manifest/băm/tuổi bản sao mới nhất và dung lượng ổ đĩa. Workstation kiểm bản đã cài, địa chỉ cấu hình và kết nối HTTPS với xác minh chứng chỉ. Mặc định bản sao không quá 36 giờ và còn 5 GiB trống; tùy chỉnh bằng `-MaxAgeHours` và `-MinFreeGB`. Mã 0: các mục đạt; mã 1: có mục không đạt/không xác minh được. Checker không bật/tắt service, sửa tường lửa hoặc cấu hình, ghi CSDL hay đọc khóa. Nếu dịch vụ đã dừng (ví dụ sai schema), trên chính máy chủ có thể thêm `-SchemaViaCli` sau khi nạp riêng `V2_DATABASE_URL` từ kho bí mật. Checker dùng `api.exe schema-version` đã kiểm băm để đọc PostgreSQL cục bộ; mục HTTPS vẫn báo không đạt nếu không kết nối được. Băm khớp không chứng minh giải mã được; dùng riêng `backup-verify` và diễn tập phục hồi đúng K10.
 
 ## 6. Nâng cấp, quay lại, gỡ
 

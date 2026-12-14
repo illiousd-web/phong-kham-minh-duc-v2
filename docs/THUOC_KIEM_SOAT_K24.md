@@ -38,3 +38,10 @@
 - Bản 026 không có phân loại K24. Nếu đã dùng bản nháp 027 của PR trên môi trường thử, chạy lệnh migrate thủ công: chốt ảnh hiện tại vào chính sách cũ, giữ giới hạn nhưng đặt trạng thái chờ xác nhận vì không biết định danh đã rà lúc đầu. Không có migration 028 và không tự chạy khi mở ứng dụng.
 - Backup/restore K10 bao gồm chính sách, ảnh đã khóa, dấu chờ, dòng sổ và các tham chiếu; sau khôi phục kiểm số dòng/chuỗi tồn, giới hạn đang đặt và audit. Không có migration, sao lưu hay triển khai nào trên dữ liệu thật trong PR này.
 - Trước vận hành: xác nhận người phụ trách, danh mục kiểm soát, mốc tồn đầu/kiểm kê, căn cứ và phạm vi hạn mức; nghiệm thu mẫu pháp lý, quy trình ký, bảo mật/mã hóa, lưu trữ, hồ sơ đi kèm và luồng WinUI trên máy thật.
+
+
+### Khởi động an toàn
+
+- Kiểm tra hồi quy trên binary `a7fabde209b10190f49798986883c489f0de9869` và PostgreSQL giả: schema 026 đã bị từ chối trước khi bind (exit 1); schema nháp ghi 027 và schema 027 có trigger ghi sổ bị vô hiệu hóa vẫn bind và trả HTTP 200. Nguyên nhân: cổng khởi động cũ chỉ kiểm số migration; health không kiểm cấu trúc.
+- Máy chủ console HTTP loopback/HTTPS và Windows Service dùng chung chốt. Trên cùng phiên PostgreSQL, lấy khóa migration chia sẻ trước khi đọc, rồi kiểm lịch sử đúng bản binary và cấu trúc K24 bằng ảnh chụp catalog nhất quán. Giữ phiên này trong suốt thời gian phục vụ; không khởi động khi migrate giữ khóa độc quyền. Trong khoảng kiểm tra khởi động, giữ khóa ngắn trên các bảng trọng yếu để không qua thao tác DDL đồng thời. Không sửa cấu trúc bằng SQL tay khi máy chủ còn chạy.
+- Chốt kiểm bảng, kiểu cột/NOT NULL, ràng buộc và chỉ mục chủ chốt, trigger còn bật và đúng hàm, cùng định nghĩa các hàm bảo vệ K24. Chỉ có số 027 không đủ. Phản hồi 200 từ `/api/v2/health` là tín hiệu sẵn sàng; nếu DB/schema không còn đạt, trả 503. Lệnh `schema-version` vẫn chỉ là chẩn đoán số phiên bản, không bảo đảm tính sẵn sàng. Lệnh `migrate` là lệnh sửa schema thủ công, không được gọi khi khởi động; xem [quy trình sao lưu/nâng cấp](TRIEN_KHAI.md).
