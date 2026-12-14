@@ -149,8 +149,8 @@ fn text(
 pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> Result<Vec<u8>> {
     let (w, h) = paper.size_mm();
     let (width, height) = (w * 72.0 / 25.4, h * 72.0 / 25.4);
-    let first_line =
-        FIRST_LINE + 16.0 * (u8::from(doc.visit_cancelled) + u8::from(doc.self_approved)) as f32;
+    let cancelled = doc.visit_cancelled || doc.appointment_cancelled;
+    let first_line = FIRST_LINE + 16.0 * (u8::from(cancelled) + u8::from(doc.self_approved)) as f32;
     let lines_per_page = ((height - first_line - LAST_LINE) / LINE_HEIGHT).floor() as usize + 1;
     let f = Face::parse(FONT, 0).map_err(|_| Error::Unavailable)?;
     let lines = wrap(&f, &doc.lines, width, lines_per_page * MAX_PAGES)?;
@@ -203,12 +203,17 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
             c.set_fill_rgb(0.58, 0.10, 0.12);
             text(&mut c, &f, &mut used, height - 83.0, 14.0, mark.label());
         }
-        if doc.visit_cancelled {
+        if cancelled {
+            let label = if doc.appointment_cancelled {
+                "LỊCH HẸN ĐÃ HỦY"
+            } else {
+                "LƯỢT ĐÃ HỦY"
+            };
             c.set_fill_rgb(0.58, 0.10, 0.12);
-            text(&mut c, &f, &mut used, height - 102.0, 13.0, "LƯỢT ĐÃ HỦY");
+            text(&mut c, &f, &mut used, height - 102.0, 13.0, label);
         }
         if doc.self_approved {
-            let offset = if doc.visit_cancelled { 118.0 } else { 102.0 };
+            let offset = if cancelled { 118.0 } else { 102.0 };
             c.set_fill_rgb(0.04, 0.22, 0.28);
             text(&mut c, &f, &mut used, height - offset, 13.0, "TỰ DUYỆT");
         }

@@ -1,6 +1,6 @@
 namespace MinhDuc.Core;
 
-public enum Screen { Reception, Queue, Exam, Prescription, Cls, Lab, Imaging, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, PaperDefaults, MyPassword }
+public enum Screen { Reception, Queue, Exam, Prescription, Cls, Lab, Imaging, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, PaperDefaults, Appointments, MyPassword }
 public enum Shortcut { None, Reception, PrintPreview }
 
 /// <summary>Navigation only. The API makes all actual authorization decisions.</summary>
@@ -15,7 +15,7 @@ public static class NavigationPolicy
         Screen.Lab => roles.Contains("doctor") || roles.Contains("lab_tech"),
         Screen.Imaging => roles.Contains("doctor") || roles.Contains("imaging_tech"),
         Screen.Reports => roles.Contains("manager"),
-        Screen.Billing or Screen.Settlement => roles.Contains("reception") || roles.Contains("manager"),
+        Screen.Billing or Screen.Settlement or Screen.Appointments => roles.Contains("reception") || roles.Contains("manager"),
         Screen.Cls or Screen.Prices => roles.Contains("reception") || roles.Contains("manager") || roles.Contains("doctor"),
         Screen.Stock or Screen.DrugSales => roles.Any(r => r is "stockkeeper" or "manager" or "doctor" or "reception"),
         Screen.Accounts => roles.Contains("admin"),
@@ -34,7 +34,7 @@ public static class NavigationPolicy
         {
             // Screen-level eligibility only. Each desk supplies the specific
             // closed documents for the selected source and the session roles.
-            Screen.Billing or Screen.DrugSales => roles.Contains("reception") || roles.Contains("manager"),
+            Screen.Billing or Screen.DrugSales or Screen.Appointments => roles.Contains("reception") || roles.Contains("manager"),
             Screen.Settlement => roles.Contains("manager"),
             Screen.Exam or Screen.Prescription or Screen.Lab or Screen.Imaging or Screen.Cls or Screen.Reports =>
                 Allows(screen, roles),

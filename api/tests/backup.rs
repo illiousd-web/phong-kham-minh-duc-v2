@@ -239,6 +239,22 @@ impl Fixture {
             UPDATE v2.print_paper_defaults SET paper='F4' WHERE kind='imaging';
             INSERT INTO v2.print_paper_changes(actor_id,kind,old_paper,new_paper) VALUES(1,'imaging','A4','F4');
             INSERT INTO v2.audit_log(actor_id,action,print_paper_change_id) VALUES(1,'print.paper_change',1);
+            -- K22: keep the current appointment, its immutable events and paper issue together.
+            INSERT INTO v2.appointments(patient_id,visit_id,scheduled_at,reason,preparation,status,
+                version,created_by,updated_by)
+              VALUES(1,1,'2030-02-01 10:30+07','Hẹn GIẢ','Chuẩn bị GIẢ','cancelled',3,1,2);
+            INSERT INTO v2.appointment_events(appointment_id,version,actor_id,occurred_at,action,
+                old_scheduled_at,new_scheduled_at,old_status,new_status,cancel_reason)
+              VALUES (1,1,1,'2030-01-01 08:00+07','create',NULL,'2030-02-01 09:30+07',NULL,'scheduled',NULL),
+                     (1,2,2,'2030-01-01 08:01+07','reschedule','2030-02-01 09:30+07','2030-02-01 10:30+07','scheduled','scheduled',NULL),
+                     (1,3,2,'2030-01-01 08:02+07','cancel','2030-02-01 10:30+07','2030-02-01 10:30+07','scheduled','cancelled','Hủy GIẢ');
+            INSERT INTO v2.audit_log(actor_id,action,visit_id)
+              VALUES(1,'appointment.create',1),(2,'appointment.reschedule',1),(2,'appointment.cancel',1);
+            INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot,paper)
+              VALUES('appointment',1,1,'3',1,2,'{"title":"GIẤY HẸN","lines":["Giấy hẹn GIẢ"],"appointment_cancelled":true}','A4');
+            INSERT INTO v2.audit_log(actor_id,action,visit_id,document_print_id)
+              SELECT 2,'print.issue',1,id FROM v2.document_prints WHERE kind='appointment';
+
         "#).await.unwrap();
     }
 
@@ -605,6 +621,8 @@ impl Fixture {
             "patients",
             "allergy_history",
             "visits",
+            "appointments",
+            "appointment_events",
             "queue_counters",
             "request_receipts",
             "icd",
@@ -687,6 +705,7 @@ impl Fixture {
             "users",
             "patients",
             "visits",
+            "appointments",
             "allergy_history",
             "cls_orders",
             "cls_payments",
@@ -1035,6 +1054,24 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         .await
         .expect("one restored audit record must identify the assignment");
     assert_eq!(assignment.get::<_, i64>(0), 73);
+    let restored_appointment: bool = restored
+        .db
+        .query_one(
+            "SELECT EXISTS (
+                SELECT FROM v2.appointments a
+                JOIN v2.appointment_events e ON e.appointment_id=a.id AND e.version=a.version
+                JOIN v2.document_prints d ON d.kind='appointment' AND d.document_id=a.id
+                JOIN v2.audit_log l ON l.document_print_id=d.id AND l.action='print.issue'
+                WHERE a.visit_id=1 AND a.patient_id=1 AND a.status='cancelled'
+                  AND e.cancel_reason='Hủy GIẢ' AND d.paper='A4'
+                  AND d.snapshot->>'appointment_cancelled'='true'
+             )",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(restored_appointment);
     // The restored closure is still effective even for direct SQL writes.
     let blocked = restored
         .db
@@ -1048,6 +1085,8 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
     assert_eq!(blocked.code().unwrap().code(), "MD016");
     for table in [
         "audit_log",
+        "appointments",
+        "appointment_events",
         "cls_orders",
         "cls_payments",
         "cls_performed",

@@ -9,15 +9,26 @@ pub fn date(input: &str) -> Option<Date> {
 }
 
 pub fn clean(input: &str) -> String {
-    input
-        .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{ad}'
-            )
-        })
-        .nfc()
+    single_space(visible_chars(input).nfc())
+}
+
+// Appointment free text round-trips precomposed and decomposed Vietnamese
+// exactly; the existing whitespace and invisible-character policy still applies.
+pub fn clean_preserving_composition(input: &str) -> String {
+    single_space(visible_chars(input))
+}
+
+fn visible_chars(input: &str) -> impl Iterator<Item = char> {
+    input.chars().filter(|c| {
+        !matches!(
+            c,
+            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{ad}'
+        )
+    })
+}
+
+fn single_space(chars: impl Iterator<Item = char>) -> String {
+    chars
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()

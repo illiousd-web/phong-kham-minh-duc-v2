@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod appointment;
 mod extra;
 mod paper_defaults;
 pub use paper_defaults::PaperDefaultsPatch;
@@ -24,6 +25,7 @@ pub enum Kind {
     ServiceRefund,
     DrugRefund,
     Settlement,
+    Appointment,
 }
 impl Kind {
     fn code(self) -> &'static str {
@@ -40,6 +42,7 @@ impl Kind {
             Self::ServiceRefund => "service_refund",
             Self::DrugRefund => "drug_refund",
             Self::Settlement => "settlement",
+            Self::Appointment => "appointment",
         }
     }
     fn title(self) -> &'static str {
@@ -54,6 +57,7 @@ impl Kind {
             Self::ClsReceipt => "BIÊN LAI CẬN LÂM SÀNG",
             Self::Refund | Self::ServiceRefund | Self::DrugRefund => "PHIẾU HOÀN",
             Self::Settlement => "BẢNG QUYẾT TOÁN",
+            Self::Appointment => "GIẤY HẸN",
         }
     }
     fn is_clinical(self) -> bool {
@@ -69,6 +73,7 @@ impl Kind {
             Self::Imaging => Permission::ImagingEntry,
             Self::ServiceReceipt | Self::DrugReceipt | Self::ClsReceipt => Permission::Reception,
             Self::ClsOrder => Permission::Examine,
+            Self::Appointment => Permission::ManageAppointments,
             Self::Refund | Self::ServiceRefund | Self::DrugRefund | Self::Settlement => {
                 Permission::BillManage
             }
@@ -143,6 +148,8 @@ pub struct Document {
     pub visit_cancelled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub self_approved: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub appointment_cancelled: bool,
 }
 pub struct Packet {
     pub paper: Paper,
@@ -150,6 +157,7 @@ pub struct Packet {
     pub count: i64,
     pub preview_version: String,
     pub printed_at: Option<String>,
+    pub appointment_preview_day: Option<String>,
 }
 struct Source {
     visit: Option<i64>,
@@ -524,6 +532,8 @@ impl Session<'_> {
              FROM v2.clinic_profile ORDER BY version DESC LIMIT 1", &[]).await? {
             pairs(&mut lines, &row.get(0), &[("name","Phòng khám"),("address","Địa chỉ phòng khám"),
                 ("phone","Điện thoại"),("license_number","Giấy phép hoạt động")]);
+        } else if matches!(kind, Kind::Appointment) {
+            lines.push("Cơ sở khám bệnh · Chưa cấu hình hồ sơ cơ sở".into());
         } else {
             lines.push("Phòng khám Minh Đức · Chưa cấu hình hồ sơ cơ sở".into());
         }
@@ -555,6 +565,7 @@ impl Session<'_> {
             lines,
             visit_cancelled: false,
             self_approved: src.self_approved,
+            appointment_cancelled: false,
         })
     }
 
@@ -586,37 +597,48 @@ impl Session<'_> {
             self.enter_ledger().await?;
         }
         let id = target.id;
-        let visit = match target.kind {
-            Kind::Exam | Kind::Prescription | Kind::ServiceReceipt => Some(id),
-            Kind::Lab | Kind::Imaging => Some(
-                self.tx
-                    .query_opt("SELECT visit_id FROM v2.cls_orders WHERE id=$1", &[&id])
-                    .await?
-                    .ok_or_else(not_ready)?
-                    .get(0),
-            ),
-            Kind::DrugReceipt => Some(
-                self.tx
-                    .query_opt("SELECT visit_id FROM v2.drug_sales WHERE id=$1", &[&id])
-                    .await?
-                    .ok_or(Error::MissingRecord)?
-                    .get(0),
-            ),
-            _ => self.extra_print_visit(target.kind, id).await?,
-        };
-        let cancelled = if let Some(visit) = visit {
-            self.tx
-                .query_opt(
-                    "SELECT status FROM v2.visits WHERE id=$1 FOR NO KEY UPDATE",
-                    &[&visit],
-                )
-                .await?
-                .ok_or(Error::MissingRecord)?
-                .get::<_, &str>(0)
-                == "cancelled"
-        } else {
-            self.settlement_has_cancelled_visits(id).await?
-        };
+        // An appointment may be linked to a prior visit, but its lifecycle is
+        // independent. Lock its own row as the serialization point before
+        // reading status, revision or print count; never lock that prior visit.
+        let (appointment, visit, cancelled, appointment_cancelled) =
+            if matches!(target.kind, Kind::Appointment) {
+                let (src, cancelled) = self.appointment_print_source(id).await?;
+                let visit = src.visit;
+                (Some(src), visit, false, cancelled)
+            } else {
+                let visit = match target.kind {
+                    Kind::Exam | Kind::Prescription | Kind::ServiceReceipt => Some(id),
+                    Kind::Lab | Kind::Imaging => Some(
+                        self.tx
+                            .query_opt("SELECT visit_id FROM v2.cls_orders WHERE id=$1", &[&id])
+                            .await?
+                            .ok_or_else(not_ready)?
+                            .get(0),
+                    ),
+                    Kind::DrugReceipt => Some(
+                        self.tx
+                            .query_opt("SELECT visit_id FROM v2.drug_sales WHERE id=$1", &[&id])
+                            .await?
+                            .ok_or(Error::MissingRecord)?
+                            .get(0),
+                    ),
+                    _ => self.extra_print_visit(target.kind, id).await?,
+                };
+                let cancelled = if let Some(visit) = visit {
+                    self.tx
+                        .query_opt(
+                            "SELECT status FROM v2.visits WHERE id=$1 FOR NO KEY UPDATE",
+                            &[&visit],
+                        )
+                        .await?
+                        .ok_or(Error::MissingRecord)?
+                        .get::<_, &str>(0)
+                        == "cancelled"
+                } else {
+                    self.settlement_has_cancelled_visits(id).await?
+                };
+                (None, visit, cancelled, false)
+            };
         let code = target.kind.code();
         // A cancelled visit never authorizes a first clinical print. Pin the
         // last already-issued official revision, not a newer unseen revision.
@@ -634,7 +656,10 @@ impl Session<'_> {
         } else {
             None
         };
-        let mut src = self.print_source(&target, cancelled).await?;
+        let mut src = match appointment {
+            Some(src) => src,
+            None => self.print_source(&target, cancelled).await?,
+        };
         if src.visit != visit {
             return Err(not_ready());
         }
@@ -679,6 +704,7 @@ impl Session<'_> {
         // The content stays frozen, but the cancellation label reflects the
         // latest locked visit state and is recorded in this new issue only.
         document.visit_cancelled = cancelled;
+        document.appointment_cancelled = appointment_cancelled;
         let canonical = serde_json::to_value(&document).map_err(|_| Error::Unavailable)?;
         if canonical.to_string().len() > 512 * 1024 {
             return Err(Error::Print("PRINT_TOO_LONG"));
@@ -747,12 +773,28 @@ impl Session<'_> {
         } else {
             (prior, None)
         };
+        let appointment_preview_day = if matches!(target.kind, Kind::Appointment)
+            && printed_at.is_none()
+        {
+            Some(
+                self.tx
+                    .query_one(
+                        "SELECT to_char(v2.clinic_now() AT TIME ZONE 'Asia/Ho_Chi_Minh','DD/MM/YYYY')",
+                        &[],
+                    )
+                    .await?
+                    .get(0),
+            )
+        } else {
+            None
+        };
         Ok(Packet {
             paper,
             document,
             count,
             preview_version: fingerprint,
             printed_at,
+            appointment_preview_day,
         })
     }
 }

@@ -15,15 +15,17 @@ public sealed partial class QueuePage : UserControl
     private readonly DialogGate dialogs;
     private readonly CancellationToken scope;
     private readonly Func<long, Task> openExam;
+    private readonly Func<AppointmentContext, Task> openAppointment;
     private string? next;
     private bool busy;
 
-    public QueuePage(ClinicApi api, DialogGate dialogs, CancellationToken scope, Func<long, Task> openExam)
+    public QueuePage(ClinicApi api, DialogGate dialogs, CancellationToken scope, Func<long, Task> openExam, Func<AppointmentContext, Task> openAppointment)
     {
         this.api = api;
         this.dialogs = dialogs;
         this.scope = scope;
         this.openExam = openExam;
+        this.openAppointment = openAppointment;
         InitializeComponent();
         Loaded += async (_, _) => await RunAsync(() => RefreshAsync(null));
     }
@@ -73,8 +75,8 @@ public sealed partial class QueuePage : UserControl
         Add(row, Cell(visit.QueueNumber?.ToString(CultureInfo.InvariantCulture) ?? "—"), 0);
         Add(row, Cell(visit.FullName ?? "—"), 1);
         Add(row, Cell(visit.Code ?? "—"), 2);
-        var serviceDate = DateOnly.TryParseExact(visit.ServiceDate, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-            DateTimeStyles.None, out var date) ? date.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture) : "—";
+        var validSource = AppointmentRules.TryVisitDate(visit.ServiceDate, out var sourceDate);
+        var serviceDate = validSource ? AppointmentRules.DateText(sourceDate) : "Ngày không hợp lệ";
         Add(row, Cell(serviceDate + (visit.CarriedOver ? " · Qua ngày" : "")), 3);
         Add(row, Cell(visit.Status switch
         {
@@ -113,6 +115,15 @@ public sealed partial class QueuePage : UserControl
             var open = Button("Mở phiếu", $"Mở phiếu lượt {visit.QueueNumber} · {visit.Code}");
             open.Click += async (_, _) => await openExam(visit.Id);
             actions.Children.Add(open);
+        }
+        if (NavigationPolicy.Allows(Screen.Appointments, user.Roles) &&
+            visit.Status is "registered" or "waiting" or "in_progress" &&
+            visit.Code is string code && visit.FullName is string name && validSource)
+        {
+            var appointment = Button("Hẹn", $"Tạo lịch hẹn từ lượt {visit.QueueNumber} · {code}");
+            appointment.Click += async (_, _) => await openAppointment(
+                new(new AppointmentPatient(visit.PatientId, code, name), visit.Id, sourceDate));
+            actions.Children.Add(appointment);
         }
         Add(row, actions, 6);
         Table.Children.Add(row);

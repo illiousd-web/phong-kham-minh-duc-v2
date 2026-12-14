@@ -28,6 +28,7 @@
                             <TextBlock x:Name="SelectedPatient" Text="Chưa chọn bệnh nhân." TextWrapping="Wrap" />
                             <ContentControl x:Name="PatientAllergy" HorizontalContentAlignment="Left" />
                             <Button x:Name="AdministrativeButton" Content="Hồ sơ hành chính" Click="AdministrativeClicked" IsEnabled="False" />
+                            <Button x:Name="AppointmentButton" Content="Tạo lịch hẹn" Click="AppointmentClicked" IsEnabled="False"/>
                             <Button x:Name="AdmitButton" Content="Đưa vào hàng chờ" Click="AdmitClicked" IsEnabled="False"
                                     Background="{StaticResource ClinicAccent}" Foreground="{StaticResource ClinicWhite}" />
                         </StackPanel>
