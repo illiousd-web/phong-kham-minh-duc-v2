@@ -41,6 +41,7 @@ pub enum Error {
     ExamLocked,
     LabSelfApprove,
     Imaging(&'static str),
+    Print(&'static str),
     LabNotPerformed,
     BillReason,
     BillTransaction,

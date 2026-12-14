@@ -27,6 +27,9 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 time = "0.3"
 x509-parser = { version = "0.18", features = ["verify-aws"] }
+pdf-writer = "0.15"
+ttf-parser = "0.25"
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

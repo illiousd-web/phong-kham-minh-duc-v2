@@ -1,6 +1,6 @@
 namespace MinhDuc.Core;
 
-public enum Screen { Reception, Queue, Exam, Prescription, Cls, Lab, Imaging, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, MyPassword }
+public enum Screen { Reception, Queue, Exam, Prescription, Cls, Lab, Imaging, Billing, Prices, Stock, DrugSales, Settlement, Reports, Accounts, Catalogs, ClinicProfile, Practitioners, PaperDefaults, MyPassword }
 public enum Shortcut { None, Reception, PrintPreview }
 
 /// <summary>Navigation only. The API makes all actual authorization decisions.</summary>
@@ -20,7 +20,7 @@ public static class NavigationPolicy
         Screen.Stock or Screen.DrugSales => roles.Any(r => r is "stockkeeper" or "manager" or "doctor" or "reception"),
         Screen.Accounts => roles.Contains("admin"),
         Screen.Catalogs => roles.Any(r => r is "admin" or "manager" or "reception" or "doctor" or "lab" or "stockkeeper"),
-        Screen.ClinicProfile or Screen.Practitioners => roles.Contains("manager"),
+        Screen.ClinicProfile or Screen.Practitioners or Screen.PaperDefaults => roles.Contains("manager"),
         Screen.MyPassword => roles.Count > 0, // Any authenticated identity; not an admin operation.
         _ => false
     };
@@ -32,10 +32,13 @@ public static class NavigationPolicy
     public static bool CanPrint(Screen screen, IReadOnlyCollection<string> roles) =>
         screen switch
         {
-            Screen.Billing or Screen.DrugSales => roles.Contains("reception"),
-            Screen.Settlement or Screen.Cls or Screen.Lab or Screen.Imaging or Screen.Prices or Screen.Stock or Screen.Accounts or Screen.Catalogs
-                or Screen.ClinicProfile or Screen.Practitioners or Screen.MyPassword => false,
-            _ => Allows(screen, roles)
+            // Screen-level eligibility only. Each desk supplies the specific
+            // closed documents for the selected source and the session roles.
+            Screen.Billing or Screen.DrugSales => roles.Contains("reception") || roles.Contains("manager"),
+            Screen.Settlement => roles.Contains("manager"),
+            Screen.Exam or Screen.Prescription or Screen.Lab or Screen.Imaging or Screen.Cls or Screen.Reports =>
+                Allows(screen, roles),
+            _ => false
         };
 
     public static Shortcut Resolve(bool signedIn, IReadOnlyCollection<string> roles, Screen? screen, int key)

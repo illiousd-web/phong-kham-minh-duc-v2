@@ -3,15 +3,15 @@
 use super::*;
 use store::auth::{Permission, Session};
 
-struct Fixture {
-    app: App,
-    reception: String,
-    manager: String,
+pub(super) struct Fixture {
+    pub(super) app: App,
+    pub(super) reception: String,
+    pub(super) manager: String,
     keeper: String,
-    doctor: String,
+    pub(super) doctor: String,
 }
 
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let mut app = App::start().await;
     let admin = app.actor("admin").await;
     let s = Session::begin(&mut app.db, &admin, Permission::Admin)
@@ -39,7 +39,7 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    async fn visit(&self, with_rx: bool, finish: bool, qty: i64) -> i64 {
+    pub(super) async fn visit(&self, with_rx: bool, finish: bool, qty: i64) -> i64 {
         let a = &self.app;
         let p = a
             .post(
@@ -102,14 +102,14 @@ impl Fixture {
         id
     }
 
-    async fn stock(&self, lot: &str, expiry: &str, qty: i64) {
+    pub(super) async fn stock(&self, lot: &str, expiry: &str, qty: i64) {
         self.app.post(&self.keeper,"stock/receive",json!({"drug_code":"FAKE01","catalog_revision":1,
             "unit":"viên","lot_number":lot,"expires_on":expiry,"received_on":"2029-12-31",
             "pack_unit":"viên","pack_count":qty,"units_per_pack":1,"document":format!("K15-GIA-{lot}"),
             "source":"Nguồn hàng giả"})).await;
     }
 
-    async fn prices(&self, version: i64, price: i64) -> i64 {
+    pub(super) async fn prices(&self, version: i64, price: i64) -> i64 {
         let book = self.app.get(&self.reception, "drug-sales/prices").await;
         let revision = book["items"]
             .as_array()
@@ -141,7 +141,7 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn preview(&self, visit: i64, quantity: i64) -> Value {
+    pub(super) async fn preview(&self, visit: i64, quantity: i64) -> Value {
         self.app
             .send(
                 &self.reception,
@@ -164,7 +164,7 @@ impl Fixture {
             .clone()
     }
 
-    async fn service(&self, id: i64, method: &str, code: Value, expect: u16) -> Value {
+    pub(super) async fn service(&self, id: i64, method: &str, code: Value, expect: u16) -> Value {
         let a = &self.app;
         let prices = a.get(&self.reception, "billing/prices").await;
         let pv = if prices["version"] == 0 {
@@ -207,7 +207,7 @@ fn return_lines(qty: i64, returned: i64) -> Value {
 fn selection(visit: i64, qty: i64) -> Value {
     json!({"visit_id":visit,"items":items(qty)})
 }
-fn payment(p: &Value, qty: i64, method: &str, code: Value) -> Value {
+pub(super) fn payment(p: &Value, qty: i64, method: &str, code: Value) -> Value {
     json!({"visit_id":p["visit_id"],"items":items(qty),"preview_token":p["preview_token"],
            "amount":p["total"],"method":method,"transaction_code":code})
 }

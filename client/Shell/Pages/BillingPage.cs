@@ -14,6 +14,7 @@ internal sealed partial class BillingPage : UserControl, IDisposable
     private readonly ClinicApi api;
     private BillingDesk desk;
     private readonly DialogGate dialogs;
+    private readonly Action<IReadOnlyList<PrintChoice>> showDocuments;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationToken scope;
     private readonly bool pricesOnly;
@@ -27,12 +28,13 @@ internal sealed partial class BillingPage : UserControl, IDisposable
     private readonly Button previous = new() { Content = "Trước", IsEnabled = false };
     private readonly Button next = new() { Content = "Tiếp", IsEnabled = false };
     private long? nextCursor;
-    private Bill? selected;
     private string Filter => (string)((ComboBoxItem)filter.SelectedItem).Tag;
     public bool IsWorking { get; private set; }
 
-    internal BillingPage(ClinicApi api, DialogGate dialogs, bool pricesOnly, CancellationToken workspace)
+    internal BillingPage(ClinicApi api, DialogGate dialogs, bool pricesOnly, CancellationToken workspace,
+        Action<IReadOnlyList<PrintChoice>> showDocuments)
     {
+        this.showDocuments = showDocuments;
         this.api = api;
         desk = new BillingDesk(api);
         this.dialogs = dialogs;
@@ -93,7 +95,7 @@ internal sealed partial class BillingPage : UserControl, IDisposable
     private async Task ReloadAsync()
     {
         desk = new BillingDesk(api);
-        selected = null;
+        showDocuments([]);
         detail.Children.Clear();
         if (pricesOnly) RenderPrices(await desk.PricesAsync(scope));
         else
@@ -106,7 +108,7 @@ internal sealed partial class BillingPage : UserControl, IDisposable
 
     private async Task ListAsync()
     {
-        selected = null;
+        showDocuments([]);
         directory.Children.Clear();
         detail.Children.Clear();
         previous.IsEnabled = cursors.Count > 1;
@@ -135,14 +137,14 @@ internal sealed partial class BillingPage : UserControl, IDisposable
 
     private async Task OpenAsync(long visitId)
     {
-        selected = null;
+        showDocuments([]);
         detail.Children.Clear();
         Display(await desk.ReadAsync(visitId, scope));
     }
 
     private void Display(Bill bill)
     {
-        selected = bill;
+        showDocuments(desk.Printable(bill));
         detail.Children.Clear();
         detailScroll.ChangeView(null, 0, null, true);
         detail.Children.Add(Title(bill.Label));
@@ -173,7 +175,8 @@ internal sealed partial class BillingPage : UserControl, IDisposable
             }
             detail.Children.Add(Note(bill.PrintCount == 0 ? "Chưa cấp bản in." :
                 $"Đã cấp {bill.PrintCount} bản · Lần cuối: {BillingRules.Time(bill.PrintedAt)}"));
-            if (desk.Reception) detail.Children.Add(Note("Nhấn In · F4 để xem trước biên lai A4."));
+            if (desk.Printable(bill).Count > 0)
+                detail.Children.Add(Note("Chọn chứng từ ở thanh trên rồi nhấn F4 để xem trước PDF và chọn khổ giấy."));
         }
         if (desk.Allows(bill, BillAction.Select))
         {
@@ -199,33 +202,6 @@ internal sealed partial class BillingPage : UserControl, IDisposable
         Notice($"Đã ghi nhận · {current.Label} · {BillingRules.Status(current.Status)}");
     }
 
-    internal Task PreviewAsync(Window window) => RunAsync(async () =>
-    {
-        if (selected is not Bill target || !desk.Allows(target, BillAction.Print))
-            throw new BillingError("Chọn phiếu đã thu, đã hủy hoặc đã hoàn tiền để xem biên lai.");
-        if (desk.NeedsReload) throw new BillingError("Tải lại và chọn phiếu trước khi in.");
-        var preview = await desk.ReadAsync(target.VisitId, scope);
-        Display(preview);
-        if (preview.ReceiptId != target.ReceiptId || preview.Version != target.Version)
-            throw new BillingError("Phiếu đã thay đổi. Kiểm tra lại rồi nhấn F4.");
-        var copy = ReceiptText.Preview(preview);
-        var content = copy.Stamp + "\n" + copy.Heading + "\n\n" + string.Join("\n", copy.Lines) +
-            "\n\nMỗi lần mở cửa sổ in sẽ cấp một bản. Nếu hủy, bản tiếp theo vẫn là IN LẠI.";
-        if (!await Confirm("Xem trước biên lai A4", content, "Cấp một bản và mở cửa sổ in")) return;
-        var issued = await desk.IssueAsync(preview, scope);
-        Display(issued);
-        try
-        {
-            using var printer = new ReceiptPrint(window, ReceiptText.Issued(issued));
-            if (await printer.ShowAsync(scope))
-            {
-                Notice("Đã gửi tới hàng đợi in. Kiểm tra bản giấy trên máy in.");
-                return;
-            }
-        }
-        catch (Exception) { /* No device text or patient details in errors. */ }
-        Notice($"Đã cấp lần {issued.PrintCount}. Chưa xác nhận gửi in. Kiểm tra khổ A4 dọc, một bản; lần sau sẽ có dấu IN LẠI.", true);
-    });
 
     private async Task RunAsync(Func<Task> operation)
     {
@@ -239,7 +215,7 @@ internal sealed partial class BillingPage : UserControl, IDisposable
             if (scope.IsCancellationRequested) return;
             if (desk.NeedsReload)
             {
-                selected = null;
+                showDocuments([]);
                 detail.Children.Clear();
                 detail.Children.Add(Label("Tải lại và kiểm tra trạng thái trước khi thực hiện thao tác mới."));
                 directory.Children.Clear();
@@ -291,7 +267,7 @@ internal sealed partial class BillingPage : UserControl, IDisposable
         Loaded -= FirstLoad;
         lifetime.Cancel();
         lifetime.Dispose();
-        selected = null;
+        showDocuments([]);
         detail.Children.Clear();
         directory.Children.Clear();
     }

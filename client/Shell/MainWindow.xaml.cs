@@ -41,7 +41,8 @@ public sealed partial class MainWindow : Window
     private bool closed;
     private bool rebuilding;
     private bool printing;
-    private ShellPrint? printer;
+    private PaperDefaultsPage? paperDefaultsPage;
+    private IReadOnlyList<PrintChoice> printChoices = [];
 
     public MainWindow()
     {
@@ -62,7 +63,6 @@ public sealed partial class MainWindow : Window
             session?.Dispose();
             session = null;
             Password.Password = string.Empty;
-            printer?.Dispose();
         };
     }
 
@@ -198,7 +198,7 @@ public sealed partial class MainWindow : Window
     {
         if (closed || changingPage || printing || dialogs.IsOpen ||
             session?.User is not Identity user || !NavigationPolicy.Allows(target, user.Roles)) return;
-        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
+        if (accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true || (screen == target && visitId is null && !closeExam)) return;
         changingPage = true;
         try
         {
@@ -212,7 +212,7 @@ public sealed partial class MainWindow : Window
     private Task OpenPrescriptionAsync(long visitId) => NavigateAsync(Screen.Prescription, visitId);
 
     private Task<bool> ConfirmCurrentLeaveAsync(string action) =>
-        imagingPage?.ConfirmLeaveAsync(action) ?? labPage?.ConfirmLeaveAsync(action) ?? prescriptionPage?.ConfirmLeaveAsync(action) ?? examPage?.ConfirmLeaveAsync(action) ?? Task.FromResult(true);
+        paperDefaultsPage?.ConfirmLeaveAsync(action) ?? imagingPage?.ConfirmLeaveAsync(action) ?? labPage?.ConfirmLeaveAsync(action) ?? prescriptionPage?.ConfirmLeaveAsync(action) ?? examPage?.ConfirmLeaveAsync(action) ?? Task.FromResult(true);
 
     private void ShowPage(Screen selected, long? visitId = null)
     {
@@ -236,15 +236,17 @@ public sealed partial class MainWindow : Window
         settlementPage = null;
         practicePage?.Dispose();
         practicePage = null;
+        paperDefaultsPage?.Dispose();
+        paperDefaultsPage = null;
         catalogPage?.Dispose();
         catalogPage = null;
         accountPage?.Dispose();
         accountPage = null;
         screen = selected;
         PageTitle.Text = Label(selected);
-        PrintButton.Visibility = NavigationPolicy.CanPrint(selected, session!.User!.Roles)
-            ? Visibility.Visible : Visibility.Collapsed;
-        PrintButton.Content = selected == Screen.Prescription ? "Xem mẫu · F4" : "In · F4";
+        SetDocuments([]);
+        if (!UsesDocumentChoice(selected) && NavigationPolicy.CanPrint(selected, session!.User!.Roles))
+            PrintButton.Visibility = Visibility.Visible;
         PageContent.Content = selected switch
         {
             Screen.Queue => queuePage ??= new QueuePage(clinic!, dialogs, workspaceLifetime!.Token, OpenExamAsync),
@@ -259,16 +261,17 @@ public sealed partial class MainWindow : Window
                 prescription: true),
             Screen.Imaging => imagingPage = new ImagingPage(this, clinic!, dialogs, workspaceLifetime!.Token),
             Screen.Lab => labPage = new LabPage(clinic!, dialogs, workspaceLifetime!.Token),
-            Screen.Cls => clsPage = new ClsPage(clinic!, dialogs, workspaceLifetime!.Token, visitId),
+            Screen.Cls => clsPage = new ClsPage(clinic!, dialogs, workspaceLifetime!.Token, visitId, SetDocuments),
             Screen.Billing or Screen.Prices => billingPage = new BillingPage(clinic!, dialogs,
-                selected == Screen.Prices, workspaceLifetime!.Token),
-            Screen.DrugSales => salesPage = new DrugSalesPage(clinic!, dialogs, workspaceLifetime!.Token),
+                selected == Screen.Prices, workspaceLifetime!.Token, SetDocuments),
+            Screen.DrugSales => salesPage = new DrugSalesPage(clinic!, dialogs, workspaceLifetime!.Token, SetDocuments),
             Screen.Settlement or Screen.Reports => settlementPage = new SettlementPage(clinic!, dialogs,
-                selected == Screen.Reports, workspaceLifetime!.Token),
+                selected == Screen.Reports, workspaceLifetime!.Token, SetDocuments),
             Screen.Stock => stockPage = new StockPage(clinic!, dialogs, workspaceLifetime!.Token),
             Screen.Catalogs => catalogPage = new CatalogPage(clinic!, workspaceLifetime!.Token),
             Screen.ClinicProfile or Screen.Practitioners => practicePage = new PracticePage(clinic!, dialogs,
                 selected == Screen.Practitioners, workspaceLifetime!.Token),
+            Screen.PaperDefaults => paperDefaultsPage = new PaperDefaultsPage(clinic!, dialogs, workspaceLifetime!.Token),
             Screen.Accounts or Screen.MyPassword => accountPage = new AccountPage(clinic!, dialogs,
                 selected == Screen.MyPassword, workspaceLifetime!.Token, ReturnToLogin),
             _ => null
@@ -291,10 +294,10 @@ public sealed partial class MainWindow : Window
     private async void WindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         if (allowClose) return;
-        if (billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || printing) { args.Cancel = true; return; }
-        if (examPage is null && prescriptionPage is null && labPage is null && imagingPage is null) return;
+        if (billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true || printing) { args.Cancel = true; return; }
+        if (examPage is null && prescriptionPage is null && labPage is null && imagingPage is null && paperDefaultsPage is null) return;
         if (imagingPage?.HasChanges != true && labPage?.HasChanges != true && examPage?.RequiresCloseGuard != true && prescriptionPage?.RequiresCloseGuard != true &&
-            !dialogs.IsOpen && !printing) return;
+            paperDefaultsPage?.HasChanges != true && !dialogs.IsOpen && !printing) return;
         args.Cancel = true;
         if (changingPage || dialogs.IsOpen || printing) return;
         changingPage = true;
@@ -311,8 +314,8 @@ public sealed partial class MainWindow : Window
 
     private async void LogoutClicked(object sender, RoutedEventArgs args)
     {
-        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true) return;
-        if (examPage is not null || prescriptionPage is not null || labPage is not null || imagingPage is not null)
+        if (busy || session is null || printing || dialogs.IsOpen || changingPage || accountPage?.IsWorking == true || billingPage?.IsWorking == true || clsPage?.IsWorking == true || labPage?.IsWorking == true || imagingPage?.IsWorking == true || stockPage?.IsWorking == true || salesPage?.IsWorking == true || settlementPage?.IsWorking == true || catalogPage?.IsWorking == true || practicePage?.IsWorking == true || paperDefaultsPage?.IsWorking == true) return;
+        if (examPage is not null || prescriptionPage is not null || labPage is not null || imagingPage is not null || paperDefaultsPage is not null)
         {
             changingPage = true;
             try { if (!await ConfirmCurrentLeaveAsync("Đăng xuất")) return; }
@@ -371,6 +374,7 @@ public sealed partial class MainWindow : Window
     private void ReleaseWorkspace()
     {
         dialogs.Close();
+        SetDocuments([]);
         examPage?.Dispose();
         examPage = null;
         prescriptionPage?.Dispose();
@@ -391,6 +395,8 @@ public sealed partial class MainWindow : Window
         settlementPage = null;
         practicePage?.Dispose();
         practicePage = null;
+        paperDefaultsPage?.Dispose();
+        paperDefaultsPage = null;
         catalogPage?.Dispose();
         catalogPage = null;
         accountPage?.Dispose();
@@ -405,83 +411,69 @@ public sealed partial class MainWindow : Window
 
     private async void PrintClicked(object sender, RoutedEventArgs args) => await PreviewAsync();
 
+    private static bool UsesDocumentChoice(Screen active) =>
+        active is Screen.Cls or Screen.Settlement or Screen.Reports or Screen.Billing or Screen.DrugSales;
+
+    // The list is rebuilt when a row/day is selected, cleared or refreshed.
+    // Do not reveal hidden editing pages to print approved results at reception.
+    private void SetDocuments(IReadOnlyList<PrintChoice> choices)
+    {
+        printChoices = choices;
+        DocumentChoice.Items.Clear();
+        foreach (var choice in choices) DocumentChoice.Items.Add(choice.Label);
+        var visible = choices.Count != 0 && screen is Screen active && UsesDocumentChoice(active)
+            && session?.User is Identity user && NavigationPolicy.CanPrint(active, user.Roles);
+        DocumentChoice.Visibility = PrintButton.Visibility =
+            visible ? Visibility.Visible : Visibility.Collapsed;
+        if (visible) DocumentChoice.SelectedIndex = 0;
+    }
+
+    private (PrintKind Kind, long? Id)? CurrentPrintTarget(Screen active) => active switch
+    {
+        Screen.Exam => (PrintKind.Exam, examPage?.PrintId),
+        Screen.Prescription => (PrintKind.Prescription, prescriptionPage?.PrintId),
+        Screen.Lab => (PrintKind.Lab, labPage?.PrintId),
+        Screen.Imaging => (PrintKind.Imaging, imagingPage?.PrintId),
+        _ when UsesDocumentChoice(active) && DocumentChoice.SelectedIndex >= 0 &&
+            DocumentChoice.SelectedIndex < printChoices.Count =>
+                (printChoices[DocumentChoice.SelectedIndex].Kind, printChoices[DocumentChoice.SelectedIndex].Id),
+        _ => null
+    };
+
     private async Task PreviewAsync()
     {
-        if (printing || changingPage || dialogs.IsOpen || prescriptionPage?.IsWorking == true || screen is not Screen active || session?.User is not Identity user ||
-            !NavigationPolicy.CanPrint(active, user.Roles)) return;
+        if (printing || changingPage || dialogs.IsOpen || prescriptionPage?.IsWorking == true ||
+            clsPage?.IsWorking == true || settlementPage?.IsWorking == true || billingPage?.IsWorking == true ||
+            salesPage?.IsWorking == true || screen is not Screen active || session?.User is not Identity user ||
+            PrintButton.Visibility != Visibility.Visible || !NavigationPolicy.CanPrint(active, user.Roles)) return;
         printing = true;
         try
         {
-            if (active == Screen.Reports)
-            {
-                printer?.Dispose();
-                printer = null;
-                if (settlementPage is not null) await settlementPage.PreviewAsync(this);
-                return;
-            }
-            if (active == Screen.DrugSales)
-            {
-                printer?.Dispose();
-                printer = null;
-                if (salesPage is not null) await salesPage.PreviewAsync(this);
-                return;
-            }
-            if (active == Screen.Billing)
-            {
-                if (billingPage is not null)
-                {
-                    // Never let the K5 sample handler service a live print request.
-                    printer?.Dispose();
-                    printer = null;
-                    await billingPage.PreviewAsync(this);
-                }
-                return;
-            }
-            if (active == Screen.Prescription)
-            {
-                // F4 on K9 is a close-only preview; neither the order nor a
-                // sample from this screen is passed to ShellPrint.
-                var sample = new StackPanel { Spacing = 8 };
-                sample.Children.Add(new TextBlock { Text = "PHÒNG KHÁM MINH ĐỨC · MẪU ĐƠN",
-                    TextWrapping = TextWrapping.Wrap });
-                sample.Children.Add(new TextBlock { Text = "Họ tên: …\nLượt khám: …\nThuốc · Hoạt chất · Liều · Số lượng",
-                    TextWrapping = TextWrapping.Wrap });
-                sample.Children.Add(new TextBlock { Text = "Bản xem trước trống, không in trong K9.",
-                    TextWrapping = TextWrapping.Wrap });
+            if (CurrentPrintTarget(active) is not { } printTarget || printTarget.Id is not long id || clinic is null)
+                throw new DocumentPrintError("Chọn chứng từ đã chốt hoặc tải lại trước khi in.");
+            DocumentChoice.IsEnabled = PageContent.IsEnabled = false;
+            await DocumentPdfPreview.ShowAsync(this, Root.XamlRoot, dialogs, clinic, printTarget.Kind, id,
+                () => screen == active && CurrentPrintTarget(active) == printTarget,
+                workspaceLifetime?.Token ?? lifetime.Token);
+        }
+        catch (Exception e) when (e is DocumentPrintError or ClinicProblem or HttpRequestException
+            or OperationCanceledException or JsonException or InvalidOperationException or NotSupportedException
+            or System.Runtime.InteropServices.COMException or TimeoutException)
+        {
+            if (!closed && workspaceLifetime?.IsCancellationRequested == false)
                 await dialogs.ShowAsync(new ContentDialog
                 {
-                    XamlRoot = Root.XamlRoot, Title = "Xem trước mẫu đơn", Content = sample,
+                    XamlRoot = Root.XamlRoot, Title = "Chưa hoàn tất in",
+                    Content = e switch { DocumentPrintError input => input.Message, ClinicProblem server => server.UserMessage,
+                        _ => "Chưa xác nhận được PDF hoặc thao tác in. Hãy xem trước lại, không tự gửi lại." },
                     CloseButtonText = "Đóng", DefaultButton = ContentDialogButton.Close
                 });
-                return;
-            }
-            var document = active == Screen.Exam ? "Phiếu khám mẫu" : "Phiếu tiếp đón mẫu";
-            var title = "Phòng khám Minh Đức · " + document;
-            const string disclaimer = "BẢN GIẢ LẬP · KHÔNG CÓ GIÁ TRỊ SỬ DỤNG";
-            var content = new StackPanel { Spacing = 10 };
-            content.Children.Add(new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap });
-            content.Children.Add(new TextBlock { Text = disclaimer, TextWrapping = TextWrapping.Wrap });
-            var dialog = new ContentDialog
-            {
-                XamlRoot = Root.XamlRoot, Title = "Xem trước khi in", Content = content,
-                PrimaryButtonText = "In", CloseButtonText = "Đóng", DefaultButton = ContentDialogButton.Close
-            };
-            if (await dialogs.ShowAsync(dialog) != ContentDialogResult.Primary || closed) return;
-            try
-            {
-                printer ??= new ShellPrint(this);
-                if (await printer.ShowAsync(title, disclaimer)) return;
-            }
-            catch (Exception e) when (e is InvalidOperationException or NotSupportedException or System.Runtime.InteropServices.COMException)
-            {
-                // The OS may not have a printer or may disallow printing on this device.
-            }
-            if (!closed) await dialogs.ShowAsync(new ContentDialog
-            {
-                XamlRoot = Root.XamlRoot, Title = "Không mở được hộp thoại in của Windows", CloseButtonText = "Đóng"
-            });
         }
-        finally { printing = false; }
+        finally
+        {
+            printing = false;
+            if (!closed) DocumentChoice.IsEnabled = PageContent.IsEnabled = true;
+        }
     }
 
     private string Label(Screen value) => value switch
@@ -494,7 +486,7 @@ public sealed partial class MainWindow : Window
             ? "Bán thuốc theo đơn" : session.User.Roles.Contains("stockkeeper") ? "Thuốc trả và giá" : "Giá thuốc",
         Screen.Settlement => "Quyết toán ngày", Screen.Reports => "Báo cáo quyết toán",
         Screen.Catalogs => "Danh mục chuẩn", Screen.ClinicProfile => "Hồ sơ phòng khám",
-        Screen.Practitioners => "Người hành nghề",
+        Screen.Practitioners => "Người hành nghề", Screen.PaperDefaults => "Khổ giấy mặc định",
         Screen.Stock => "Kho thuốc", Screen.Accounts => "Quản trị tài khoản", Screen.MyPassword => "Đổi mật khẩu", _ => ""
     };
 }

@@ -8,7 +8,7 @@ internal static class K20Cases
 {
     public static IEnumerable<(string, Func<Task>)> All()
     {
-        yield return ("K20: imaging_tech / doctor enter; review restricted to doctors; no print", Roles);
+        yield return ("K20: imaging_tech / doctor enter; review restricted to doctors; PDF navigation scoped", Roles);
         yield return ("K20: bounded upload via HTTPS; no file name, payment check or client hash", Upload);
         yield return ("K20: audited, uncached preview requires matching image, server verdict and SHA-256", Preview);
         yield return ("K20: no invented template; partial draft saved with no image; exact sections", Draft);
@@ -17,7 +17,7 @@ internal static class K20Cases
         yield return ("K20: review by separate doctor only, including prior editors", Review);
         yield return ("K20: adjustment reason, historical snapshot and unmodified official", Adjust);
         yield return ("K20: cancel, lost reply, double click and stale write never replay", Conflict);
-        yield return ("K20: WinUI preview in memory, safe confirmation, dirty guard, no print", Layout);
+        yield return ("K20: WinUI preview in memory, safe confirmation, dirty guard, no local print rendering", Layout);
     }
 
     private static void Check(bool condition, string why)
@@ -48,7 +48,7 @@ internal static class K20Cases
                 if (role == "imaging_tech") await Reject<ImagingError>(() => desk.LoadAsync(true, null, default));
             }
             else await Reject<ImagingError>(() => desk.LoadAsync(false, null, default));
-            Check(server.Writes == 0 && !NavigationPolicy.CanPrint(Screen.Imaging, [role]), role);
+            Check(server.Writes == 0 && NavigationPolicy.CanPrint(Screen.Imaging, [role]) == (role is "doctor" or "imaging_tech"), role);
         }
     }
 
@@ -239,7 +239,7 @@ internal static class K20Cases
         Check(page.Contains("AccountConfirmation.ShowAsync") && page.Contains("SuppressEnter(button)") &&
             page.Contains("InMemoryRandomAccessStream") && page.Contains("ZeroMemory(bytes)") &&
             page.Contains("SHA-256") && page.Contains("Gỡ khỏi phiếu") && page.Contains("Lịch sử phiên bản") &&
-            !page.Contains("Clipboard") && !page.Contains("Print") && !page.Contains("UriSource"), "safe UI");
+            !page.Contains("Clipboard") && !page.Contains("new ReceiptPrint(") && !page.Contains("UriSource"), "safe UI");
         Check(shell.Contains("new ImagingPage(") && shell.Contains("imagingPage?.ConfirmLeaveAsync") &&
             shell.Contains("imagingPage?.Dispose()"), "reachable and dirty guard");
         return Task.CompletedTask;

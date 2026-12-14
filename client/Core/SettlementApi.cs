@@ -54,6 +54,11 @@ public sealed class SettlementDesk(ClinicApi api, Func<string, string, string, T
     private SettlementReport? report;
 
     private static SettlementError Denied() => new("Vai trò hoặc trạng thái bàn giao không cho phép thao tác.");
+    public IReadOnlyList<PrintChoice> Printable(SettlementDay day) =>
+        Manager && !NeedsReload && day is { Status: "closed", HandoverId: > 0 } &&
+        (ReferenceEquals(day, current) || report?.Days.Any(d => ReferenceEquals(day, d)) == true)
+            ? [new(PrintKind.Settlement, day.HandoverId.Value, $"Quyết toán {Date(day.Day)}")] : [];
+
     public bool CanDecide(SettlementDay day) => Manager && day.Status == "submitted" && day.HandoverBy != api.User.Id;
     public static string Date(DateOnly day) => day.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture);
 
@@ -201,30 +206,5 @@ public sealed class SettlementDesk(ClinicApi api, Func<string, string, string, T
             NeedsReload = false; // A field rejection permits a fresh explicit confirmation only.
             throw;
         }
-    }
-
-    public async Task<ReceiptText?> PreviewAsync(SettlementReport data, CancellationToken ct)
-    {
-        if (!Manager || !ReferenceEquals(report, data)) throw Denied();
-        // Re-read permissions and amounts before preview. A report is not an issuance of a receipt.
-        var latest = await ReportAsync(data.Days[0].Day, data.Days[^1].Day, ct);
-        if (!latest.Days.Select(x => x.Version).SequenceEqual(data.Days.Select(x => x.Version)))
-            throw new SettlementError("Số liệu đã đổi. Tải lại báo cáo để kiểm tra trước khi in.");
-        report = data;
-        var paper = new ReceiptText(latest);
-        if (!await confirm("Xem trước báo cáo A4", paper.Heading + "\n" + paper.Stamp +
-            "\n" + string.Join("\n", paper.Lines), "Mở cửa sổ in")) return null;
-        ct.ThrowIfCancellationRequested();
-        return paper;
-    }
-}
-
-public sealed partial class ReceiptText
-{
-    internal ReceiptText(SettlementReport report)
-    {
-        Heading = "PHÒNG KHÁM MINH ĐỨC · BÁO CÁO QUYẾT TOÁN";
-        Stamp = report.Period + (report.Days.Any(d => d.Status != "closed") ? " · CÓ NGÀY CHƯA CHỐT" : " · ĐÃ CHỐT");
-        Lines = report.Totals().Concat(report.Days.SelectMany(SettlementReport.Detail)).ToList().AsReadOnly();
     }
 }

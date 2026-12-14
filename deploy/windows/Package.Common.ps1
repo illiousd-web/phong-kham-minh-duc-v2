@@ -27,7 +27,7 @@ function Read-Tree([string]$Root) {
 
 function Assert-AppPath([string]$Relative, [string]$Component) {
     if ($Component -ceq 'Server') {
-        if ($Relative -cne 'app/api.exe') { throw 'Unexpected server file.' }
+        if ($Relative -cnotin @('app/api.exe','app/FONT-LICENSE.txt')) { throw 'Unexpected server file.' }
         return
     }
     # Only files from a fresh x64 publish. In particular no arbitrary JSON,
@@ -76,6 +76,10 @@ function Read-Package([string]$Root, [string]$Component, [switch]$Installed) {
     $binary = if ($Component -eq 'Server') { 'api.exe' } else { 'Shell.exe' }
     if (!$Installed) { $binary = "app/$binary" }
     if (!$expected.ContainsKey($binary)) { throw 'Executable missing.' }
+    if ($Component -eq 'Server' -and $manifest.schema -ge 21) {
+        $fontLicense = if ($Installed) { 'FONT-LICENSE.txt' } else { 'app/FONT-LICENSE.txt' }
+        if (!$expected.ContainsKey($fontLicense)) { throw 'PDF font license missing.' }
+    }
     foreach ($file in $items) {
         $name = [IO.Path]::GetRelativePath($Root, $file.FullName).Replace('\','/')
         if ($name -ceq 'manifest.json') { continue }

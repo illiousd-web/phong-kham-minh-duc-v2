@@ -28,6 +28,12 @@ const STEPS: &[&str] = &[
     include_str!("../migrations/018.sql"),
     include_str!("../migrations/019.sql"),
     include_str!("../migrations/020.sql"),
+    include_str!("../migrations/021.sql"),
+    concat!(
+        include_str!("../migrations/022.sql"),
+        include_str!("../migrations/022_print_paper_seed.sql"),
+    ),
+    include_str!("../migrations/023.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -256,7 +262,7 @@ mod tests {
         let existing = "SELECT jsonb_build_array(
             (SELECT jsonb_agg(to_jsonb(v) ORDER BY id) FROM v2.visits v),
             (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM v2.patients p),
-            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id'-'imaging_import_id'-'imaging_image_id' ORDER BY action,id) FROM v2.audit_log c))";
+            (SELECT jsonb_agg(to_jsonb(c)-'lab_import_id'-'imaging_import_id'-'imaging_image_id'-'document_print_id'-'print_paper_change_id' ORDER BY action,id) FROM v2.audit_log c))";
         let before: serde_json::Value = a.query_one(existing, &[]).await.unwrap().get(0);
         tokio::try_join!(migrate(&mut a), migrate(&mut b)).unwrap();
         assert_eq!(version(&a).await.unwrap(), LATEST);
@@ -273,7 +279,11 @@ mod tests {
            AND NOT EXISTS (SELECT FROM v2.cls_payments)
            AND NOT EXISTS (SELECT FROM v2.cls_performed)
            AND NOT EXISTS (SELECT FROM v2.lab_result_versions)
-           AND NOT EXISTS (SELECT FROM v2.lab_imports)",
+           AND NOT EXISTS (SELECT FROM v2.lab_imports)
+           AND NOT EXISTS (SELECT FROM v2.document_prints)
+           AND NOT EXISTS (SELECT FROM v2.print_paper_changes)
+           AND (SELECT count(*) FROM v2.print_paper_defaults)=10
+           AND NOT EXISTS (SELECT FROM v2.audit_log WHERE document_print_id IS NOT NULL OR print_paper_change_id IS NOT NULL)",
                 &[]
             )
             .await
@@ -370,7 +380,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn k19_k20_upgrade_keeps_performed_k18_orders() {
+    async fn k19_through_schema_23_upgrade_keeps_performed_orders_and_issued_pdfs() {
         let url = std::env::var("V2_STORE_TEST_URL").unwrap();
         assert_eq!(
             url.parse::<Config>().unwrap().get_dbname(),
@@ -413,7 +423,7 @@ mod tests {
         assert!(db.query_one("SELECT EXISTS(SELECT FROM v2.roles WHERE code='lab_tech')
             AND NOT EXISTS(SELECT FROM v2.lab_imports) AND NOT EXISTS(SELECT FROM v2.lab_result_versions)",&[])
             .await.unwrap().get::<_,bool>(0));
-        migrate(&mut db).await.unwrap();
+        apply(&mut db, &STEPS[..20]).await.unwrap();
         assert_eq!(version(&db).await.unwrap(), 20);
         assert_eq!(
             db.query_one(query, &[])
@@ -425,6 +435,101 @@ mod tests {
         assert!(db.query_one("SELECT EXISTS(SELECT FROM v2.roles WHERE code='imaging_tech')
             AND NOT EXISTS(SELECT FROM v2.imaging_imports) AND NOT EXISTS(SELECT FROM v2.imaging_images)",&[])
             .await.unwrap().get::<_,bool>(0));
+        apply(&mut db, &STEPS[..21]).await.unwrap();
+        assert_eq!(version(&db).await.unwrap(), 21);
+        db.batch_execute(r#"
+            INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot,paper)
+            VALUES('cls_order',1,1,'1',1,1,'{"title":"GIẢ","lines":["K21 trước cấu hình"]}','F4');
+            INSERT INTO v2.audit_log(actor_id,action,visit_id,document_print_id)
+            VALUES(1,'print.issue',1,1);
+        "#).await.unwrap();
+        let issue = "SELECT to_jsonb(d), to_jsonb(a)-'print_paper_change_id'
+                     FROM v2.document_prints d JOIN v2.audit_log a ON a.document_print_id=d.id";
+        // In 021 the new column is absent; subtracting a missing JSON key is a no-op.
+        let pack = |row: tokio_postgres::Row| {
+            (
+                row.get::<_, serde_json::Value>(0),
+                row.get::<_, serde_json::Value>(1),
+            )
+        };
+        let issued = pack(db.query_one(issue, &[]).await.unwrap());
+        apply(&mut db, &STEPS[..22]).await.unwrap();
+        assert!(
+            db.query_one(
+                "SELECT array_agg(kind ORDER BY kind)=ARRAY['cls_order','prescription']
+                 FROM v2.print_paper_defaults WHERE paper='A5'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        );
+        migrate(&mut db).await.unwrap();
+        assert_eq!(version(&db).await.unwrap(), LATEST);
+        assert_eq!(pack(db.query_one(issue, &[]).await.unwrap()), issued);
+        assert_eq!(
+            db.query_one(query, &[])
+                .await
+                .unwrap()
+                .get::<_, serde_json::Value>(0),
+            before
+        );
+        assert!(
+            db.query_one(
+                "SELECT (SELECT count(*) FROM v2.print_paper_defaults)=10
+                AND NOT EXISTS(SELECT FROM v2.print_paper_defaults WHERE paper<>'A4')
+                AND NOT EXISTS(SELECT FROM v2.print_paper_changes)",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_23_preserves_audited_a5_and_f4_on_upgrade_and_reseed() {
+        let url = std::env::var("V2_STORE_TEST_URL").unwrap();
+        assert_eq!(
+            url.parse::<Config>().unwrap().get_dbname(),
+            Some("v2_store_test")
+        );
+        let mut db = connect(&url).await.unwrap();
+        db.query_one("SELECT pg_advisory_lock(20261212,4)", &[])
+            .await
+            .unwrap();
+        db.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
+            .await
+            .unwrap();
+        apply(&mut db, &STEPS[..22]).await.unwrap();
+        // A manager changed the old prescription default away from A5 and
+        // back, and set orders to F4. Neither is an untouched seed.
+        db.batch_execute(
+            "INSERT INTO v2.users(username,display_name,password_hash)
+                VALUES ('manager_fixture','Quản lý GIẢ','$argon2id$fixture');
+             INSERT INTO v2.user_roles(user_id,role_code) VALUES (1,'manager');
+             UPDATE v2.print_paper_defaults SET paper='F4' WHERE kind='cls_order';
+             WITH changes AS (
+                 INSERT INTO v2.print_paper_changes(actor_id,kind,old_paper,new_paper)
+                 VALUES (1,'prescription','A5','A4'), (1,'prescription','A4','A5'),
+                        (1,'cls_order','A5','F4') RETURNING id)
+             INSERT INTO v2.audit_log(actor_id,action,print_paper_change_id)
+                SELECT 1,'print.paper_change',id FROM changes;
+             DELETE FROM v2.print_paper_defaults WHERE kind='lab';",
+        )
+        .await
+        .unwrap();
+        let verify = "SELECT count(*)=10 AND bool_and(paper=CASE kind
+            WHEN 'prescription' THEN 'A5' WHEN 'cls_order' THEN 'F4' ELSE 'A4' END)
+            AND (SELECT count(*) FROM v2.print_paper_changes)=3
+            AND (SELECT count(*) FROM v2.audit_log WHERE action='print.paper_change')=3
+            FROM v2.print_paper_defaults";
+        migrate(&mut db).await.unwrap();
+        assert!(db.query_one(verify, &[]).await.unwrap().get::<_, bool>(0));
+        db.batch_execute(include_str!("../migrations/023.sql"))
+            .await
+            .unwrap();
+        assert!(db.query_one(verify, &[]).await.unwrap().get::<_, bool>(0));
     }
 
     // Continue the occupied synthetic database fixture from the exact K16 boundary.

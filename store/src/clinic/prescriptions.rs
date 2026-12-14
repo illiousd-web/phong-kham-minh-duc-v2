@@ -115,6 +115,11 @@ enum Audit {
 impl Session<'_> {
     pub async fn read_prescription(&self, id: i64) -> Result<Value> {
         self.checked_visit(id, None, VisitAction::RxRead).await?;
+        self.read_prescription_for_locked_visit(id).await
+    }
+
+    // Internal callers must already hold and authorize the visit.
+    pub(super) async fn read_prescription_for_locked_visit(&self, id: i64) -> Result<Value> {
         let row = self
             .tx
             .query_opt(

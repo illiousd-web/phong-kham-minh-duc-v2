@@ -31,6 +31,7 @@ pub(super) enum VisitAction {
     Correct,
     ReadExam,
     ClsRead,
+    ReprintCancelledClsOrder,
     RxRead,
     RxSave,
     Cancel,
@@ -40,7 +41,7 @@ pub(super) enum VisitAction {
 }
 
 impl Session<'_> {
-    fn authorize_visit(&self, action: VisitAction, row: Option<&Row>) -> Result<()> {
+    pub(super) fn authorize_visit(&self, action: VisitAction, row: Option<&Row>) -> Result<()> {
         use VisitAction::*;
         let doctor = Permission::Examine.allows(&self.user.roles);
         let manager = Permission::ManageVisit.allows(&self.user.roles);
@@ -71,7 +72,9 @@ impl Session<'_> {
             Start => Err(not_owner()),
             QueueFinish if !can_move("completed") => Err(Error::WrongTransition),
             ReadExam if !owns => Err(Error::Forbidden),
-            ClsRead if !owns => Err(not_owner()),
+            ClsRead | ReprintCancelledClsOrder if !owns => Err(not_owner()),
+            ReprintCancelledClsOrder if state == Some("cancelled") => Ok(()),
+            ReprintCancelledClsOrder => Err(Error::Forbidden),
             ClsRead if !matches!(state, Some("registered" | "waiting" | "in_progress")) => {
                 Err(Error::Forbidden)
             }

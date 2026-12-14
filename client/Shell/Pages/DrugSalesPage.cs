@@ -13,6 +13,7 @@ internal sealed partial class DrugSalesPage : UserControl, IDisposable
 {
     private readonly ClinicApi api;
     private readonly DialogGate dialogs;
+    private readonly Action<IReadOnlyList<PrintChoice>> showDocuments;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationToken scope;
     private readonly ComboBox view = new() { MinWidth = 204 };
@@ -26,8 +27,10 @@ internal sealed partial class DrugSalesPage : UserControl, IDisposable
     private DrugSale? selected;
     public bool IsWorking { get; private set; }
 
-    internal DrugSalesPage(ClinicApi api, DialogGate dialogs, CancellationToken workspace)
+    internal DrugSalesPage(ClinicApi api, DialogGate dialogs, CancellationToken workspace,
+        Action<IReadOnlyList<PrintChoice>> showDocuments)
     {
+        this.showDocuments = showDocuments;
         this.api = api;
         this.dialogs = dialogs;
         lifetime = CancellationTokenSource.CreateLinkedTokenSource(workspace);
@@ -162,6 +165,7 @@ internal sealed partial class DrugSalesPage : UserControl, IDisposable
 
     private void ResetDetail()
     {
+        showDocuments([]);
         selected = null;
         fields.Clear();
         detail.Children.Clear();
@@ -187,6 +191,7 @@ internal sealed partial class DrugSalesPage : UserControl, IDisposable
         catch (Exception error)
         {
             if (scope.IsCancellationRequested) return;
+            if (desk.NeedsReload || error is ClinicProblem { Status: 401 or 403 }) showDocuments([]);
             var failure = SaleRules.Explain(error);
             var field = failure.Field;
             if (field.StartsWith("quantity:") && fields.ContainsKey("price")) field = "price";
@@ -239,24 +244,6 @@ internal sealed partial class DrugSalesPage : UserControl, IDisposable
         detail.Children.Add(button);
     }
 
-    internal Task PreviewAsync(Window window) => RunAsync(async () =>
-    {
-        if (selected is not DrugSale target) throw new SaleError("Chọn một phiếu bán thuốc trước khi nhấn F4.");
-        var paper = await desk.PreviewAndIssueAsync(target, scope);
-        if (paper is null) return;
-        bool submitted = false;
-        try
-        {
-            using var printer = new ReceiptPrint(window, paper);
-            submitted = await printer.ShowAsync(scope);
-        }
-        catch (Exception) { /* No patient details or device errors in logs. */ }
-        var result = submitted ? "Đã gửi hàng đợi in. Kiểm tra bản giấy." :
-            "Đã cấp bản in nhưng chưa xác nhận gửi in. Kiểm tra máy in, giấy A4 dọc. Lần sau là IN LẠI.";
-        try { await ReloadAsync("receipts", target.SaleId); }
-        catch (Exception) { Notify(result + " Chọn Tải lại để đối chiếu.", InfoBarSeverity.Warning); return; }
-        Notify(result, submitted ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
-    });
 
     private static Brush Paint(string key) => (Brush)Application.Current.Resources[key];
     private static TextBlock Text(string text, string color = "ClinicInk") =>

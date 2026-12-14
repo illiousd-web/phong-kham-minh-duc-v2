@@ -115,7 +115,7 @@ struct Bill {
 }
 
 impl Bill {
-    fn read(row: &Row) -> Self {
+    fn read_for_document(row: &Row, allow_cancelled_paid: bool) -> Self {
         let m = Money::from_dong;
         let id = row.get::<_, Option<i64>>("receipt_id");
         let selected_version = row.get::<_, Option<i64>>("selected_version").unwrap_or(0);
@@ -150,6 +150,9 @@ impl Bill {
         let matching_visit = match row.get::<_, &str>("status") {
             "active" => id.is_none(),
             "no_charge" => matches!(clinical_status, "completed" | "cancelled"),
+            "paid" | "refunded" if allow_cancelled_paid && clinical_status == "cancelled" => {
+                payment.is_some()
+            }
             _ => clinical_status == "completed",
         };
         let consistent = matching_visit
@@ -285,12 +288,20 @@ impl Session<'_> {
     }
 
     async fn bill_detail(&self, id: i64) -> Result<Bill> {
+        self.bill_detail_for_read(id, false).await
+    }
+
+    async fn bill_detail_for_read(
+        &self,
+        id: i64,
+        preserve_cancelled_receipt: bool,
+    ) -> Result<Bill> {
         let row = self
             .tx
             .query_opt(LEDGER, &[&Some(id), &0i64, &None::<&str>, &1i64])
             .await?
             .ok_or(Error::BillLocked)?;
-        Ok(Bill::read(&row))
+        Ok(Bill::read_for_document(&row, preserve_cancelled_receipt))
     }
 
     pub async fn bills(
@@ -305,7 +316,7 @@ impl Session<'_> {
             if status.is_some() || after.is_some() || limit.is_some() {
                 return Err(Error::Invalid);
             }
-            let bill = self.bill_detail(id).await?;
+            let bill = self.bill_detail_for_read(id, true).await?;
             if matches!(
                 bill.data["visit_status"].as_str(),
                 Some("waiting" | "in_progress")
@@ -332,7 +343,9 @@ impl Session<'_> {
             .await?;
         self.log_clinic("billing.list", None, None).await?;
         Ok(page(
-            rows.iter().map(|row| Bill::read(row).data).collect(),
+            rows.iter()
+                .map(|row| Bill::read_for_document(row, true).data)
+                .collect(),
             limit,
             "visit_id",
         ))
@@ -475,7 +488,47 @@ impl Session<'_> {
         Ok(())
     }
 
+    async fn bill_for_document_print(&self, visit: i64, cancelled: bool) -> Result<Bill> {
+        self.authorize_visit(VisitAction::BillReception, None)?;
+        // The outer print flow already locks the owning visit.
+        self.tx.query_opt(
+            "SELECT id FROM v2.bills WHERE visit_id=$1 ORDER BY version DESC LIMIT 1 FOR UPDATE",
+            &[&visit],
+        ).await?.ok_or(Error::Print("PRINT_NOT_READY"))?;
+        let row = self
+            .tx
+            .query_opt(LEDGER, &[&Some(visit), &0i64, &None::<&str>, &1i64])
+            .await?
+            .ok_or(Error::Print("PRINT_NOT_READY"))?;
+        Ok(Bill::read_for_document(&row, cancelled))
+    }
+
+    pub(super) async fn service_receipt_for_print(
+        &self,
+        visit: i64,
+        cancelled: bool,
+    ) -> Result<Value> {
+        let bill = self.bill_for_document_print(visit, cancelled).await?;
+        if bill.amounts.is_none()
+            || bill.data["paid_at"].is_null()
+            || !matches!(bill.status(), "paid" | "cancelled" | "refunded")
+        {
+            return Err(Error::Print("PRINT_NOT_READY"));
+        }
+        Ok(bill.data)
+    }
+
+    pub(super) async fn advance_service_print(&self, visit: i64, cancelled: bool) -> Result<()> {
+        let bill = self.bill_for_document_print(visit, cancelled).await?;
+        self.record_service_print(visit, &bill).await
+    }
+
     async fn issue_print(&self, visit: i64, bill: &Bill) -> Result<Value> {
+        self.record_service_print(visit, bill).await?;
+        Ok(self.bill_detail(visit).await?.data)
+    }
+
+    async fn record_service_print(&self, visit: i64, bill: &Bill) -> Result<()> {
         let id = bill.receipt()?;
         let n = bill.data["print_count"]
             .as_i64()
@@ -504,7 +557,7 @@ impl Session<'_> {
                 &[&self.user.id, &event, &visit, &id, &n],
             )
             .await?;
-        Ok(self.bill_detail(visit).await?.data)
+        Ok(())
     }
 
     pub(super) async fn change_bill(&self, command: Command) -> Result<Value> {
@@ -520,8 +573,12 @@ impl Session<'_> {
         };
         // Cross-actor serialization. The second statement under READ COMMITTED
         // sees any winner even if it did not mutate the clinical row itself.
-        self.checked_visit(r.visit_id, Some(r.visit_version), visit_action)
+        let row = self
+            .checked_visit(r.visit_id, Some(r.visit_version), visit_action)
             .await?;
+        if action == Print && row.get::<_, &str>("status") == "cancelled" {
+            return Err(Error::BillLocked);
+        }
         let bill = self.bill_detail(r.visit_id).await?;
         let amounts = bill.amounts.ok_or(Error::BillCheck)?;
         if bill.version != r.version {

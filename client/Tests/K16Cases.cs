@@ -3,7 +3,7 @@ using System.Text.Json;
 using MinhDuc.Core;
 
 // Synthetic API data only. Exercise the actual bearer transport, JSON contracts,
-// action confirmations and A4 report projection without a real clinic or printer.
+// action confirmations and closed-day print selection without a real clinic or printer.
 internal static class K16Cases
 {
     private static readonly DateOnly Day = new(2030, 1, 1);
@@ -46,7 +46,7 @@ internal static class K16Cases
         yield return ("K16: closed, unfinished, stale or own handover cannot be closed", Locked);
         yield return ("K16: signed correction references immutable receipt and fresh server day", Correct);
         yield return ("K16: no automatic replay on double action, timeout, field error or stale data", Network);
-        yield return ("K16: traced revenue, pending carry, refunds, lots and safe A4 preview", Report);
+        yield return ("K16: traced revenue, pending carry, refunds, lots and closed-day selection", Report);
         yield return ("K16: fail closed on malformed totals, range, change before print or overflow", Invalid);
         yield return ("K16: WinUI safe default, Enter, no disk or implicit write and guarded F4", Structure);
     }
@@ -88,7 +88,7 @@ internal static class K16Cases
             var desk = await s.OpenDesk(role);
             Check(NavigationPolicy.Allows(Screen.Settlement, [role]) == (role is "manager" or "reception") &&
                 NavigationPolicy.Allows(Screen.Reports, [role]) == (role == "manager") &&
-                !NavigationPolicy.CanPrint(Screen.Settlement, [role]) &&
+                NavigationPolicy.CanPrint(Screen.Settlement, [role]) == (role == "manager") &&
                 NavigationPolicy.CanPrint(Screen.Reports, [role]) == (role == "manager"), "Q7 navigation");
             if (role != "manager") await Reject(() => desk.ReportAsync(Day, Day, default));
             if (role is not ("manager" or "reception"))
@@ -99,6 +99,8 @@ internal static class K16Cases
             if (role == "reception")
             {
                 var day = await desk.DayAsync(Day, default);
+                s.Data = Closed;
+                Check(desk.Printable(await desk.DayAsync(Day, default)).Count == 0, "no manager settlement at reception");
                 Check(day.ServiceRevenue is null && day.Lots.Length == 0 && day.Rows.Single().Kind == "pending", "restricted view");
                 await Reject(() => desk.DecideAsync(day, true, "Giả", default));
                 await Reject(() => desk.DecideAsync(day, false, "Giả", default));
@@ -204,6 +206,7 @@ internal static class K16Cases
             var desk = await s.OpenDesk("manager", "reception");
             var d = await desk.DayAsync(Day, default);
             await Reject(() => desk.DecideAsync(d, true, "Test", default));
+            Check(desk.Printable(d).Count == (d.Status == "closed" ? 1 : 0), "only closed handover printable");
             if (d.Status == "closed")
             {
                 await Reject(() => desk.MatchAsync(d, Code, true, default));
@@ -269,16 +272,15 @@ internal static class K16Cases
         var desk = await s.OpenDesk("manager");
         var data = await desk.ReportAsync(Day, Today, default);
         Check(s.Paths.Single() == "/reports?from=2030-01-01&to=2030-01-02", "range");
-        Check(await desk.PreviewAsync(data, default) is null && s.Confirms == 1, "Back cancels print");
-        s.Accept = true;
-        var paper = await desk.PreviewAsync(data, default);
-        var lines = string.Join("\n", paper!.Lines);
+        Check(desk.Printable(data.Days[0]).Single() is { Kind: PrintKind.Settlement, Id: 77 } &&
+            desk.Printable(data.Days[1]).Count == 0, "only selected closed day reaches server PDF");
+        var lines = string.Join("\n", data.Totals().Concat(data.Days.SelectMany(SettlementReport.Detail)));
         foreach (var text in new[] { "THUẦN 1.330 đ", "Giảm khi thu 50 đ", "LÔ-GIẢ", "Kỳ gốc 01/01/2030",
             "Đảo hủy kho", "Hủy phiếu bán (không nhập lại)", "Hủy thuốc trả", "FAKE-0001", "Đếm thiếu giả lập",
             "Chờ thu cuối ngày: 1 khoản", "Lệch -10 đ", "Lý do mẫu", "Thuốc 330 đ" })
             Check(lines.Contains(text), text);
-        Check(!lines.Contains("Chờ thu cuối ngày: 2 khoản") && s.Writes == 0 && !paper.IsPreview &&
-            paper.Stamp.Contains("CÓ NGÀY CHƯA CHỐT") && s.Details.Contains("LÔ-GIẢ"), "preview and report not auto-issued receipts");
+        Check(!lines.Contains("Chờ thu cuối ngày: 2 khoản") && s.Writes == 0 && s.Confirms == 0,
+            "view and selection do not issue a print");
     }
 
     private static async Task Invalid()
@@ -293,10 +295,11 @@ internal static class K16Cases
         await Reject(() => desk.ReportAsync(Day, Day, default));
         s.Days = [Open with { Cash = long.MaxValue }, Open with { Day = Today }];
         await Reject(() => desk.ReportAsync(Day, Today, default));
-        s.Days = [Open];
+        s.Days = [Closed];
         var data = await desk.ReportAsync(Day, Day, default);
-        s.Days = [Open with { Version = "changed" }];
-        await Reject(() => desk.PreviewAsync(data, default));
+        s.Days = [Closed with { Version = "changed" }];
+        await desk.ReportAsync(Day, Day, default);
+        Check(desk.Printable(data.Days[0]).Count == 0, "stale day removed from selection");
         Check(s.Confirms == 0 && s.Writes == 0, "no stale print");
         s.Data = Submitted with { CashDifference = 0 };
         await Reject(() => desk.DayAsync(Day, default));
@@ -312,8 +315,8 @@ internal static class K16Cases
             dialog.Contains("Quay lại") && dialog.Contains("DefaultButton = ContentDialogButton.Close") &&
             dialog.Contains("SuppressEnter(execute)") && dialog.Contains("safe.Focus(FocusState.Programmatic)") &&
             page.Contains("SetIsDataValidForForm") && shell.Contains("settlementPage?.Dispose()"), "safe UI flow");
-        Check(shell.Contains("settlementPage.PreviewAsync(this)") &&
-            page.IndexOf("desk.PreviewAsync") < page.IndexOf("new ReceiptPrint("), "report-specific print preview");
+        Check(shell.Contains("DocumentPdfPreview.ShowAsync") && page.Contains("showDocuments(desk.Printable(d))") &&
+            !page.Contains("new ReceiptPrint(") && !core.Contains("new ReceiptText("), "server PDF only");
         Check(!new[] { "double ", "float ", "decimal ", "NumberBox", "Task.Delay", "Task.Run(", "DateTime.Now",
             "ToLocalTime(", "File." }.Any((core + page).Contains), "strict amounts, server dates and explicit writes");
         return Task.CompletedTask;

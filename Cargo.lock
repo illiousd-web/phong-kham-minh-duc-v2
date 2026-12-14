@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "api"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -31,6 +31,7 @@ dependencies = [
  "hex",
  "if-addrs",
  "image",
+ "pdf-writer",
  "rcgen",
  "rpassword",
  "rustix",
@@ -44,6 +45,8 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tower",
+ "ttf-parser",
+ "unicode-normalization",
  "windows-service",
  "x509-parser",
  "zune-jpeg",
@@ -540,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1150,6 +1153,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdf-writer"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5e456864a7a304047bff84977dc6fb162bd956475d40ba50b2dcecaada7f753"
+dependencies = [
+ "bitflags",
+ "itoa",
+ "memchr",
+ "ryu",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1586,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "store"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -1850,6 +1865,12 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
+
+[[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "typenum"

@@ -12,6 +12,10 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Endpoint {
+    PrintPreview,
+    PrintIssue,
+    PrintPaperRead,
+    PrintPaperChange,
     CatalogList,
     CatalogVersions,
     ImagingOrders,
@@ -127,6 +131,8 @@ impl Endpoint {
     fn access(self) -> Access {
         use Permission::*;
         match self {
+            PrintPreview | PrintIssue => Access::Required(Session),
+            PrintPaperRead | PrintPaperChange => Access::Required(ProfileManage),
             CatalogList | CatalogVersions => Access::Required(CatalogRead),
             ImagingOrders | ImagingOrder | ImagingView | ImagingUpload | ImagingSave => {
                 Access::Required(ImagingEntry)
@@ -191,6 +197,14 @@ impl Endpoint {
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (MethodFilter::GET, "printing/preview", PrintPreview),
+    (MethodFilter::POST, "printing/issue", PrintIssue),
+    (MethodFilter::GET, "printing/paper-defaults", PrintPaperRead),
+    (
+        MethodFilter::PATCH,
+        "printing/paper-defaults",
+        PrintPaperChange,
+    ),
     (MethodFilter::GET, "settlement", SettlementDay),
     (MethodFilter::GET, "settlement/reports", SettlementReports),
     (MethodFilter::POST, "settlement/assign", AssignCashier),
@@ -536,10 +550,13 @@ fn failure(e: Error) -> Response {
                 _ => "Giá trị trường hành chính không hợp lệ",
             },
         ),
-        Field(_) => (
+        Field(field) => (
             StatusCode::BAD_REQUEST,
             "INVALID_FIELD",
-            "Giá trị trường không hợp lệ hoặc còn thiếu",
+            match field {
+                "paper" => "Chỉ hỗ trợ khổ giấy A4, A5 hoặc F4.",
+                _ => "Giá trị trường không hợp lệ hoặc còn thiếu",
+            },
         ),
         BillReason => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -585,6 +602,17 @@ fn failure(e: Error) -> Response {
             StatusCode::CONFLICT,
             "BILL_PRINT_REPLAY",
             "Lần in này đã được cấp. Hãy tải lại và chọn in lại nếu cần",
+        ),
+        Print(code) => (
+            StatusCode::CONFLICT,
+            code,
+            match code {
+                "PRINT_CHANGED" => "Chứng từ hoặc lượt in đã thay đổi. Hãy xem trước lại.",
+                "PRINT_TOO_LONG" => {
+                    "Chứng từ vượt số trang cho phép. Không có bản in nào được cấp."
+                }
+                _ => "Chứng từ chưa được chốt hoặc không đủ điều kiện in.",
+            },
         ),
         Imaging(code) => match code {
             "IMAGING_IMAGE_LIMIT" => (
@@ -987,6 +1015,9 @@ async fn dispatch(
     if matches!(
         op,
         PrescriptionSave
+            | PrintPreview
+            | PrintIssue
+            | PrintPaperChange
             | QueueProgress
             | ExamFinish
             | PractitionerEdit
@@ -1183,6 +1214,50 @@ async fn perform(
         Reset => {
             let p: ResetPassword = parse(body)?;
             session.reset(p.id, p.new_password).await?;
+        }
+        PrintPaperRead => return session.print_paper_defaults().await,
+        PrintPaperChange => return session.change_print_paper_defaults(parse(body)?).await,
+        PrintPreview | PrintIssue => {
+            use crate::print_pdf::{Mark, render};
+            use store::clinic::printing::{Issue, Target};
+            let request: Option<Issue> = if op == PrintIssue {
+                Some(parse(body)?)
+            } else {
+                None
+            };
+            let target = if let Some(r) = &request {
+                Target {
+                    kind: r.kind,
+                    id: r.id,
+                    paper: r.paper.clone(),
+                }
+            } else {
+                query(uri)?
+            };
+            let packet = session.document_print(target, request).await?;
+            let (mark, heading) = if let Some(at) = &packet.printed_at {
+                (
+                    if packet.count > 1 {
+                        Mark::Reprint
+                    } else {
+                        Mark::Original
+                    },
+                    format!("Lượt in {} · {} · Giờ Việt Nam", packet.count, at),
+                )
+            } else {
+                (
+                    Mark::Preview,
+                    format!("Xem trước · Đã cấp {} lượt in", packet.count),
+                )
+            };
+            // Rendering happens before commit: a failed PDF never consumes a number.
+            let bytes = render(&packet.document, packet.paper, mark, &heading)?;
+            return Ok(
+                json!({"media_type":"application/pdf","data_base64":STANDARD.encode(bytes),
+                "print_count":packet.count,"preview_version":packet.preview_version,"paper":packet.paper,
+                "issued":packet.printed_at.is_some(),"reprint":packet.printed_at.is_some() && packet.count>1,
+                "visit_cancelled":packet.document.visit_cancelled}),
+            );
         }
         CatalogList => return session.catalogs(query(uri)?).await,
         CatalogVersions => return session.catalog_versions(query(uri)?).await,
@@ -1483,6 +1558,8 @@ fn every_route_has_an_explicit_policy() {
     for &(method, path, op) in ROUTES {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
+            "printing/preview" | "printing/issue" => Access::Required(Permission::Session),
+            "printing/paper-defaults" => Access::Required(Permission::ProfileManage),
             "catalogs" | "catalogs/versions" => Access::Required(Permission::CatalogRead),
             "imaging/orders" | "imaging/order" | "imaging/image" | "imaging/images"
             | "imaging/reports" => Access::Required(Permission::ImagingEntry),
@@ -1563,7 +1640,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 106);
+    assert_eq!(keys.len(), 110);
 }
 
 #[tokio::test]

@@ -138,6 +138,15 @@ impl Session<'_> {
                'paid',coalesce(pay.amount,0),'due',balance.due,'refunded',coalesce(refund.amount,0),
                'remaining',CASE WHEN balance.status='open' THEN balance.due ELSE 0 END,
                'performed',f.order_id IS NOT NULL,'status',balance.status,
+               'lab_approved',(v.status<>'cancelled' OR EXISTS (SELECT FROM v2.document_prints dp
+                 WHERE dp.kind='lab' AND dp.document_id=o.id)) AND balance.status<>'cancelled' AND f.order_id IS NOT NULL
+                 AND EXISTS (SELECT FROM v2.lab_result_versions l JOIN v2.lab_result_approvals a ON a.version_id=l.id WHERE l.order_id=o.id),
+               'imaging_approved',(v.status<>'cancelled' OR EXISTS (SELECT FROM v2.document_prints dp
+                 WHERE dp.kind='imaging' AND dp.document_id=o.id)) AND balance.status<>'cancelled' AND f.order_id IS NOT NULL
+                 AND EXISTS (SELECT FROM v2.imaging_reports i JOIN v2.imaging_approvals a ON a.version_id=i.id WHERE i.order_id=o.id),
+               'approved_refund_id',CASE WHEN $4 THEN (SELECT r.id FROM v2.cls_adjustment_requests r
+                 JOIN v2.cls_adjustment_decisions d ON d.request_id=r.id AND d.decision='approve'
+                 WHERE r.order_id=o.id AND r.kind='refund' LIMIT 1) END,
                'visit_status',v.status,'pending_adjustment',
                  (SELECT jsonb_build_object('id',r.id,'kind',r.kind,'reason',r.reason,
                    'before',r.before_amount,'after',r.after_amount,'method',r.method,
@@ -150,7 +159,15 @@ impl Session<'_> {
              ORDER BY o.id LIMIT $3");
         let rows = self
             .tx
-            .query(&sql, &[&f.visit_id, &f.after.unwrap_or(0), &(limit + 1)])
+            .query(
+                &sql,
+                &[
+                    &f.visit_id,
+                    &f.after.unwrap_or(0),
+                    &(limit + 1),
+                    &Permission::BillManage.allows(&self.user.roles),
+                ],
+            )
             .await?;
         Ok(page(rows.iter().map(|r| r.get(0)).collect(), limit, "id"))
     }

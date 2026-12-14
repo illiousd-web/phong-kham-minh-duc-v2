@@ -190,6 +190,10 @@ internal static class K13Cases
         var admin = await manager.Open("manager");
         Need(admin.Allows(active, BillAction.NoCharge) && !admin.Allows(Paid, BillAction.NoCharge), "no charge");
         Need(!admin.Allows(Paid, BillAction.Print) && !admin.Allows(Pending, BillAction.Pay), "manager scope");
+        var refunded = Paid with { Status = "refunded", Refund = new(5), PrintCount = 1 };
+        Need(admin.Printable(Paid).Count == 0 && desk.Printable(Pending).Count == 0 &&
+            admin.Printable(refunded).Single() is { Kind: PrintKind.ServiceRefund, Id: 12 } &&
+            desk.Printable(refunded).Single() is { Kind: PrintKind.ServiceReceipt, Id: 7 }, "separate manager refund and reception receipt");
         server.Row = Pending with { Discount = new(201) };
         var anomaly = await desk.ReadAsync(7, default);
         Need(anomaly.Anomaly && anomaly.Due is null && anomaly.Items.Length == 0 &&
@@ -250,20 +254,19 @@ internal static class K13Cases
 
     private static Task Structure()
     {
-        var print = File.ReadAllText("client/Shell/ReceiptPrint.cs");
+        var print = File.ReadAllText("client/Shell/DocumentPdfPrint.cs");
         var ui = File.ReadAllText("client/Shell/Pages/BillingPage.cs");
         var shell = File.ReadAllText("client/Shell/MainWindow.xaml.cs");
         Need(print.Contains("PrintMediaSize.IsoA4") && print.Contains("NumberOfCopies == 1") &&
-            print.Contains("document.AddPage(page)") && print.Contains("while (lines.Count != 0)") &&
-            print.Contains("manager.PrintTaskRequested -= Request") && print.Contains("if (paper.IsPreview)"),
-            "single A4 print task, cleanup, pagination");
-        Need(shell.Contains("await billingPage.PreviewAsync(this)") &&
+            print.Contains("output.AddPage(page)") && print.Contains("foreach (var bitmap in bitmaps)") &&
+            print.Contains("manager.PrintTaskRequested -= Request") && print.Contains("ReadPagesAsync(issued, ct)"),
+            "single PDF print task, cleanup, pagination");
+        Need(shell.Contains("DocumentPdfPreview.ShowAsync") && ui.Contains("showDocuments(desk.Printable(bill))") &&
             NavigationPolicy.Resolve(true, ["reception"], Screen.Billing, 4) == Shortcut.PrintPreview &&
-            NavigationPolicy.Resolve(true, ["manager"], Screen.Billing, 4) == Shortcut.None &&
+            NavigationPolicy.Resolve(true, ["manager"], Screen.Billing, 4) == Shortcut.PrintPreview &&
             NavigationPolicy.Resolve(true, ["reception"], Screen.Prices, 4) == Shortcut.None, "F4 scoped");
         Need(ui.Contains("AccountConfirmation.ShowAsync") && ui.Contains("SuppressEnter(button)") &&
-            ui.IndexOf("if (!await Confirm(") < ui.IndexOf("desk.IssueAsync(preview") &&
-            ui.IndexOf("desk.IssueAsync(preview") < ui.IndexOf("new ReceiptPrint("), "confirmation, then issuance, then print");
+            !ui.Contains("new ReceiptPrint("), "receipts now use the server PDF route");
         var logic = File.ReadAllText("client/Core/BillingRules.cs") + File.ReadAllText("client/Core/BillingApi.cs") +
             File.ReadAllText("client/Core/ReceiptText.cs") + File.ReadAllText("client/Shell/Pages/BillingForms.cs");
         Need(!new[] { "decimal", "float", "double", "NumberBox {" }.Any(logic.Contains), "no real-valued money");

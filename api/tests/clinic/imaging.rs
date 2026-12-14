@@ -9,7 +9,7 @@ const UPLOAD: &str = "imaging/images";
 const SAVE: &str = "imaging/reports";
 const APPROVE: &str = "imaging/approve";
 
-fn upload(order: i64) -> Value {
+pub(super) fn upload(order: i64) -> Value {
     json!({"order_id":order,"data_base64":STANDARD.encode(hex::decode(PNG).unwrap()),
           "file_name":"anh-gia.png","declared_mime":"image/png"})
 }

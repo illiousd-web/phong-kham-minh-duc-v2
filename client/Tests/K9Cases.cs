@@ -364,12 +364,9 @@ internal static class K9Cases
         foreach (var term in new[] { "unitprice", "unit_price", "đơn giá", "thành tiền", "tồn kho", "thanh toán",
             "stock", "ShellPrint", "PrintManager" })
             Check(!(ui + xml).Contains(term, StringComparison.OrdinalIgnoreCase), "no commercial or printer surface");
-        var start = shell.IndexOf("if (active == Screen.Prescription)", StringComparison.Ordinal);
-        var end = shell.IndexOf("var document =", start, StringComparison.Ordinal);
-        var preview = shell[start..end];
         Check(NavigationPolicy.Resolve(true, ["doctor"], Screen.Prescription, 4) == Shortcut.PrintPreview &&
-            preview.Contains("return;") && preview.Contains("CloseButtonText") && !preview.Contains("PrimaryButtonText") &&
-            !preview.Contains("printer.") && !preview.Contains("new ShellPrint"), "F4 sample only");
+            shell.Contains("PrintKind.Prescription, prescriptionPage?.PrintId") &&
+            shell.Contains("DocumentPdfPreview.ShowAsync"), "F4 uses the K21 server PDF; editor has no printer surface");
         return Task.CompletedTask;
     }
 

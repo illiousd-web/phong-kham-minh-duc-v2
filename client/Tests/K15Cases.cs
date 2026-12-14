@@ -58,6 +58,11 @@ internal static class K15Cases
         {
             using var server = new Server();
             var desk = await server.Open(role);
+            var approved = Pending with { Status = "approved", RefundId = 51, Method = "cash" };
+            Check(desk.Printable(Receipt).Count == (role == "reception" ? 1 : 0) &&
+                desk.Printable(Pending).Count == 0 && desk.Printable(approved with { RefundId = null }).Count == 0 &&
+                (role == "manager" ? desk.Printable(approved).Single() is { Kind: PrintKind.DrugRefund, Id: 51 }
+                    : desk.Printable(approved).Count == 0), "approved refund only for manager, sale only for reception");
             var prices = role is "doctor" or "stockkeeper" or "manager" or "reception";
             Check(prices == NavigationPolicy.Allows(Screen.DrugSales, [role]), "navigation");
             if (prices) Check((await desk.PricesAsync(default)).Items.Single() == Book.Items[0], "real price projection");
@@ -271,11 +276,12 @@ internal static class K15Cases
         var page = File.ReadAllText("client/Shell/Pages/DrugSalesPage.cs");
         var sources = File.ReadAllText("client/Shell/Pages/DrugSalesForms.cs") +
             File.ReadAllText("client/Core/DrugSaleApi.cs") + File.ReadAllText("client/Core/DrugSaleRules.cs");
-        Check(shell.Contains("salesPage.PreviewAsync(this)") && page.Contains("AccountConfirmation.ShowAsync") &&
+        Check(shell.Contains("DocumentPdfPreview.ShowAsync") && sources.Contains("showDocuments(desk.Printable(sale))") &&
+            sources.Contains("showDocuments(desk.Printable(row))") && page.Contains("AccountConfirmation.ShowAsync") &&
             page.Contains("SuppressEnter(button)") && page.Contains("SetIsDataValidForForm") &&
-            page.IndexOf("desk.PreviewAndIssueAsync") < page.IndexOf("new ReceiptPrint("), "WinUI guarded");
+            !page.Contains("new ReceiptPrint("), "WinUI guarded, PDF from server");
         foreach (var role in new[] { "doctor", "manager", "reception", "stockkeeper" })
-            Check(NavigationPolicy.CanPrint(Screen.DrugSales, [role]) == (role == "reception"), "only seller F4");
+            Check(NavigationPolicy.CanPrint(Screen.DrugSales, [role]) == (role is "reception" or "manager"), "seller receipt or manager refund F4");
         Check(!new[] { "NumberBox", "float ", "decimal ", "double ", "Task.Delay", "Task.Run(" }.Any(sources.Contains),
             "no real-valued money or implicit retry");
         return Task.CompletedTask;
