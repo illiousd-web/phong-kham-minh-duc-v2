@@ -102,6 +102,10 @@ const TABLES: &[Table] = &[
         "!id:int8 company_id:int8 package_id:int8 package_version:int8 number:text signed_on:date valid_from:date valid_to:date value:int8 terms:text status:text snapshot:jsonb amount:int8 version:int8",
     ),
     Table(
+        "ksk_contract_settlements",
+        "contract_id:int8 actor_id:int8 confirmed_at:timestamptz snapshot:jsonb source_version:text",
+    ),
+    Table(
         "ksk_batches",
         "!id:int8 contract_id:int8 name:text exam_date:date amount:int8",
     ),

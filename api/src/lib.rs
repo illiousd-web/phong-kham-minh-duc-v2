@@ -106,6 +106,7 @@ async fn health(State(url): State<Arc<str>>, expires: Option<i64>) -> Response {
                 Newer(n) => ("DATABASE_NEWER", Some(n)),
                 Older(n) => ("DATABASE_OLDER", Some(n)),
                 InvalidHistory => ("MIGRATION_HISTORY_INVALID", None),
+                K27Layout => ("K27_SCHEMA_INCOMPATIBLE", Some(store::LATEST)),
                 K26Layout => ("K26_SCHEMA_INCOMPATIBLE", Some(store::LATEST)),
                 K24Layout => ("K24_SCHEMA_INCOMPATIBLE", Some(store::LATEST)),
                 Busy => ("MIGRATION_IN_PROGRESS", None),

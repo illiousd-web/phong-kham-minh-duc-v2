@@ -12,6 +12,7 @@ use tokio_postgres::{Row, error::SqlState};
 
 mod list;
 mod roster;
+mod settlement;
 
 const STATE: &str = "GROUP_STATE";
 const STALE: &str = "GROUP_STALE";
@@ -99,6 +100,10 @@ pub enum Command {
     },
     Pay(finance::Pay),
     Adjust(finance::Adjust),
+    ConfirmSettlement {
+        contract_id: i64,
+        source_version: String,
+    },
 }
 impl Command {
     pub(super) fn policy(&self) -> (&'static str, Permission) {
@@ -113,6 +118,7 @@ impl Command {
             Self::LinkPatient { .. } => ("ksk.link_patient", Permission::GroupAdmin),
             Self::Pay(_) => ("ksk.pay", Permission::GroupCollect),
             Self::Adjust(_) => ("ksk.adjust", Permission::GroupAdjust),
+            Self::ConfirmSettlement { .. } => ("ksk.confirm_settlement", Permission::GroupAdjust),
         }
     }
 }
@@ -196,6 +202,14 @@ impl Session<'_> {
             }
             Command::Pay(x) => return self.ksk_pay(x).await,
             Command::Adjust(x) => return self.ksk_adjust(x).await,
+            Command::ConfirmSettlement {
+                contract_id,
+                source_version,
+            } => {
+                return self
+                    .ksk_confirm_settlement(contract_id, &source_version)
+                    .await;
+            }
         };
         let id = result["id"].as_i64().ok_or(Error::Unavailable)?;
         self.tx

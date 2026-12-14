@@ -3,6 +3,8 @@ use super::*;
 
 #[path = "group_exam/patient_link.rs"]
 mod patient_link;
+#[path = "group_exam/settlement.rs"]
+mod settlement;
 
 const W: &str = "group-exam/command";
 const Q: &str = "group-exam/query";

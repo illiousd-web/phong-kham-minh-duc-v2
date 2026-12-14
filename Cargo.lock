@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "api"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1759,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "store"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",

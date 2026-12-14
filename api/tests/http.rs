@@ -361,13 +361,21 @@ async fn k24_binary_refuses_pre_027_partial_and_numbered_draft_until_explicit_mi
         .unwrap();
     reject_before_listen(&url, "phiên bản 27", "DATABASE_OLDER").await;
     // Even a fabricated current version must not hide the old K24 draft.
-    db.batch_execute("INSERT INTO v2.schema_migrations VALUES(28)")
-        .await
-        .unwrap();
+    // Supply the relation locked by K27 so the check reaches the older
+    // broken structure even though the test manually fabricates 028/029.
+    db.batch_execute(
+        "CREATE TABLE v2.ksk_contract_settlements (contract_id bigint);
+                      INSERT INTO v2.schema_migrations VALUES(28),(29)",
+    )
+    .await
+    .unwrap();
     reject_before_listen(&url, "cấu trúc K24", "K24_SCHEMA_INCOMPATIBLE").await;
-    db.batch_execute("DELETE FROM v2.schema_migrations WHERE version=28")
-        .await
-        .unwrap();
+    db.batch_execute(
+        "DROP TABLE v2.ksk_contract_settlements;
+                      DELETE FROM v2.schema_migrations WHERE version IN (28,29)",
+    )
+    .await
+    .unwrap();
     db.query_one(
         "SELECT WHERE to_regclass('v2.controlled_identity_events') IS NULL",
         &[],
@@ -473,13 +481,21 @@ async fn k26_binary_requires_real_028_preserves_k25_prints_and_restarts() {
                   JOIN v2.audit_log a ON a.document_print_id=d.id";
     let before: Value = db.query_one(lookup, &[]).await.unwrap().get(0);
     reject_before_listen(&url, "phiên bản 27", "DATABASE_OLDER").await;
-    db.batch_execute("INSERT INTO v2.schema_migrations VALUES(28)")
-        .await
-        .unwrap();
+    // Supply the relation locked by K27 so the check reaches the older
+    // broken structure even though the test manually fabricates 028/029.
+    db.batch_execute(
+        "CREATE TABLE v2.ksk_contract_settlements (contract_id bigint);
+                      INSERT INTO v2.schema_migrations VALUES(28),(29)",
+    )
+    .await
+    .unwrap();
     reject_before_listen(&url, "cấu trúc K26", "K26_SCHEMA_INCOMPATIBLE").await;
-    db.batch_execute("DELETE FROM v2.schema_migrations WHERE version=28")
-        .await
-        .unwrap();
+    db.batch_execute(
+        "DROP TABLE v2.ksk_contract_settlements;
+                      DELETE FROM v2.schema_migrations WHERE version IN (28,29)",
+    )
+    .await
+    .unwrap();
 
     for _ in 0..2 {
         let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -490,7 +506,7 @@ async fn k26_binary_requires_real_028_preserves_k25_prints_and_restarts() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert_eq!(store::version(&db).await.unwrap(), 28);
+        assert_eq!(store::version(&db).await.unwrap(), store::LATEST);
         assert_eq!(
             db.query_one(lookup, &[]).await.unwrap().get::<_, Value>(0),
             before
@@ -532,5 +548,98 @@ async fn k26_binary_requires_real_028_preserves_k25_prints_and_restarts() {
     .await
     .unwrap();
     reject_before_listen(&url, "cấu trúc K26", "K26_SCHEMA_INCOMPATIBLE").await;
+    db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
+}
+
+#[tokio::test]
+async fn k27_binary_requires_real_029_and_preserves_k25_on_upgrade_and_restart() {
+    let (url, mut db) = startup_database().await;
+    // Run the actual migrator through 028 and fail the final step *after*
+    // it has issued all DDL. Neither the table nor the new allow-list
+    // entries may survive that transaction.
+    db.batch_execute(concat!(
+        include_str!("../../store/migrations/001.sql"),
+        "INSERT INTO v2.schema_migrations VALUES(1);
+         ALTER TABLE v2.schema_migrations ADD CONSTRAINT fixture_through_028 CHECK(version<=28);"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        store::migrate(&mut db).await,
+        Err(store::MigrationError::Database)
+    );
+    assert_eq!(store::version(&db).await.unwrap(), 28);
+    db.query_one(
+        "SELECT WHERE to_regclass('v2.ksk_contract_settlements') IS NULL AND
+         NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid IN
+            ('v2.ksk_events'::regclass,'v2.request_receipts'::regclass)
+            AND pg_get_constraintdef(oid) LIKE '%ksk.confirm_settlement%')",
+        &[],
+    )
+    .await
+    .unwrap();
+    db.batch_execute(
+        "ALTER TABLE v2.schema_migrations DROP CONSTRAINT fixture_through_028;
+         INSERT INTO v2.users(username,display_name,password_hash)
+             VALUES ('k27_fake','Người GIẢ','$argon2id$fixture');
+         INSERT INTO v2.ksk_companies(code,name,active,search) VALUES('K27','Đơn vị GIẢ',true,'gia');
+         INSERT INTO v2.ksk_events(actor_id,action,entity_id,details) VALUES(1,'ksk.company',1,'{}');
+         INSERT INTO v2.request_receipts VALUES(1,'ksk.company',
+             decode(repeat('11',32),'hex'),decode(repeat('22',32),'hex'),'{}')",
+    ).await.unwrap();
+    let lookup = "SELECT jsonb_build_array(to_jsonb(c),to_jsonb(e),to_jsonb(r))
+          FROM v2.ksk_companies c JOIN v2.ksk_events e ON e.entity_id=c.id
+          JOIN v2.request_receipts r ON r.operation=e.action";
+    let before: Value = db.query_one(lookup, &[]).await.unwrap().get(0);
+    reject_before_listen(&url, "phiên bản 28", "DATABASE_OLDER").await;
+    db.batch_execute("INSERT INTO v2.schema_migrations VALUES(29)")
+        .await
+        .unwrap();
+    reject_before_listen(&url, "cấu trúc K27", "K27_SCHEMA_INCOMPATIBLE").await;
+    db.batch_execute("DELETE FROM v2.schema_migrations WHERE version=29")
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = reserved.local_addr().unwrap();
+        let result = server_command(&url, addr).arg("migrate").output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(store::version(&db).await.unwrap(), store::LATEST);
+        assert_eq!(
+            db.query_one(lookup, &[]).await.unwrap().get::<_, Value>(0),
+            before
+        );
+        db.query_one(
+            "SELECT WHERE NOT EXISTS(SELECT FROM v2.ksk_contract_settlements)",
+            &[],
+        )
+        .await
+        .unwrap();
+        drop(reserved);
+        drop(verify_binary_health(server_command(&url, addr), addr).await);
+    }
+    db.batch_execute(
+        "ALTER TABLE v2.ksk_contract_settlements DISABLE TRIGGER keep_ksk_contract_settlements",
+    )
+    .await
+    .unwrap();
+    reject_before_listen(&url, "cấu trúc K27", "K27_SCHEMA_INCOMPATIBLE").await;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_api"))
+        .env("V2_DATABASE_URL", &url)
+        .args(["bootstrap-admin", "fake"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cấu trúc K27"));
+    db.batch_execute("ALTER TABLE v2.ksk_contract_settlements ENABLE TRIGGER keep_ksk_contract_settlements;
+                       ALTER TABLE v2.ksk_contract_settlements DROP CONSTRAINT ksk_contract_settlements_snapshot_check,
+                       ADD CONSTRAINT ksk_contract_settlements_snapshot_check CHECK (true)")
+        .await.unwrap();
+    reject_before_listen(&url, "cấu trúc K27", "K27_SCHEMA_INCOMPATIBLE").await;
     db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
 }

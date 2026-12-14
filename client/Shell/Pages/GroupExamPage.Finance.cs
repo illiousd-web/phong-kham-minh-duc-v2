@@ -1,3 +1,4 @@
+using System.Net.Http;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using MinhDuc.Core;
@@ -6,6 +7,58 @@ namespace MinhDuc.Shell.Pages;
 
 internal sealed partial class GroupExamPage
 {
+    private async Task Settlement(GroupContract contract)
+    {
+        void Reset()
+        {
+            Edit($"Quyết toán hợp đồng {contract.Number} · {contract.CompanyName}");
+            right.Children.Add(Link("Tải lại quyết toán", () => Settlement(contract)));
+        }
+
+        void Show(GroupSettlement data)
+        {
+            var confirmed = data.Status == "confirmed";
+            right.Children.Add(Text(confirmed
+                ? $"Đã xác nhận · Tài khoản #{data.ConfirmedBy} · {data.ConfirmedAt} (giờ Việt Nam)"
+                : "Bản nháp · Chưa xác nhận"));
+            right.Children.Add(Text(data.Snapshot.Counts()));
+            right.Children.Add(Text(data.Snapshot.Amounts()));
+            if (confirmed)
+                right.Children.Add(Text("Đây là số liệu tại thời điểm xác nhận. Xem các khoản thu, hoàn hoặc hủy sau đó trong sổ hiện hành.", true));
+            else if (desk.CanConfirmSettlement(data))
+                right.Children.Add(Link("Xác nhận quyết toán", () => Confirm(data), sensitive: true));
+            else
+                right.Children.Add(Text("Chỉ quản lý được xác nhận sau khi hợp đồng đã đóng.", true));
+            right.Children.Add(Link("Đối soát sổ hiện hành", () =>
+                Balance(new(ContractId: contract.Id), $"{contract.CompanyName} · {contract.Number}")));
+        }
+
+        async Task Confirm(GroupSettlement draft)
+        {
+            GroupSettlement? saved;
+            try { saved = await desk.ConfirmSettlementAsync(draft, scope); }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException or
+                System.Text.Json.JsonException or ClinicProblem { Status: >= 500 })
+            {
+                Reset();
+                Notify("Chưa rõ kết quả xác nhận. Tải lại quyết toán để kiểm tra, không gửi lại.", InfoBarSeverity.Warning);
+                return;
+            }
+            catch (ClinicProblem)
+            {
+                Reset(); // Do not leave a stale confirmation button on screen.
+                throw;
+            }
+            if (saved is null || scope.IsCancellationRequested) return;
+            Reset();
+            Show(saved);
+        }
+
+        Reset();
+        var result = await desk.SettlementAsync(contract, scope);
+        if (!scope.IsCancellationRequested) Show(result);
+    }
+
     private async Task Balance(GroupScope path, string label, GroupBatch? batch = null, long? after = null)
     {
         Edit(label);

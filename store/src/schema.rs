@@ -18,6 +18,7 @@ pub enum StartupError {
     InvalidHistory,
     K24Layout,
     K26Layout,
+    K27Layout,
 }
 
 impl fmt::Display for StartupError {
@@ -30,6 +31,7 @@ impl fmt::Display for StartupError {
             Self::Older(n) => write!(f, "CSDL đang ở phiên bản {n}, yêu cầu phiên bản {LATEST} (migration {LATEST:03}). Sao lưu và dừng dịch vụ rồi chạy api migrate hoặc cargo run --locked -p api -- migrate từ gốc repo."),
             Self::Newer(n) => write!(f, "CSDL mới hơn phiên bản ứng dụng (đã có {n}, bản này yêu cầu migration {LATEST:03}). Hãy dùng bản ứng dụng tương thích."),
             Self::InvalidHistory => write!(f, "Lịch sử migration không hợp lệ (yêu cầu migration {LATEST:03}). Sao lưu, kiểm tra và sửa theo quy trình; không tự thay sổ phiên bản."),
+            Self::K27Layout => f.write_str("CSDL ghi migration 029 nhưng cấu trúc K27 thiếu hoặc không khớp. Dừng dịch vụ, sao lưu và đối chiếu cấu trúc với migration 029; không sửa sổ phiên bản để bỏ qua migrate."),
             Self::K26Layout => f.write_str("CSDL ghi migration 028 nhưng cấu trúc K26 thiếu hoặc không khớp. Dừng dịch vụ, sao lưu và đối chiếu cấu trúc với migration 028; không sửa sổ phiên bản để bỏ qua migrate."),
             Self::K24Layout => f.write_str("CSDL ghi migration 027 nhưng cấu trúc K24 thiếu hoặc không khớp. Dừng dịch vụ và sao lưu; chạy migrate thủ công nếu là bản nháp 027, nếu không hãy đối chiếu cấu trúc hoặc khôi phục bản sao hợp lệ trước khi chạy lại."),
         }
@@ -76,14 +78,19 @@ async fn inspect_catalog(tx: &Transaction<'_>) -> Result<(), StartupError> {
     {
         return Err(StartupError::K24Layout);
     }
-    let compatible: bool = tx
-        .query_one(include_str!("schema/k26.sql"), &[])
-        .await
-        .map_err(|_| StartupError::Inspection)?
-        .try_get(0)
-        .map_err(|_| StartupError::Inspection)?;
-    if !compatible {
-        return Err(StartupError::K26Layout);
+    for (check, mismatch) in [
+        (include_str!("schema/k26.sql"), StartupError::K26Layout),
+        (include_str!("schema/k27.sql"), StartupError::K27Layout),
+    ] {
+        let compatible: bool = tx
+            .query_one(check, &[])
+            .await
+            .map_err(|_| StartupError::Inspection)?
+            .try_get(0)
+            .map_err(|_| StartupError::Inspection)?;
+        if !compatible {
+            return Err(mismatch);
+        }
     }
     Ok(())
 }
@@ -113,7 +120,7 @@ async fn startup_lease(c: &mut Client) -> Result<(), StartupError> {
         .start()
         .await
         .map_err(|_| StartupError::Inspection)?;
-    // Guard DDL on the K24 relations during inspection, including trigger
+    // Guard DDL on the inspected relations during inspection, including trigger
     // enablement, without conflicting with normal row writes. Fail rather
     // than queue behind manual DDL. Health probes do not take these locks.
     tx.batch_execute(
@@ -130,6 +137,15 @@ async fn startup_lease(c: &mut Client) -> Result<(), StartupError> {
             Some(&SqlState::UNDEFINED_TABLE) => StartupError::K26Layout,
             _ => lock_error(err),
         })?;
+    tx.batch_execute(
+        "LOCK TABLE v2.ksk_contracts,v2.ksk_postings,v2.ksk_events,v2.ksk_contract_settlements
+         IN SHARE UPDATE EXCLUSIVE MODE NOWAIT",
+    )
+    .await
+    .map_err(|err| match err.code() {
+        Some(&SqlState::UNDEFINED_TABLE) => StartupError::K27Layout,
+        _ => lock_error(err),
+    })?;
     inspect_catalog(&tx).await?;
     tx.commit().await.map_err(|_| StartupError::Inspection)?;
     Ok(())
