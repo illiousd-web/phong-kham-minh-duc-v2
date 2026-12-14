@@ -53,7 +53,7 @@ function Read-Package([string]$Root, [string]$Component, [switch]$Installed) {
     $expected = @{}
     $scripts = @("Install-$Component.ps1","Uninstall-$Component.ps1",'Package.Common.ps1','Test-Deployment.ps1')
     if ($Component -eq 'Server') {
-        $scripts += 'Protect-ServerConfig.ps1','Server.Common.ps1','service.env.example'
+        $scripts += 'Protect-ServerConfig.ps1','Server.Common.ps1','service.env.example','Uat.Common.ps1'
     }
     foreach ($entry in $manifest.files) {
         $path = [string]$entry.path

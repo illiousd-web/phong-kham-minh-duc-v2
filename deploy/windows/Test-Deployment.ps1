@@ -1,5 +1,6 @@
 #requires -Version 7.4
-# Read-only: no SQL from a shell and no access to config secrets; optional server CLI uses only schema-version.
+# Read-only: no SQL from a shell and no config secrets in standard mode; only readiness CLI probes may run.
+# -Uat validates the installed isolated server configuration before any probe.
 # Health performs a read-only schema readiness check on the configured DB; it never migrates.
 [CmdletBinding()]
 param(
@@ -8,7 +9,8 @@ param(
     [string]$BackupRoot = '',
     [int]$MaxAgeHours = 36,
     [int]$MinFreeGB = 5,
-    [switch]$SchemaViaCli
+    [switch]$SchemaViaCli,
+    [switch]$Uat
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -26,9 +28,42 @@ function Read-AppDirectory([bool]$Server) {
     return Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MinhDuc/Workstation/app'
 }
 
-function Read-LocalSchema {
-    # No command in PATH and no user-supplied binary or arguments. The operator
-    # provides V2_DATABASE_URL and V2_INTEGRITY_KEY in a protected environment.
+function Read-UatSettingsDirectory {
+    return Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'MinhDuc/Server/config'
+}
+
+function Read-UatSettings([uri]$Origin) {
+    # Accept ONLY the KE1 installer's exact DSN shape. No URI options, whitespace,
+    # additional hosts, owner login, backup key or fallback to inherited settings.
+    $directory = Read-UatSettingsDirectory
+    $config = Read-FileInfo (Join-Path $directory 'service.env')
+    if ($config.PSIsContainer -or $config.Length -gt 8192) { throw 'config' }
+    $fields = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($line in [IO.File]::ReadAllLines($config.FullName, [Text.UTF8Encoding]::new($false, $true))) {
+        if (!$line -or $line.StartsWith('#')) { continue }
+        $pair = $line.Split('=', 2)
+        if ($pair.Count -ne 2 -or $pair[0] -cnotin 'V2_DATABASE_URL','V2_BIND','V2_TLS_NAME','V2_TLS_DIR','V2_INTEGRITY_KEY' -or
+            !$fields.TryAdd($pair[0], $pair[1])) { throw 'field' }
+    }
+    if ($fields.Count -ne 5 -or
+        ![regex]::IsMatch($fields['V2_DATABASE_URL'], '\Apostgresql://minhduc_uat_app:[A-F0-9]{64}@127\.0\.0\.1:55445/minhduc_uat\z') -or
+        ![regex]::IsMatch($fields['V2_INTEGRITY_KEY'], '\A[0-9A-Fa-f]{64}\z') -or
+        $fields['V2_BIND'] -cne ('127.0.0.1:{0}' -f $Origin.Port) -or
+        $fields['V2_TLS_NAME'] -cne 'minhduc-uat.internal' -or
+        $fields['V2_TLS_DIR'] -cne (Join-Path $directory 'tls')) { throw 'isolation' }
+    if ($fields['V2_DATABASE_URL'].Contains((':' + $fields['V2_INTEGRITY_KEY'] + '@'), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'separate credentials'
+    }
+    return $fields
+}
+
+function Read-Addresses([uri]$Origin) {
+    return [Net.Dns]::GetHostAddresses($Origin.DnsSafeHost)
+}
+
+function New-ReadOnlyProbe($Settings) {
+    # No command in PATH and no user-supplied binary or arguments. Outside
+    # UAT only, the operator supplies the app DSN and key via protected env.
     $dir = Read-AppDirectory $true
     $exe = Get-LocalPath (Join-Path $dir 'api.exe')
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
@@ -37,15 +72,30 @@ function Read-LocalSchema {
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
-    $start.ArgumentList.Add('schema-version')
+    if ($Uat) { $start.ArgumentList.Add('runtime-readiness') }
+    else { $start.ArgumentList.Add('schema-version') }
     foreach ($key in @($start.Environment.Keys)) {
         if ($key -notin 'SystemRoot','WINDIR','V2_DATABASE_URL','V2_INTEGRITY_KEY') { $null = $start.Environment.Remove($key) }
     }
+    if ($Uat) {
+        $start.Environment['V2_DATABASE_URL'] = $Settings['V2_DATABASE_URL']
+        $start.Environment['V2_INTEGRITY_KEY'] = $Settings['V2_INTEGRITY_KEY']
+    }
+    return $start
+}
+
+function Read-LocalSchema($Settings) {
+    $start = New-ReadOnlyProbe $Settings
     $process = [Diagnostics.Process]::Start($start)
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $null = $process.StandardError.ReadToEndAsync()
-        if (!$process.WaitForExit(15000) -or $process.ExitCode -ne 0) { throw 'schema' }
+        if (!$process.WaitForExit(15000)) {
+            $process.Kill($true)
+            $null = $process.WaitForExit(3000)
+            throw 'schema'
+        }
+        if ($process.ExitCode -ne 0) { throw 'schema' }
         $result = $stdout.GetAwaiter().GetResult() | ConvertFrom-Json
         if ($result.schema -isnot [long] -or $result.schema -lt 0 -or $result.schema -gt [int]::MaxValue) {
             throw 'schema'
@@ -65,6 +115,12 @@ function Read-Health([uri]$Origin) {
     try {
         $client.Timeout = [TimeSpan]::FromSeconds(8)
         $client.MaxResponseContentBufferSize = 16384
+        if ($Uat) {
+            # Pin TCP to this VM even if DNS changes. Keep the expected HTTPS
+            # Host (TLS SNI/certificate verification) and do not follow redirects.
+            $client.DefaultRequestHeaders.Host = $Origin.Authority
+            $Origin = [uri]::new(('https://127.0.0.1:{0}' -f $Origin.Port))
+        }
         $response = $client.GetAsync([uri]::new($Origin, '/api/v2/health')).GetAwaiter().GetResult()
         try {
             if ([int]$response.StatusCode -ne 200) { throw 'health' }
@@ -147,7 +203,14 @@ function Read-Rule {
     $port = @($rules[0] | Get-NetFirewallPortFilter)
     $app = @($rules[0] | Get-NetFirewallApplicationFilter)
     if ($port.Count -ne 1 -or $app.Count -ne 1) { throw 'filter' }
+    $local = @()
+    if ($Uat) {
+        $filter = @($rules[0] | Get-NetFirewallAddressFilter)
+        if ($filter.Count -ne 1) { throw 'address filter' }
+        $local = @($filter[0].LocalAddress)
+    }
     return [pscustomobject]@{
+        LocalAddress = $local
         Enabled = [string]$rules[0].Enabled
         Direction = [string]$rules[0].Direction
         Action = [string]$rules[0].Action
@@ -168,7 +231,7 @@ function Test-Listener([uri]$Origin, [int]$Owner) {
     if ($listeners.Count -ne 1 -or $listeners[0].LocalPort -ne $Origin.Port) { return $false }
     $ip = [ipaddress]::Parse($listeners[0].LocalAddress)
     if ($ip.Equals([ipaddress]::Any) -or $ip.Equals([ipaddress]::IPv6Any)) { return $false }
-    $ips = [Net.Dns]::GetHostAddresses($Origin.DnsSafeHost)
+    $ips = @(Read-Addresses $Origin)
     return $ips.Length -gt 0 -and @($ips | Where-Object { !$ip.Equals($_) }).Count -eq 0
 }
 
@@ -218,6 +281,29 @@ function Invoke-DeploymentChecks {
     } catch {}
     Report 'Địa chỉ HTTPS' { $null -ne $origin }
 
+    $settings = $null
+    if ($Uat) {
+        Report 'UAT: gói có kiểm toàn vẹn KN2' { $null -ne $package -and $package.schema -ge 30 }
+        Report 'UAT: tên HTTPS riêng chỉ tới loopback' {
+            if (!$ServerUrl -or $origin.DnsSafeHost -cne 'minhduc-uat.internal' -or $origin.Port -eq 55445) { return $false }
+            $addresses = @(Read-Addresses $origin)
+            $addresses.Count -gt 0 -and @($addresses | Where-Object { !$_.Equals([ipaddress]::Loopback) }).Count -eq 0
+        }
+        if ($results.Contains($false)) { return 1 }
+        if ($server) {
+            Report 'UAT: kho sao lưu riêng UAT-Backups' {
+                [IO.Path]::GetFileName([IO.Path]::TrimEndingDirectorySeparator((Get-LocalPath $BackupRoot))) -eq 'UAT-Backups'
+            }
+            Report 'UAT: PostgreSQL chỉ nghe loopback cổng 55445' {
+                $pg = @(Get-NetTCPConnection -State Listen -LocalPort 55445)
+                $pg.Count -eq 1 -and $pg[0].LocalAddress -ceq '127.0.0.1'
+            }
+            try { $settings = Read-UatSettings $origin } catch {}
+            Report 'UAT: đúng DB, vai app, khóa và cấu hình TLS riêng' { $null -ne $settings }
+            if ($results.Contains($false)) { return 1 }
+        }
+    }
+
     if ($server) {
         $service = $null
         try { $service = Read-ServiceState } catch {}
@@ -230,6 +316,11 @@ function Invoke-DeploymentChecks {
         Report 'Tường lửa chỉ Domain, Private (không Public)' {
             $p = @($rule.Profile -split ',' | ForEach-Object { $_.Trim() })
             $p.Count -eq 2 -and $p -contains 'Domain' -and $p -contains 'Private'
+        }
+        if ($Uat) {
+            Report 'UAT: tường lửa chỉ mở cho địa chỉ loopback' {
+                $rule.LocalAddress.Count -eq 1 -and $rule.LocalAddress[0] -ceq '127.0.0.1'
+            }
         }
         Report 'Tường lửa cho phép đúng chương trình và cổng TCP vào' {
             $rule.Enabled -eq 'True' -and $rule.Direction -eq 'Inbound' -and $rule.Action -eq 'Allow' -and
@@ -269,12 +360,14 @@ function Invoke-DeploymentChecks {
         if ($health.tls.days_remaining -isnot [long] -or $health.tls.days_remaining -le 0) { return $false }
         return [string]$health.tls.days_remaining
     }
-    if ($SchemaViaCli) {
+    if ($SchemaViaCli -or ($Uat -and $server)) {
         # Also compare against health when available. A down service remains a
         # separate failure, even if the explicit local schema query succeeds.
-        Report 'Schema CLI / yêu cầu (SELECT chỉ đọc)' {
+        $label = if ($Uat) { 'Schema CLI / yêu cầu (vai app, quyền và toàn vẹn KN2, chỉ đọc)' }
+                 else { 'Schema CLI / yêu cầu (SELECT chỉ đọc)' }
+        Report $label {
             if ($null -eq $package -or !$server) { return $false }
-            $actual = Read-LocalSchema
+            $actual = Read-LocalSchema $settings
             if ($actual -ne $package.schema) { return $false }
             return "$actual/$($package.schema)"
         }

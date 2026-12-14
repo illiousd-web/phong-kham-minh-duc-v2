@@ -102,9 +102,15 @@ jobs:
         run: |
           ./deploy/windows/tests/Test-Packages.ps1 -PackageDir "$env:RUNNER_TEMP/md-packages"
           ./deploy/windows/tests/Test-ReadOnly.ps1
+      - name: Verify packaged KE1 bootstrap with dedicated synthetic PostgreSQL
+        shell: pwsh
+        run: |
+          $pg = Get-ChildItem 'C:/Program Files/PostgreSQL' -Directory | Sort-Object { [int]($_.Name.Split('.')[0]) } | Select-Object -Last 1
+          if (!$pg) { throw 'Missing PostgreSQL fixture tools' }
+          ./deploy/windows/tests/Test-UatBootstrap.ps1 -PgBin (Join-Path $pg.FullName 'bin') -PackageDir "$env:RUNNER_TEMP/md-packages"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: minhduc-kn1-windows-x64-unsigned
+          name: minhduc-ke1-windows-x64-unsigned
           path: ${{ runner.temp }}/md-packages/
           if-no-files-found: error
           compression-level: 0

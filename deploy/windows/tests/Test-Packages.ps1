@@ -157,6 +157,7 @@ foreach ($zip in $zips) {
         }
         $exe = if ($component -eq 'Server') { 'app/api.exe' } else { 'app/Shell.exe' }
         $allRequired = @($exe, 'manifest.json', "Install-$component.ps1", "Uninstall-$component.ps1", 'Test-Deployment.ps1')
+        Assert-Check ($real.ContainsKey('Uat.Common.ps1') -eq ($component -ceq 'Server')) "$component UAT bootstrap is only in the Server package"
         Assert-Check (@($allRequired | Where-Object { -not $real.ContainsKey($_) }).Count -eq 0) "$component complete; every payload file hash verified"
     }
     finally { $archive.Dispose() }

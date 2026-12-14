@@ -95,3 +95,95 @@ Server kiểm danh tính/trạng thái SCM, quy tắc và cổng đang nghe, phi
 | Bản sao quá cũ, manifest/băm sai hoặc hết đĩa | Không nhận bản dở, không sửa checksum để ép dùng. Tìm bản đã kiểm chứng, xử lý dung lượng theo quy trình K10. |
 
 CI build và kiểm gói, cú pháp, ranh giới cấu hình, test log và checker trên dữ liệu giả. CI không cài/gỡ dịch vụ với quyền quản trị hoặc nghiệm thu ACL, TLS, firewall và WinUI trên máy sử dụng thực tế.
+
+## KE1: Nghiệm thu Windows 11 cô lập
+
+Đây là **UAT chỉ dùng dữ liệu giả**, không phải hướng dẫn cài vào hệ đang
+vận hành. Dùng VM Windows 11 x64 mới có checkpoint, một tài khoản Windows
+kiểm thử cho máy trạm, không namespace/cấu hình/cụm PostgreSQL/nơi sao lưu
+dùng chung với production. Ngắt đường mạng tới production và dịch vụ thông
+báo; có thể chép gói qua phương tiện đã kiểm băm trước khi cô lập VM. Máy
+chủ HTTPS, PostgreSQL và máy trạm UAT cùng VM; không mở UAT ra LAN.
+Dùng các tài khoản ứng dụng và mọi khóa/mật khẩu riêng cho UAT, không chép
+tệp cấu hình, bản sao lưu hoặc hồ sơ thật. Gói vẫn chưa ký mã; kiểm SHA-256
+từ nguồn phát hành đáng tin, không tắt kiểm tra TLS hoặc chính sách máy.
+
+1. Trong phiên nâng quyền trên VM trắng, tạo **cụm PostgreSQL mới** bằng
+   `initdb` (người chạy cụm có quyền riêng với thư mục dữ liệu). Dùng
+   `--auth=scram-sha-256 --username=postgres --pwprompt`, khởi động cụm
+   với `listen_addresses=127.0.0.1`, cổng `55445`. Không dùng `trust`,
+   preload extension kiểm toán hoặc cấu hình từ cụm khác. Không phục vụ
+   các CSDL khác trên cụm này. Người giữ mật khẩu bootstrap chỉ dùng nó
+   tại VM UAT. Ví dụ lệnh từ phiên quản trị PostgreSQL riêng:
+
+   ```powershell
+   $pgBin = '<THU_MUC_BIN_POSTGRESQL_TUYET_DOI>'
+   $uatCluster = '<THU_MUC_DU_LIEU_CUM_UAT_TUYET_DOI>'
+   & (Join-Path $pgBin 'initdb.exe') -D $uatCluster -U postgres -A scram-sha-256 -W -E UTF8 --locale=C
+   # Chỉ khi initdb thành công. Dùng đường dẫn log UAT mới ngoài kho mã.
+   & (Join-Path $pgBin 'pg_ctl.exe') -D $uatCluster -l '<LOG_CUM_UAT>' -o '-h 127.0.0.1 -p 55445' -w start
+   ```
+
+2. Từ thư mục gói Server đã kiểm manifest:
+
+   ```powershell
+   .\Install-Server.ps1 -Uat -HttpsPort 8443 -PgBin $pgBin -UatClusterDir $uatCluster
+   ```
+
+   `-Uat` chỉ dùng cho lần cài đầu: từ chối VM đã có dịch vụ/thư mục
+   MinhDuc hoặc cụm không đúng thư mục, port, loopback, SCRAM, không
+   còn trống. Bộ cài hỏi ẩn mật khẩu bootstrap, mật khẩu owner UAT
+   và khóa toàn vẹn UAT (mỗi giá trị sau dài 64 ký tự hex, sinh ngẫu
+   nhiên và lưu riêng trong kho UAT). Mật khẩu app được sinh riêng,
+   chỉ lưu trong `service.env` có ACL. Bộ cài tạo CSDL `minhduc_uat`,
+   vai sở hữu `minhduc_uat_owner` và vai runtime tối thiểu
+   `minhduc_uat_app`, không yêu cầu thao tác cấp vai thủ công.
+   Bộ cài **không migrate**, không bật dịch vụ, không cấp cho app
+   quyền owner, không lưu DSN owner vào cấu hình dịch vụ. Nếu cài
+   dở, kiểm log đã lược bí mật và quay checkpoint VM trắng; không
+   dùng lại cụm dở dang, không sửa tay dấu KN2 để cho qua.
+
+3. Trong phiên bảo trì riêng, dùng kho bí mật UAT để nạp
+   `V2_OWNER_DATABASE_URL` của `minhduc_uat_owner` và
+   `V2_INTEGRITY_KEY` tương ứng. DSN trỏ **đúng**
+   `postgresql://minhduc_uat_owner:<MAT_KHAU_UAT>@127.0.0.1:55445/minhduc_uat`.
+   Chạy `api.exe migrate` **thủ công** theo mục 3 để áp dụng schema 030
+   và đúng ma trận quyền KN2. Đóng phiên owner sau migration. Trong
+   phiên CLI đã bảo vệ của UAT, nạp **chỉ** `V2_DATABASE_URL` và
+   `V2_INTEGRITY_KEY` từ hai dòng tương ứng trong `service.env` đã
+   bảo vệ ACL (đọc vào biến môi trường tiến trình, không in giá trị,
+   không dot-source/Invoke-Expression). Dùng DSN app để chạy
+   `api.exe runtime-readiness` và tạo quản trị giả với `bootstrap-admin`
+   theo K1; nạp danh mục/giá giả sau khi có phiên quản trị riêng.
+   Không cắm DSN owner vào Windows Service. Mọi lệnh ghi chỉ trên
+   cụm và DB UAT. Xóa biến bí mật khỏi phiên sau khi dùng. Bản sao/khôi
+   phục chỉ qua [K10](SAO_LUU.md), kho riêng có tên thư mục
+   `UAT-Backups` trên NTFS, khóa K10 riêng (không đưa khóa vào runtime).
+   Tạo và kiểm một bản sao dữ liệu giả trước khi lấy kết quả Test-Deployment.
+
+4. Gán `minhduc-uat.internal` vào `127.0.0.1` tại VM. Cấp chứng chỉ UAT
+   theo [K2](HTTPS_NOI_BO.md), SAN DNS `minhduc-uat.internal` và SAN IP
+   `127.0.0.1`. Tin cậy đúng CA UAT tại VM, không dùng CA production
+   và không tắt kiểm tra chứng chỉ. Chép đúng tệp TLS, chạy
+   `Protect-ServerConfig.ps1`, xác nhận schema/ACL trước khi tự tay
+   bật `MinhDucApi`. Chạy gói Workstation trong phiên không nâng quyền
+   của tài khoản thử với `-ServerUrl https://minhduc-uat.internal:8443`.
+
+5. Chạy kiểm tra **chỉ đọc** từ các gói tương ứng. Không lấy nội dung
+   của `service.env` hay mật khẩu và khóa làm bằng chứng:
+
+   ```powershell
+   .\Test-Deployment.ps1 -Mode Server -Uat -ServerUrl https://minhduc-uat.internal:8443 -BackupRoot '<DUONG_DAN_NTFS>\UAT-Backups'
+   .\Test-Deployment.ps1 -Mode Workstation -Uat -ServerUrl https://minhduc-uat.internal:8443
+   ```
+
+   Chế độ `-Uat` trên máy chủ chỉ đọc cấu hình app đã bảo vệ, kiểm
+   đúng endpoint UAT rồi chạy `runtime-readiness` bằng vai app trong
+   tiến trình con. Không dùng DSN owner hoặc in giá trị cấu hình;
+   máy trạm không đọc DB. Dừng nếu có mục FAIL/mã thoát khác 0. Kiểm tra gói CI dùng PostgreSQL
+   thật trên runner Windows với dữ liệu tổng hợp, không thay cho kiểm
+   SCM, firewall, ACL, TLS, bàn phím/máy in và đối chiếu nghiệp vụ trên
+   máy Windows 11 đích. Chạy đủ [bảy kịch bản nghiệm thu E](NGHIEM_THU_E.md)
+   và lưu bằng chứng đã loại bí mật. Khi xong, cô lập/tắt VM, xử lý bản
+   sao và thông tin đăng nhập thử theo quy trình nội bộ; không chuyển
+   CSDL/CA/DSN UAT sang production.

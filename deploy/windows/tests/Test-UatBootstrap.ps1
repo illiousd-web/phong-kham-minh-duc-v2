@@ -1,0 +1,131 @@
+#requires -Version 7.4
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$PgBin,
+    [string]$ServerExe,
+    [string]$PackageDir
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$root = Split-Path $PSScriptRoot
+$passes = 0
+function Assert-Uat([bool]$Ok, [string]$Name) {
+    if (!$Ok) { throw "FAIL KE1: $Name" }
+    $script:passes++
+    Write-Output "PASS KE1: $Name"
+}
+function New-RandomHex {
+    [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+}
+$binSuffix = if ($IsWindows) { '.exe' } else { '' }
+$initdb = Join-Path $PgBin "initdb$binSuffix"
+$pgCtl = Join-Path $PgBin "pg_ctl$binSuffix"
+$testRoot = [IO.Directory]::CreateTempSubdirectory('minhduc-uat-test-')
+$cluster = Join-Path $testRoot.FullName 'pg'
+$pwfile = Join-Path $testRoot.FullName 'init-secret'
+$rawDba = New-RandomHex
+$rawOwner = New-RandomHex
+$rawApp = New-RandomHex
+$rawKey = New-RandomHex
+$dba = ConvertTo-SecureString $rawDba -AsPlainText -Force
+$owner = ConvertTo-SecureString $rawOwner -AsPlainText -Force
+$app = ConvertTo-SecureString $rawApp -AsPlainText -Force
+$key = ConvertTo-SecureString $rawKey -AsPlainText -Force
+$started = $false
+try {
+    if ($PackageDir) {
+        $serverZip = @(Get-ChildItem -LiteralPath $PackageDir -Filter 'MinhDuc-Server-*.zip')
+        if ($serverZip.Count -ne 1) { throw 'Expected one server package.' }
+        $root = Join-Path $testRoot.FullName 'packaged'
+        Expand-Archive -LiteralPath $serverZip[0].FullName -DestinationPath $root
+        $ServerExe = Join-Path $root 'app/api.exe'
+    }
+    . "$root/Package.Common.ps1"
+    if ($PackageDir) { $null = Read-Package $root Server }
+    . "$root/Uat.Common.ps1"
+    $config = New-UatServiceConfig 8443 (Join-Path $testRoot.FullName 'tls') $app $key
+    Assert-Uat ($config -cmatch '(?m)^V2_DATABASE_URL=postgresql://minhduc_uat_app:[0-9A-F]{64}@127\.0\.0\.1:55445/minhduc_uat$') 'app DSN has fixed UAT user, host, port and DB'
+    Assert-Uat ($config -cmatch '(?m)^V2_BIND=127\.0\.0\.1:8443$' -and $config -cmatch '(?m)^V2_TLS_NAME=minhduc-uat\.internal$') 'HTTPS UAT origin is loopback only'
+    Assert-Uat (!$config.Contains($rawOwner) -and !$config.Contains($rawDba) -and !$config.Contains('V2_OWNER_DATABASE_URL')) 'runtime config never includes owner or bootstrap credentials'
+    $rejected = $false
+    try { $null = New-UatServiceConfig 8443 'synthetic' $app $app } catch { $rejected = $true }
+    Assert-Uat $rejected 'reject reused password as integrity key'
+
+    [IO.File]::WriteAllText($pwfile, $rawDba + "`n")
+    try {
+        if (!$IsWindows) { [IO.File]::SetUnixFileMode($pwfile, 'UserRead, UserWrite') }
+        & $initdb -D $cluster -U postgres -A scram-sha-256 -E UTF8 --locale=C "--pwfile=$pwfile" | Out-Null
+        if ($LASTEXITCODE) { throw 'Synthetic initdb failed.' }
+    } finally { [IO.File]::Delete($pwfile) }
+    $pgOptions = '-h 127.0.0.1 -p 55445'
+    if (!$IsWindows) { $pgOptions += " -c unix_socket_directories=" }
+    & $pgCtl -D $cluster -l (Join-Path $testRoot.FullName 'pg.log') -o $pgOptions -w start | Out-Null
+    if ($LASTEXITCODE) { throw 'Could not start dedicated synthetic worker on 55445; no existing cluster will be reused.' }
+    $started = $true
+    $psql = Join-Path $PgBin "psql$binSuffix"
+    $other = Join-Path $testRoot.FullName 'not-connected'
+    $null = [IO.Directory]::CreateDirectory($other)
+    [IO.File]::Copy((Join-Path $cluster 'PG_VERSION'), (Join-Path $other 'PG_VERSION'))
+    $rejected = $false
+    try { Initialize-UatDatabase $PgBin $other $dba $owner $app } catch { $rejected = $true }
+    Assert-Uat $rejected 'wrong cluster directory rejected before provisioning'
+    Invoke-UatPostgres $psql 'postgres' $dba 'CREATE DATABASE unrelated_synthetic;'
+    $rejected = $false
+    try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app } catch { $rejected = $true }
+    Assert-Uat $rejected 'cluster with existing DB rejected'
+    Invoke-UatPostgres $psql 'postgres' $dba 'DROP DATABASE unrelated_synthetic;'
+
+    Initialize-UatDatabase $PgBin $cluster $dba $owner $app
+    Invoke-UatPostgres $psql 'minhduc_uat' $dba @'
+DO $guard$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r.oid
+                   WHERE d.datname='minhduc_uat' AND r.rolname='minhduc_uat_owner' AND NOT r.rolsuper)
+       OR NOT EXISTS (SELECT FROM pg_roles WHERE rolname='minhduc_uat_app' AND rolcanlogin
+           AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication OR rolbypassrls))
+       OR EXISTS (SELECT FROM pg_auth_members m JOIN pg_roles r ON m.member=r.oid WHERE r.rolname='minhduc_uat_app')
+       OR has_schema_privilege('minhduc_uat_app','public','CREATE')
+       OR NOT has_function_privilege('minhduc_uat_app','pg_catalog.pg_control_system()','EXECUTE')
+       OR to_regnamespace('v2') IS NOT NULL
+    THEN RAISE EXCEPTION 'Wrong synthetic owner/app privileges or migration ran'; END IF;
+END $guard$;
+'@
+    Assert-Uat $true 'created real isolated OWNER/app roles without applying schema'
+    $rejected = $false
+    try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app } catch { $rejected = $true }
+    Assert-Uat $rejected 'repeat provisioning rejected without replacing credentials'
+
+    if ($ServerExe) {
+        $saved = @{}
+        foreach ($name in 'V2_OWNER_DATABASE_URL','V2_DATABASE_URL','V2_INTEGRITY_KEY') {
+            $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        }
+        try {
+            $env:V2_OWNER_DATABASE_URL = "postgresql://minhduc_uat_owner:${rawOwner}@127.0.0.1:55445/minhduc_uat"
+            $env:V2_DATABASE_URL = "postgresql://minhduc_uat_app:${rawApp}@127.0.0.1:55445/minhduc_uat"
+            $env:V2_INTEGRITY_KEY = $rawKey
+            & $ServerExe runtime-readiness | Out-Null
+            Assert-Uat ($LASTEXITCODE -ne 0) 'binary rejects uninitialized UAT DB'
+            & $ServerExe migrate | Out-Null
+            Assert-Uat ($LASTEXITCODE -eq 0) 'installed binary applies 030 only by explicit owner command'
+            $appUrl = $env:V2_DATABASE_URL
+            $env:V2_DATABASE_URL = $env:V2_OWNER_DATABASE_URL
+            & $ServerExe runtime-readiness | Out-Null
+            Assert-Uat ($LASTEXITCODE -ne 0) 'runtime-readiness rejects the DB owner even with correct schema and key'
+            $env:V2_DATABASE_URL = $appUrl
+            Remove-Item Env:V2_OWNER_DATABASE_URL
+            $schema = (& $ServerExe runtime-readiness)
+            Assert-Uat ($LASTEXITCODE -eq 0 -and [string]$schema -match '30') 'runtime app verifies KN2 role/ACL, binding, schema 030'
+            & $ServerExe verify-integrity | Out-Null
+            Assert-Uat ($LASTEXITCODE -eq 0) 'standalone integrity check runs under UAT app'
+        } finally {
+            foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        }
+    }
+} finally {
+    if ($started) { & $pgCtl -D $cluster -w -m fast stop | Out-Null }
+    foreach ($secret in $dba,$owner,$app,$key) { $secret.Dispose() }
+    $testRoot.Delete($true)
+}
+Write-Output "KE1 UAT bootstrap: $passes/$passes passed"
