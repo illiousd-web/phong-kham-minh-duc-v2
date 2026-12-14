@@ -65,7 +65,7 @@ impl Event {
             Self::TlsName => "Invalid or missing V2_TLS_NAME",
             Self::Database => "Check V2_DATABASE_URL and local PostgreSQL",
             Self::Schema => {
-                "Cannot inspect required migration 027; check PostgreSQL and schema access"
+                "Schema incompatible or unreadable; expected migration 027. Check PostgreSQL and schema access"
             }
             Self::SchemaOlder => {
                 "Schema is older than required migration 027; stop service, back up, run api.exe migrate, then restart"
@@ -228,6 +228,8 @@ mod tests {
         let path = dir.path().join("service.log");
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("1207 Schema incompatible"));
+        assert!(text.contains("1216 Migration 027 is recorded"));
+        assert!(text.contains("1215 Schema maintenance is in progress"));
         for secret in [
             "fake-session",
             "synthetic-value",
