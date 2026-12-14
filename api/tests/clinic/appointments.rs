@@ -1,0 +1,388 @@
+//! K22 through the real router on disposable PostgreSQL, synthetic records only.
+use super::*;
+
+async fn clock(a: &App, timestamp: &str) {
+    // Only string literals in the test below; never interpolate application input.
+    a.db.batch_execute(&format!(
+        "CREATE OR REPLACE FUNCTION v2.clinic_now() RETURNS timestamptz
+         LANGUAGE sql STABLE AS $$ SELECT TIMESTAMPTZ '{timestamp}' $$"
+    ))
+    .await
+    .unwrap();
+}
+
+async fn patient(a: &App, actor: &str, name: &str) -> Value {
+    a.post(actor, "patients", json!({"full_name": name})).await
+}
+
+fn appointment(patient: &Value, at: &str) -> Value {
+    json!({
+        "patient_id":patient["id"], "scheduled_at":at,
+        "reason":"Tái khám GIẢ", "preparation":"Chuẩn bị GIẢ"
+    })
+}
+
+fn uri(p: &Value, suffix: &str) -> String {
+    format!("appointments/{}{suffix}", p["id"])
+}
+
+#[tokio::test]
+async fn k22_appointment_vn_midnight_search_paging_and_optional_visit() {
+    let a = App::start().await;
+    clock(&a, "2032-02-27 08:00:00+07").await;
+    let r = a.actor("reception").await;
+    let m = a.actor("manager").await;
+    let p = patient(&a, &r, "Đỗ Giả A").await;
+    let other = patient(&a, &r, "Mẫu Giả B").await;
+    let visit = a.post(&r, "visits", json!({"patient_id":p["id"]})).await;
+    let mut linked = appointment(&p, "2032-02-28T16:59:59Z");
+    linked["visit_id"] = visit["id"].clone();
+    let before = a.post(&r, "appointments", linked.clone()).await;
+    let midnight = a
+        .post(&m, "appointments", appointment(&p, "2032-02-28T17:00:00Z"))
+        .await;
+    let unrelated = a
+        .post(
+            &m,
+            "appointments",
+            appointment(&other, "2032-02-29T12:00:00+07:00"),
+        )
+        .await;
+    assert_eq!(before["visit_date"], "2032-02-27");
+    assert_eq!(before["visit_id"], visit["id"]);
+    assert!(midnight["visit_id"].is_null());
+    assert_eq!(
+        a.get(&m, &uri(&before, "")).await["patient_name"],
+        "Đỗ Giả A"
+    );
+    assert_eq!(
+        a.get(&r, &uri(&before, "")).await["patient_code"],
+        p["code"]
+    );
+    for (day, id, count) in [
+        ("2032-02-28", &before["id"], 1),
+        ("2032-02-29", &midnight["id"], 2),
+    ] {
+        let page = a
+            .get(&m, &format!("appointments?from={day}&to={day}"))
+            .await;
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), count);
+        assert_eq!(&items[0]["id"], id);
+    }
+    for query in ["do gia", p["code"].as_str().unwrap()] {
+        let filter =
+            json!({"from":"2032-02-28","to":"2032-02-29","q":query,"status":"scheduled","limit":1});
+        let first = a.post(&m, "appointments/search", filter.clone()).await;
+        assert_eq!(first["items"][0]["id"], before["id"]);
+        assert_eq!(first["next"], 1);
+        let mut page_two = filter;
+        page_two["offset"] = first["next"].clone();
+        let next = a.post(&m, "appointments/search", page_two).await;
+        assert_eq!(next["items"][0]["id"], midnight["id"]);
+        assert!(next["next"].is_null());
+    }
+    assert_ne!(midnight["id"], unrelated["id"]);
+    let by_patient = a
+        .get(
+            &m,
+            &format!(
+                "appointments?from=2032-02-29&to=2032-02-29&patient_id={}",
+                p["id"]
+            ),
+        )
+        .await;
+    assert_eq!(by_patient["items"].as_array().unwrap().len(), 1);
+    assert_eq!(by_patient["items"][0]["id"], midnight["id"]);
+    let matches = a
+        .send(
+            &m,
+            "POST",
+            "appointments/patients",
+            "",
+            json!({"q":"do gia"}),
+            200,
+        )
+        .await;
+    assert_eq!(
+        matches["items"],
+        json!([{
+            "id":p["id"],"code":p["code"],"full_name":"Đỗ Giả A"
+        }])
+    );
+    a.send(
+        &m,
+        "GET",
+        "appointments?from=2032-02-29&to=2032-02-28",
+        "",
+        Value::Null,
+        422,
+    )
+    .await;
+    let none = a
+        .get(
+            &m,
+            "appointments?from=2032-02-29&to=2032-02-29&status=cancelled",
+        )
+        .await;
+    assert_eq!(none["items"], json!([]));
+    linked["patient_id"] = other["id"].clone();
+    a.send(&r, "POST", "appointments", &random(), linked, 422)
+        .await;
+}
+
+#[tokio::test]
+async fn k22_appointment_states_version_idempotency_and_audit() {
+    let a = App::start().await;
+    clock(&a, "2032-02-28 08:00:00+07").await;
+    let r = a.actor("reception").await;
+    let m = a.actor("manager").await;
+    let patient = patient(&a, &r, "Hồ sơ GIẢ").await;
+    let key = random();
+    let initial = appointment(&patient, "2032-02-29T09:00:00+07:00");
+    let p = a
+        .send(&r, "POST", "appointments", &key, initial.clone(), 200)
+        .await;
+    let retry = a
+        .send(&r, "POST", "appointments", &key, initial.clone(), 200)
+        .await;
+    assert_eq!(retry["id"], p["id"]);
+    assert_eq!(p["status"], "scheduled");
+    assert_eq!(p["version"], 1);
+    let duplicate = a
+        .send(&m, "POST", "appointments", &random(), initial.clone(), 409)
+        .await;
+    assert_eq!(duplicate["code"], "APPOINTMENT_DUPLICATE");
+    let changed = a
+        .post(
+            &m,
+            &uri(&p, "/reschedule"),
+            json!({"version":p["version"],"scheduled_at":"2032-03-01T09:00:00+07:00"}),
+        )
+        .await;
+    assert_eq!(changed["version"], 2);
+    assert_ne!(changed["scheduled_at"], p["scheduled_at"]);
+    let stale = a
+        .send(
+            &r,
+            "POST",
+            &uri(&p, "/cancel"),
+            &random(),
+            json!({"version":1,"reason":"Hủy GIẢ"}),
+            409,
+        )
+        .await;
+    assert_eq!(stale["code"], "STALE_VERSION");
+    let invalid = a
+        .send(
+            &r,
+            "POST",
+            &uri(&p, "/status"),
+            &random(),
+            json!({"version":2,"status":"completed"}),
+            409,
+        )
+        .await;
+    assert_eq!(invalid["code"], "APPOINTMENT_STATE");
+    a.send(
+        &r,
+        "POST",
+        &uri(&p, "/status"),
+        &random(),
+        json!({"version":2,"status":"no_show"}),
+        409,
+    )
+    .await;
+    a.send(
+        &r,
+        "POST",
+        &uri(&p, "/cancel"),
+        &random(),
+        json!({"version":2,"reason":" \t "}),
+        422,
+    )
+    .await;
+    let canceled = a
+        .post(
+            &r,
+            &uri(&p, "/cancel"),
+            json!({"version":2,"reason":"Hủy GIẢ"}),
+        )
+        .await;
+    assert_eq!(canceled["status"], "cancelled");
+    assert_eq!(canceled["version"], 3);
+    assert_eq!(a.get(&m, &uri(&p, "")).await["status"], "cancelled");
+    let again = a.post(&r, "appointments", initial).await;
+    let arrived = a
+        .post(
+            &m,
+            &uri(&again, "/status"),
+            json!({"version":1,"status":"arrived"}),
+        )
+        .await;
+    assert_eq!(arrived["status"], "arrived");
+    assert_eq!(
+        a.post(
+            &r,
+            &uri(&again, "/status"),
+            json!({"version":2,"status":"completed"})
+        )
+        .await["status"],
+        "completed"
+    );
+    a.send(
+        &r,
+        "POST",
+        &uri(&again, "/reschedule"),
+        &random(),
+        json!({"version":3,"scheduled_at":"2032-03-05T11:00:00+07:00"}),
+        409,
+    )
+    .await;
+    let missed = a
+        .post(
+            &r,
+            "appointments",
+            appointment(&patient, "2032-02-29T11:00:00+07:00"),
+        )
+        .await;
+    clock(&a, "2032-02-29 11:00:01+07").await;
+    assert_eq!(
+        a.post(
+            &m,
+            &uri(&missed, "/status"),
+            json!({"version":1,"status":"no_show"})
+        )
+        .await["status"],
+        "no_show"
+    );
+    a.send(
+        &r,
+        "POST",
+        "appointments",
+        &random(),
+        appointment(&patient, "2032-02-29T11:00:00+07:00"),
+        422,
+    )
+    .await;
+    a.check("SELECT count(*)=8 AND count(actor_id)=8
+             AND bool_and(cancel_reason IS NULL)
+             FROM v2.audit_log WHERE action IN ('appointment.create','appointment.reschedule','appointment.cancel','appointment.status')").await;
+    a.check(
+        "SELECT count(*)=8 AND count(actor_id)=8
+             FROM v2.appointment_events",
+    )
+    .await;
+    let event =
+        a.db.query_one(
+            "SELECT old_scheduled_at = TIMESTAMPTZ '2032-02-29 09:00:00+07',
+                new_scheduled_at = TIMESTAMPTZ '2032-03-01 09:00:00+07'
+         FROM v2.appointment_events WHERE action='reschedule' AND appointment_id=$1",
+            &[&p["id"].as_i64().unwrap()],
+        )
+        .await
+        .unwrap();
+    assert!(event.get::<_, bool>(0) && event.get::<_, bool>(1));
+    let denied =
+        a.db.batch_execute("UPDATE v2.appointment_events SET version=99")
+            .await
+            .unwrap_err();
+    assert_eq!(denied.code().unwrap().code(), "42501");
+}
+
+#[tokio::test]
+async fn k22_appointment_roles_check_reads_and_writes_and_concurrent_duplicate() {
+    let a = App::start().await;
+    clock(&a, "2032-02-28 08:00:00+07").await;
+    let r = a.actor("reception").await;
+    let m = a.actor("manager").await;
+    let patient = patient(&a, &r, "Mẫu cạnh tranh GIẢ").await;
+    let body = appointment(&patient, "2032-02-29T10:00:00+07:00");
+    let (first_key, second_key) = (random(), random());
+    let (first, second) = tokio::join!(
+        call(
+            &a.router,
+            &r,
+            "POST",
+            "appointments",
+            &first_key,
+            body.clone()
+        ),
+        call(
+            &a.router,
+            &m,
+            "POST",
+            "appointments",
+            &second_key,
+            body.clone()
+        )
+    );
+    let one = winner(first, second, "APPOINTMENT_DUPLICATE");
+    for role in ["doctor", "nurse", "admin", "pharmacy", "lab_tech"] {
+        let actor = a.actor(role).await;
+        a.send(
+            &actor,
+            "GET",
+            "appointments?from=2032-02-29&to=2032-02-29",
+            "",
+            Value::Null,
+            403,
+        )
+        .await;
+        a.send(
+            &actor,
+            "POST",
+            "appointments/search",
+            "",
+            json!({"from":"2032-02-29","to":"2032-02-29"}),
+            403,
+        )
+        .await;
+        a.send(&actor, "GET", &uri(&one, ""), "", Value::Null, 403)
+            .await;
+        a.send(
+            &actor,
+            "POST",
+            "appointments/patients",
+            "",
+            json!({"q":"gia"}),
+            403,
+        )
+        .await;
+        a.send(&actor, "POST", "appointments", &random(), body.clone(), 403)
+            .await;
+        a.send(
+            &actor,
+            "POST",
+            &uri(&one, "/reschedule"),
+            &random(),
+            json!({"version":1,"scheduled_at":"2032-03-01T10:00:00+07:00"}),
+            403,
+        )
+        .await;
+        a.send(
+            &actor,
+            "POST",
+            &uri(&one, "/cancel"),
+            &random(),
+            json!({"version":1,"reason":"Hủy GIẢ"}),
+            403,
+        )
+        .await;
+        a.send(
+            &actor,
+            "POST",
+            &uri(&one, "/status"),
+            &random(),
+            json!({"version":1,"status":"arrived"}),
+            403,
+        )
+        .await;
+    }
+    a.send("", "GET", &uri(&one, ""), "", Value::Null, 401)
+        .await;
+    a.send(&r, "GET", "appointments/9999", "", Value::Null, 404)
+        .await;
+    a.check("SELECT count(*)=1 FROM v2.appointments").await;
+    a.check("SELECT count(*)=1 FROM v2.audit_log WHERE action IN ('appointment.create','appointment.reschedule','appointment.cancel','appointment.status')").await;
+}

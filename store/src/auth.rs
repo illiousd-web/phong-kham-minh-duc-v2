@@ -17,6 +17,10 @@ pub enum Error {
     Invalid,
     Field(&'static str),
     AdministrativeField(&'static str),
+    AppointmentField(&'static str),
+    AppointmentMissing,
+    AppointmentDuplicate,
+    AppointmentState,
     SettlementClosed,
     SettlementNotEnded,
     SettlementCheck,
@@ -288,6 +292,7 @@ pub struct User {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Permission {
+    ManageAppointments,
     CatalogRead,
     ClsRead,
     LabEntry,
@@ -320,6 +325,7 @@ impl Permission {
     pub fn allows(self, roles: &[String]) -> bool {
         let has = |r: &str| roles.iter().any(|s| s == r);
         match self {
+            Self::ManageAppointments => has("reception") || has("manager"),
             Self::LabEntry => has("doctor") || has("lab_tech"),
             Self::LabApprove => has("doctor"),
             Self::ImagingEntry => has("doctor") || has("imaging_tech"),
@@ -489,6 +495,7 @@ impl<'a> Session<'a> {
                     | Permission::StockWrite
                     | Permission::StockApprove => "stock.denied",
                     Permission::Admin => "admin.denied",
+                    Permission::ManageAppointments => "appointment.denied",
                     Permission::LabEntry | Permission::LabApprove => "lab.denied",
                     Permission::ImagingEntry | Permission::ImagingApprove => "imaging.denied",
                     Permission::ClsRead => "cls.denied",

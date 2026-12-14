@@ -7,7 +7,7 @@ namespace MinhDuc.Core;
 public enum PrintKind
 {
     Exam, Prescription, Lab, Imaging, ServiceReceipt, DrugReceipt, ClsOrder, ClsReceipt,
-    Refund, ServiceRefund, DrugRefund, Settlement
+    Refund, ServiceRefund, DrugRefund, Settlement, Appointment
 }
 
 public enum PrintPaper { F4, A4, A5 }
@@ -76,6 +76,7 @@ public sealed partial class ClinicApi
         PrintKind.ClsOrder => "cls_order", PrintKind.ClsReceipt => "cls_receipt",
         PrintKind.Refund => "refund", PrintKind.ServiceRefund => "service_refund",
         PrintKind.DrugRefund => "drug_refund", PrintKind.Settlement => "settlement",
+        PrintKind.Appointment => "appointment",
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
@@ -101,6 +102,11 @@ public sealed partial class ClinicApi
     public async Task<PrintTicket> PreviewPrintAsync(PrintKind kind, long id, CancellationToken ct, PrintPaper? paper = null)
     {
         if (id < 1) throw new DocumentPrintError("Chọn chứng từ đã chốt trước khi in.");
+        if (kind == PrintKind.Appointment)
+        {
+            if (paper is not (null or PrintPaper.A4)) throw new DocumentPrintError("Giấy hẹn chỉ dùng khổ A4.");
+            paper = PrintPaper.A4;
+        }
         // Omission asks the server for this document's current default. Printers
         // never need access to the manager-only configuration endpoint.
         var path = $"printing/preview?kind={PrintCode(kind)}&id={Number(id)}";

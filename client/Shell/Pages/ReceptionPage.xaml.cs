@@ -11,6 +11,7 @@ public sealed partial class ReceptionPage : UserControl
     private readonly DialogGate dialogs;
     private readonly ReceptionWorkflow workflow;
     private readonly CancellationToken scope;
+    private readonly Func<AppointmentContext, Task> openAppointment;
     private Patient? selected;
     private long? next;
     private string lastQuery = "";
@@ -18,11 +19,12 @@ public sealed partial class ReceptionPage : UserControl
     private bool suppressSelection;
     private bool editAfterCreate;
 
-    public ReceptionPage(ClinicApi api, DialogGate dialogs, CancellationToken scope)
+    public ReceptionPage(ClinicApi api, DialogGate dialogs, CancellationToken scope, Func<AppointmentContext, Task> openAppointment)
     {
         this.api = api;
         this.dialogs = dialogs;
         this.scope = scope;
+        this.openAppointment = openAppointment;
         workflow = new(api);
         InitializeComponent();
     }
@@ -156,6 +158,12 @@ public sealed partial class ReceptionPage : UserControl
         });
     }
 
+    private async void AppointmentClicked(object sender, RoutedEventArgs args)
+    {
+        if (busy || scope.IsCancellationRequested || selected is not Patient { FullName: string name } patient) return;
+        await openAppointment(new(new AppointmentPatient(patient.Id, patient.Code, name)));
+    }
+
     private async void AdmitClicked(object sender, RoutedEventArgs args)
     {
         if (selected is not Patient patient) return;
@@ -184,6 +192,7 @@ public sealed partial class ReceptionPage : UserControl
     {
         Query.IsEnabled = SearchButton.IsEnabled = Results.IsEnabled = !busy && !workflow.Admitting && !workflow.Creating;
         AdministrativeButton.IsEnabled = SearchButton.IsEnabled && selected is not null;
+        AppointmentButton.IsEnabled = SearchButton.IsEnabled && selected?.FullName is { Length: > 0 };
         MoreButton.IsEnabled = SearchButton.IsEnabled && next is not null;
         FullName.IsEnabled = BirthDate.IsEnabled = Phone.IsEnabled = !busy && !workflow.Admitting && !workflow.Creating;
         CreateAndEditButton.IsEnabled = !busy && !workflow.Creating && !workflow.Admitting;

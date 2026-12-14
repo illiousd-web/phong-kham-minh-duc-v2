@@ -1,3 +1,4 @@
+mod appointments;
 mod ecg_pdf;
 use super::*;
 use axum::{
@@ -13,6 +14,14 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Endpoint {
+    AppointmentList,
+    AppointmentSearch,
+    AppointmentPatients,
+    AppointmentDetail,
+    AppointmentCreate,
+    AppointmentReschedule,
+    AppointmentCancel,
+    AppointmentStatus,
     PrintPreview,
     PrintIssue,
     PrintPaperRead,
@@ -137,6 +146,14 @@ impl Endpoint {
     fn access(self) -> Access {
         use Permission::*;
         match self {
+            AppointmentList
+            | AppointmentSearch
+            | AppointmentPatients
+            | AppointmentDetail
+            | AppointmentCreate
+            | AppointmentReschedule
+            | AppointmentCancel
+            | AppointmentStatus => Access::Required(ManageAppointments),
             PrintPreview | PrintIssue => Access::Required(Session),
             PrintPaperRead | PrintPaperChange | UltrasoundSettings | ChangeUltrasoundSettings => {
                 Access::Required(ProfileManage)
@@ -207,6 +224,30 @@ impl Endpoint {
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (MethodFilter::GET, "appointments", AppointmentList),
+    (MethodFilter::POST, "appointments", AppointmentCreate),
+    (MethodFilter::POST, "appointments/search", AppointmentSearch),
+    (
+        MethodFilter::POST,
+        "appointments/patients",
+        AppointmentPatients,
+    ),
+    (MethodFilter::GET, "appointments/{id}", AppointmentDetail),
+    (
+        MethodFilter::POST,
+        "appointments/{id}/reschedule",
+        AppointmentReschedule,
+    ),
+    (
+        MethodFilter::POST,
+        "appointments/{id}/cancel",
+        AppointmentCancel,
+    ),
+    (
+        MethodFilter::POST,
+        "appointments/{id}/status",
+        AppointmentStatus,
+    ),
     (MethodFilter::GET, "printing/preview", PrintPreview),
     (MethodFilter::POST, "printing/issue", PrintIssue),
     (MethodFilter::GET, "printing/paper-defaults", PrintPaperRead),
@@ -368,16 +409,35 @@ const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
     (MethodFilter::POST, "discounts/approve", ApproveDiscount),
 ];
 
+// All dynamic routes currently have one numeric appointment id. Matching
+// the same route shape as Axum keeps the undeclared-route guard fail-closed.
+fn declared_path(pattern: &str, path: &str) -> bool {
+    if let Some(tail) = pattern.strip_prefix("appointments/{id}") {
+        let Some(path) = path.strip_prefix("appointments/") else {
+            return false;
+        };
+        let id = path.split('/').next().unwrap_or_default();
+        !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && path.get(id.len()..) == Some(tail)
+    } else {
+        pattern == path
+    }
+}
+
 // Also reject routes added directly to the router outside the registry.
 pub(super) async fn require_declaration(req: Request, next: Next) -> Response {
     let path = req.uri().path().strip_prefix("/api/v2/");
     let method = MethodFilter::try_from(req.method().clone()).ok();
-    if !ROUTES.iter().any(|(_, p, _)| Some(*p) == path) {
+    if !ROUTES
+        .iter()
+        .any(|(_, p, _)| path.is_some_and(|path| declared_path(p, path)))
+    {
         return failure(Error::Forbidden);
     }
     if !ROUTES
         .iter()
-        .any(|(m, p, _)| Some(*p) == path && Some(*m) == method)
+        .any(|(m, p, _)| path.is_some_and(|path| declared_path(p, path)) && Some(*m) == method)
     {
         return ApiError::Method.into_response();
     }
@@ -588,6 +648,34 @@ fn failure(e: Error) -> Response {
             "STOCK_REVERSED",
             "Không thể đảo dòng đã đảo hoặc dòng đảo",
         ),
+        AppointmentField(field) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "APPOINTMENT_FIELD",
+            match field {
+                "scheduled_at" => "Chọn ngày giờ hẹn hợp lệ và sau thời điểm hiện tại",
+                "visit_id" => "Lượt khám không thuộc bệnh nhân hoặc đã hủy",
+                "patient_id" => "Chọn bệnh nhân đã có hồ sơ",
+                "from" | "to" => "Chọn khoảng tối đa 31 ngày theo giờ Việt Nam",
+                "reason" => "Nhập lý do từ 1 đến 500 ký tự",
+                "preparation" => "Ghi chú chuẩn bị tối đa 1.000 ký tự",
+                _ => "Giá trị trường lịch hẹn không hợp lệ hoặc còn thiếu",
+            },
+        ),
+        AppointmentMissing => (
+            StatusCode::NOT_FOUND,
+            "APPOINTMENT_NOT_FOUND",
+            "Không tìm thấy lịch hẹn",
+        ),
+        AppointmentDuplicate => (
+            StatusCode::CONFLICT,
+            "APPOINTMENT_DUPLICATE",
+            "Bệnh nhân đã có lịch đang hiệu lực vào thời điểm này",
+        ),
+        AppointmentState => (
+            StatusCode::CONFLICT,
+            "APPOINTMENT_STATE",
+            "Không thể thực hiện theo trạng thái hoặc thời điểm của lịch hẹn",
+        ),
         AdministrativeField(field) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "INVALID_ADMINISTRATIVE_FIELD",
@@ -610,6 +698,7 @@ fn failure(e: Error) -> Response {
             "INVALID_FIELD",
             match field {
                 "paper" => "Chỉ hỗ trợ khổ giấy A4, A5 hoặc F4.",
+                "appointment_paper" => "Giấy hẹn chỉ hỗ trợ khổ A4 dọc.",
                 _ => "Giá trị trường không hợp lệ hoặc còn thiếu",
             },
         ),
@@ -929,7 +1018,7 @@ fn failure(e: Error) -> Response {
         StockUnverified => body["field"] = json!("drug_code"),
         StockUnit => body["field"] = json!("unit"),
         StockInvalid(field) | Field(field) => body["field"] = json!(field),
-        AdministrativeField(field) => body["field"] = json!(field),
+        AdministrativeField(field) | AppointmentField(field) => body["field"] = json!(field),
         RxOverrideReason => body["field"] = json!("override_reason"),
         RxLine { line, field, .. } => {
             body["line"] = json!(line);
@@ -1118,6 +1207,10 @@ async fn dispatch(
             | ClsPerform
             | ClsRequest
             | ClsDecide
+            | AppointmentCreate
+            | AppointmentReschedule
+            | AppointmentCancel
+            | AppointmentStatus
     ) {
         client
             .batch_execute("SET default_transaction_isolation TO 'read committed'")
@@ -1262,6 +1355,16 @@ async fn perform(
 ) -> Result<Value> {
     use store::clinic::{Creation, sales, settlement, stock};
     match op {
+        AppointmentList
+        | AppointmentSearch
+        | AppointmentPatients
+        | AppointmentDetail
+        | AppointmentCreate
+        | AppointmentReschedule
+        | AppointmentCancel
+        | AppointmentStatus => {
+            return appointments::perform(session, op, uri, headers, body).await;
+        }
         Health | Login => return Err(Error::Forbidden),
         Current => return Ok(profile(session.current().await?)),
         Logout => session.logout().await?,
@@ -1316,7 +1419,7 @@ async fn perform(
         PrintPaperChange => return session.change_print_paper_defaults(parse(body)?).await,
         PrintPreview | PrintIssue => {
             use crate::print_pdf::{Mark, render};
-            use store::clinic::printing::{Issue, Target};
+            use store::clinic::printing::{Issue, Kind, Target};
             let request: Option<Issue> = if op == PrintIssue {
                 Some(parse(body)?)
             } else {
@@ -1331,6 +1434,7 @@ async fn perform(
             } else {
                 query(uri)?
             };
+            let appointment = matches!(target.kind, Kind::Appointment);
             let packet = session.document_print(target, request).await?;
             let (mark, heading) = if let Some(at) = &packet.printed_at {
                 (
@@ -1339,12 +1443,23 @@ async fn perform(
                     } else {
                         Mark::Original
                     },
-                    format!("Lượt in {} · {} · Giờ Việt Nam", packet.count, at),
+                    if appointment {
+                        format!(
+                            "Lượt in {} · Ngày cấp giấy: {} · Giờ Việt Nam",
+                            packet.count, at
+                        )
+                    } else {
+                        format!("Lượt in {} · {} · Giờ Việt Nam", packet.count, at)
+                    },
                 )
             } else {
                 (
                     Mark::Preview,
-                    format!("Xem trước · Đã cấp {} lượt in", packet.count),
+                    if let Some(day) = &packet.appointment_preview_day {
+                        format!("Ngày cấp dự kiến: {day} · Đã cấp {} lượt in", packet.count)
+                    } else {
+                        format!("Xem trước · Đã cấp {} lượt in", packet.count)
+                    },
                 )
             };
             // Rendering happens before commit: a failed PDF never consumes a number.
@@ -1353,7 +1468,8 @@ async fn perform(
                 json!({"media_type":"application/pdf","data_base64":STANDARD.encode(bytes),
                 "print_count":packet.count,"preview_version":packet.preview_version,"paper":packet.paper,
                 "issued":packet.printed_at.is_some(),"reprint":packet.printed_at.is_some() && packet.count>1,
-                "visit_cancelled":packet.document.visit_cancelled}),
+                "visit_cancelled":packet.document.visit_cancelled,
+                "appointment_cancelled":packet.document.appointment_cancelled}),
             );
         }
         CatalogList => return session.catalogs(query(uri)?).await,

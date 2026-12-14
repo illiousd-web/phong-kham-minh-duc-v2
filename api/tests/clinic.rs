@@ -744,3 +744,6 @@ mod printing;
 
 #[path = "clinic/ecg.rs"]
 mod ecg;
+
+#[path = "clinic/appointments.rs"]
+mod appointments;

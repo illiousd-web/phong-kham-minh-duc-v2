@@ -1,5 +1,6 @@
 //! Clinical operations run inside the authenticated session transaction.
 pub mod administrative;
+pub mod appointments;
 pub mod billing;
 pub mod catalogs;
 pub mod cls;
@@ -62,6 +63,7 @@ pub struct Assessment {
 
 #[derive(Serialize)]
 pub enum Creation {
+    Appointment(appointments::Command),
     Settlement(settlement::Command),
     Cls(cls::Command),
     Lab(lab::Command),
@@ -129,6 +131,7 @@ impl Session<'_> {
 
     pub async fn create_record(&self, key: &str, command: Creation) -> Result<Value> {
         let (op, permission) = match &command {
+            Creation::Appointment(c) => c.policy(),
             Creation::Settlement(c) => c.policy(),
             Creation::Cls(c) => c.policy(),
             Creation::Lab(c) => c.policy(),
@@ -171,7 +174,13 @@ impl Session<'_> {
             if matches!(op, "billing.print" | "sale.print") {
                 return Err(Error::BillPrintReplay);
             }
-            return Ok(row.get(1));
+            let saved: Value = row.get(1);
+            if matches!(command, Creation::Appointment(_)) {
+                let id = saved["id"].as_i64().ok_or(Error::Unavailable)?;
+                let version = saved["version"].as_i64().ok_or(Error::Unavailable)?;
+                return self.replay_appointment(id, version).await;
+            }
+            return Ok(saved);
         }
         if matches!(
             command,
@@ -184,6 +193,7 @@ impl Session<'_> {
             self.enter_ledger().await?;
         }
         let receipt = match command {
+            Creation::Appointment(c) => self.change_appointment(c).await?,
             Creation::Settlement(c) => self.change_settlement(c).await?,
             Creation::Cls(c) => self.change_cls(c).await?,
             Creation::Lab(c) => self.change_lab(c).await?,
@@ -202,7 +212,9 @@ impl Session<'_> {
         let digest = mac.finalize().into_bytes();
         // Do not duplicate the printed patient snapshot or transfer reference
         // into the idempotency table. Print replays are rejected above.
-        let saved = if op == "sale.print" {
+        let saved = if permission == Permission::ManageAppointments {
+            json!({"id":receipt["id"],"version":receipt["version"]})
+        } else if op == "sale.print" {
             json!({"sale_id":receipt["sale_id"],"print_count":receipt["print_count"]})
         } else if op == "billing.print" {
             json!({"visit_id":receipt["visit_id"],"print_count":receipt["print_count"]})

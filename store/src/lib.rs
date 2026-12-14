@@ -1,5 +1,7 @@
 use tokio_postgres::{Client, Error, GenericClient, NoTls};
 
+#[cfg(test)]
+mod appointments_migration_tests;
 pub mod auth;
 pub mod backup;
 pub mod clinic;
@@ -39,6 +41,10 @@ const STEPS: &[&str] = &[
         include_str!("../migrations/024_kn1_imaging.sql"),
         include_str!("../migrations/024_kn1_ecg.sql"),
         include_str!("../migrations/024_kn1_receipts.sql"),
+    ),
+    concat!(
+        include_str!("../migrations/025.sql"),
+        include_str!("../migrations/025_k22_appointment_prints.sql"),
     ),
 ];
 
