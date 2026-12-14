@@ -103,7 +103,23 @@ fn page(mut items: Vec<Value>, limit: i64, cursor: &str) -> Value {
     json!({"items":items, "next":next})
 }
 
+// Append-only price tables are INSERT/SELECT only under KN2. Use the same
+// transaction fence for publishing and for snapshots, rather than grant UPDATE
+// just to take a SHARE-level relation lock on immutable rows.
+const SERVICE_PRICE_FENCE: i32 = 301;
+const DRUG_PRICE_FENCE: i32 = 302;
+
 impl Session<'_> {
+    async fn price_fence(&self, book: i32, publishing: bool) -> Result<()> {
+        let query = if publishing {
+            "SELECT pg_advisory_xact_lock(20261212,$1)"
+        } else {
+            "SELECT pg_advisory_xact_lock_shared(20261212,$1)"
+        };
+        self.tx.query_one(query, &[&book]).await?;
+        Ok(())
+    }
+
     // K16 lock order: actor, shared ledger fence, then visit, lot, receipt
     // or transfer locks. Peer tills may proceed in parallel. Do not take
     // the shared lock and upgrade it for a close (two simultaneous closes

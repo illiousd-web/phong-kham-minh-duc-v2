@@ -1,4 +1,7 @@
 //! Real router, one PostgreSQL connection per request. Only synthetic data.
+#[path = "common/roles.rs"]
+mod roles;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -43,7 +46,7 @@ impl App {
             .unwrap();
         Self {
             db,
-            router: api::router(url),
+            router: api::router(roles::prepare(&url).await),
         }
     }
 

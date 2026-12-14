@@ -242,9 +242,7 @@ impl Session<'_> {
 
     pub(super) async fn publish_prices(&self, p: PriceBook) -> Result<Value> {
         self.require(Permission::BillManage)?;
-        self.tx
-            .batch_execute("LOCK TABLE v2.price_books IN SHARE ROW EXCLUSIVE MODE")
-            .await?;
+        self.price_fence(super::SERVICE_PRICE_FENCE, true).await?;
         self.check_book(p.version).await?;
         let version = p.version.checked_add(1).ok_or(Error::BillCheck)?;
         if !(1..=30).contains(&p.items.len())
@@ -377,9 +375,7 @@ impl Session<'_> {
             return Err(Error::BillService);
         }
         // A publisher cannot swap the effective list in the middle of a quote.
-        self.tx
-            .batch_execute("LOCK TABLE v2.price_books IN SHARE MODE")
-            .await?;
+        self.price_fence(super::SERVICE_PRICE_FENCE, false).await?;
         self.check_book(version).await?;
         let lines = self
             .tx

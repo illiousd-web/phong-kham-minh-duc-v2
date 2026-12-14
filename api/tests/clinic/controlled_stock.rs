@@ -6,6 +6,8 @@ use drug_sales::{fixture, payment};
 
 #[path = "controlled_identity.rs"]
 mod identity;
+#[path = "../common/integrity.rs"]
+mod integrity;
 
 const QUERY: &str = "controlled-stock/query";
 const POLICY: &str = "controlled-stock/policy";
@@ -47,6 +49,57 @@ async fn reconciled(a: &App, user: &str, expected: &[i64]) {
         assert_eq!(lot["ledger_balance"], *quantity);
         assert_eq!(lot["matches"], true);
     }
+}
+
+#[tokio::test]
+async fn kn2_bad_proof_before_or_inside_controlled_issue_rolls_back_the_entire_request() {
+    let f = fixture().await;
+    let (a, m) = (&f.app, &f.manager);
+    let k = a.actor("stockkeeper").await;
+    f.stock("KN2-GIA", "2030-04-02", 3).await;
+    a.post(m, POLICY, policy(0, Some(3))).await;
+    let body = issue(a, &k, 1, "GIẢ-KN2").await;
+    let key = random();
+    let unchanged = "SELECT NOT EXISTS(SELECT FROM v2.stock_documents WHERE kind='issue')
+        AND NOT EXISTS(SELECT FROM v2.controlled_ledger WHERE kind='issue')
+        AND NOT EXISTS(SELECT FROM v2.audit_log WHERE action='stock.issue')
+        AND NOT EXISTS(SELECT FROM v2.request_receipts WHERE operation='stock.issue')
+        AND (SELECT count(*) FROM v2.stock_entries)=1";
+    let good: Vec<u8> =
+        a.db.query_one("SELECT tag FROM v2.legacy_binding", &[])
+            .await
+            .unwrap()
+            .get(0);
+    let bad = integrity::wrong_tag(&a.db).await;
+    let change = "UPDATE v2.legacy_binding SET tag=$1";
+    a.db.execute(change, &[&bad]).await.unwrap();
+    a.send(&k, "POST", "stock/issue", &key, body.clone(), 503)
+        .await;
+    a.check(unchanged).await;
+    a.db.execute(change, &[&good]).await.unwrap();
+    // Inject a proof mismatch *after* the stock and controlled ledger writes.
+    // It is visible only inside the transaction. A separate connection check
+    // cannot detect it, nor can checking only before the first mutation.
+    a.db.batch_execute(&format!(
+        "CREATE FUNCTION v2.kn2_test_flip() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+            SET search_path=pg_catalog AS $$ BEGIN
+                UPDATE v2.legacy_binding SET tag=decode('{}','hex'); RETURN NEW; END; $$;
+         CREATE TRIGGER kn2_test_flip AFTER INSERT ON v2.controlled_ledger
+            FOR EACH ROW WHEN (NEW.kind='issue') EXECUTE FUNCTION v2.kn2_test_flip()",
+        hex::encode(bad)
+    ))
+    .await
+    .unwrap();
+    a.send(&k, "POST", "stock/issue", &key, body.clone(), 503)
+        .await;
+    a.check(unchanged).await;
+    reconciled(a, m, &[3]).await;
+    a.db.batch_execute("DROP TRIGGER kn2_test_flip ON v2.controlled_ledger")
+        .await
+        .unwrap();
+    // Same idempotency key, no manual repair of the rolled-back tag.
+    a.send(&k, "POST", "stock/issue", &key, body, 200).await;
+    reconciled(a, m, &[2]).await;
 }
 
 #[tokio::test]

@@ -1,4 +1,7 @@
 //! Exercise the real CLI, HTTP server, password hashing and database together.
+#[path = "common/roles.rs"]
+mod roles;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -43,6 +46,7 @@ impl App {
             .await
             .unwrap();
         store::migrate(&mut db).await.unwrap();
+        let url = roles::prepare(&url).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = api::router(url.clone());

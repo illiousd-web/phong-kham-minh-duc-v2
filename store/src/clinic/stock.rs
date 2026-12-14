@@ -238,6 +238,17 @@ impl Session<'_> {
             )
             .await?
             .ok_or(Error::StockInvalid("drug_code"))?;
+        if self
+            .tx
+            .query_one(
+                "SELECT EXISTS(SELECT FROM v2.controlled_policies WHERE drug_code=$1)",
+                &[&code],
+            )
+            .await?
+            .get(0)
+        {
+            self.guard_controlled().await?;
+        }
         let today = self.stock_today().await?;
         let rows = self.tx.query(LOTS, &[&code]).await?;
         let unit = rows.first().map(|r| r.get("unit"));

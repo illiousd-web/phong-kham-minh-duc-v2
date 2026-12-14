@@ -42,6 +42,9 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   createdb -h 127.0.0.1 -p 55432 -U postgres v2_api_test
   export V2_STORE_TEST_URL=postgresql://postgres@127.0.0.1:55432/v2_store_test
   export V2_API_TEST_URL=postgresql://postgres@127.0.0.1:55432/v2_api_test
+  # Khóa tổng hợp chỉ dùng cho DB thử tạm này.
+  printf -v V2_INTEGRITY_KEY '01%.0s' {1..32}
+  export V2_INTEGRITY_KEY
   cargo test --workspace --locked
 )
 cargo audit
@@ -53,4 +56,10 @@ gitleaks dir --redact=100 .
 
 Để quét đủ lịch sử, dùng bản sao đầy đủ mọi nhánh và tag. Nếu lệnh rev-parse trả true, chạy `git fetch --unshallow --tags origin '+refs/heads/*:refs/remotes/origin/*'` trước khi quét. Lệnh git của Gitleaks quét các commit đã tải, lệnh dir kiểm tra cả tệp chưa commit.
 
-Để chạy API thủ công, tạo riêng CSDL thử rỗng tên minhduc_v2, đặt V2_DATABASE_URL trỏ tới đó và V2_BIND=127.0.0.1:3100. Chạy `cargo run --locked -p api -- migrate` rồi `cargo run --locked -p api`. Từ terminal khác, `curl -fsS http://127.0.0.1:3100/api/v2/health` phải trả HTTP 200, database_ok bằng true và migration_version bằng 9. Xem [K1](XAC_THUC.md) để khởi tạo quản trị viên.
+Để chạy API thủ công, tạo CSDL thử riêng và vai app/owner theo [KN2](KN2.md).
+Nạp `V2_OWNER_DATABASE_URL` và khóa toàn vẹn thử, chạy
+`cargo run --locked -p api -- migrate`. Bỏ DSN owner khỏi phiên phục vụ, đặt
+`V2_DATABASE_URL` cho vai app và `V2_BIND=127.0.0.1:3100`, rồi chạy
+`cargo run --locked -p api`. Từ terminal khác,
+`curl -fsS http://127.0.0.1:3100/api/v2/health` phải trả HTTP 200,
+`database_ok=true` và `migration_version=30`. Xem [K1](XAC_THUC.md) để khởi tạo quản trị viên.

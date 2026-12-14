@@ -106,6 +106,9 @@ async fn health(State(url): State<Arc<str>>, expires: Option<i64>) -> Response {
                 Newer(n) => ("DATABASE_NEWER", Some(n)),
                 Older(n) => ("DATABASE_OLDER", Some(n)),
                 InvalidHistory => ("MIGRATION_HISTORY_INVALID", None),
+                Kn2Layout => ("KN2_SCHEMA_INCOMPATIBLE", Some(store::LATEST)),
+                Integrity => ("KN2_INTEGRITY_FAILED", Some(store::LATEST)),
+                RuntimeRole => ("KN2_RUNTIME_ROLE", Some(store::LATEST)),
                 K27Layout => ("K27_SCHEMA_INCOMPATIBLE", Some(store::LATEST)),
                 K26Layout => ("K26_SCHEMA_INCOMPATIBLE", Some(store::LATEST)),
                 K24Layout => ("K24_SCHEMA_INCOMPATIBLE", Some(store::LATEST)),
@@ -125,6 +128,8 @@ async fn health(State(url): State<Arc<str>>, expires: Option<i64>) -> Response {
     }
 }
 
+mod integrity_gate;
+pub use integrity_gate::IntegrityGate;
 mod imaging_image;
 mod print_pdf;
 mod routes;

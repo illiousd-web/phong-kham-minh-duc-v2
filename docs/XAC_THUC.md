@@ -6,6 +6,8 @@
 
 Chỉ thử với dữ liệu giả. Dùng CSDL riêng minhduc_v2 qua loopback hoặc Unix socket và đặt V2_DATABASE_URL, V2_BIND theo [hướng dẫn môi trường](MOI_TRUONG_CODEX.md). Từ gốc repo, chạy lần lượt các lệnh sau, thay phần trong ngoặc nhọn bằng tên tự chọn.
 
+Từ schema 030, dùng DSN owner riêng để migrate, DSN app để chạy CLI nghiệp vụ, và khóa toàn vẹn theo [KN2](KN2.md).
+
 ```sh
 cargo run --locked -p api -- migrate
 cargo run --locked -p api -- bootstrap-admin <tên-đăng-nhập>

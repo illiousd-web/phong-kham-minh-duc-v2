@@ -27,6 +27,9 @@ jobs:
           V2_API_TEST_URL: postgresql://postgres@127.0.0.1:55432/v2_api_test
         run: |
           set -euo pipefail
+          # Synthetic key for this disposable test process only.
+          printf -v V2_INTEGRITY_KEY '01%.0s' {1..32}
+          export V2_INTEGRITY_KEY
           # Disposable fixture only: K10 must refuse a busy database. Keep
           # automatic maintenance and query workers out of the CLI race
           # tests; the suite explicitly creates the competing sessions.

@@ -22,6 +22,12 @@ struct Table(&'static str, &'static str);
 
 const TABLES: &[Table] = &[
     Table("schema_migrations", "version:int4"),
+    // Replay the authenticated source proof, not a freshly initialized row.
+    // Rebinding to the new schema is the last step after data verification.
+    Table(
+        "legacy_binding",
+        "singleton:bool database_name:text database_oid:int8 schema_oid:int8 nonce:bytea tag:bytea",
+    ),
     Table("roles", "code:text title:text"),
     Table(
         "users",
@@ -439,14 +445,15 @@ impl Table {
 }
 
 // Refuse to silently omit new tables, generated attributes, custom types or
-// identities. Column-level grants and RLS would not survive a logical rebuild.
+// identities. layout() validates ACLs, including column privileges: only
+// canonical KN2 grants can be reproduced after a logical rebuild.
 pub(super) async fn check_schema(tx: &Transaction<'_>) -> Result<()> {
     let relations = tx
         .query(
             "SELECT c.relname, c.relkind::text, c.relpersistence='p' AND NOT c.relrowsecurity
             AND NOT c.relispartition AND NOT c.relhassubclass AS regular,
             (SELECT string_agg(
-               CASE WHEN a.attacl IS NOT NULL OR t.typnamespace<>'pg_catalog'::regnamespace
+               CASE WHEN t.typnamespace<>'pg_catalog'::regnamespace
                          OR a.atttypmod<>-1 THEN '?'
                     WHEN a.attidentity='a' THEN '!' WHEN a.attgenerated='s' THEN '*'
                     WHEN a.attidentity<>'' OR a.attgenerated<>'' THEN '?' ELSE '' END
@@ -613,6 +620,7 @@ impl<'a> Rows<'a> {
             || shape != table.1
             || count < 0
             || (name == "sessions" && count != 0)
+            || (name == "legacy_binding" && count != 1)
             || (name == "schema_migrations" && count != i64::from(crate::LATEST))
         {
             return Err(INVALID.into());
@@ -634,6 +642,28 @@ impl<'a> Rows<'a> {
         let values: Vec<Option<String>> = read(self.input)?;
         if values.len() != self.width || values.iter().flatten().any(|v| v.contains('\0')) {
             return Err(INVALID.into());
+        }
+        if self.table.0 == "legacy_binding" {
+            // Only K10's canonical bool, OID and bytea text encodings are
+            // accepted, even by offline backup-verify. Authentication of
+            // the actual binding additionally requires replaying the data.
+            if values[0].as_deref() != Some("true")
+                || values[1].as_deref().is_none_or(str::is_empty)
+                || !values[2..4].iter().all(|v| {
+                    v.as_deref()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some_and(|oid| oid != 0)
+                })
+                || !values[4..].iter().all(|v| {
+                    v.as_deref()
+                        .and_then(|s| s.strip_prefix(r"\x"))
+                        .is_some_and(|hex| {
+                            hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                })
+            {
+                return Err(INVALID.into());
+            }
         }
         if self.table.0 == "transfer_references" {
             let code = values[0].as_deref().ok_or(INVALID)?;
@@ -723,7 +753,7 @@ async fn check_ultrasound_settings(tx: &Transaction<'_>) -> Result<()> {
 
 /// A missing tail (including a zero balance) must fail verification, not
 /// appear as an apparently reconciled zero after restore.
-async fn check_controlled_stock(tx: &Transaction<'_>) -> Result<()> {
+pub(crate) async fn check_controlled_stock(tx: &Transaction<'_>) -> Result<()> {
     let corrupt: bool = tx
         .query_one(
             "SELECT EXISTS (
@@ -790,7 +820,7 @@ pub(super) async fn dump(tx: &Transaction<'_>, out: &mut dyn Write) -> Result<()
         .map_err(|_| LAYOUT)?;
     check_schema(tx).await?;
     check_ultrasound_settings(tx).await?;
-    check_controlled_stock(tx).await?;
+    crate::integrity::verify_integrity(tx).await?;
     check_imaging(tx).await?;
     write_mark(out, &HEADER)?;
     for &table in TABLES {
@@ -899,8 +929,13 @@ pub(super) async fn load(tx: &Transaction<'_>, input: &mut dyn BufRead) -> Resul
         .map_err(|_| DB)?;
     check_schema(tx).await?;
     check_ultrasound_settings(tx).await?;
-    check_controlled_stock(tx).await?;
-    check_imaging(tx).await
+    check_imaging(tx).await?;
+    // Only the authenticated K10 path may replace the source proof. Both
+    // replay and rebind are inside the fenced transaction, before COMMIT.
+    crate::integrity::rebind_restored(tx).await?;
+    crate::integrity::verify_integrity(tx).await?;
+    crate::roles::provision(tx).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -917,7 +952,7 @@ mod tests {
         for &table in TABLES {
             let count = match table.0 {
                 "schema_migrations" => i64::from(crate::LATEST),
-                "users" => 1,
+                "users" | "legacy_binding" => 1,
                 _ => 0,
             };
             write_mark(
@@ -933,6 +968,14 @@ mod tests {
                 for version in 1..=crate::LATEST {
                     writeln!(bytes, r#"["{version}"]"#).unwrap();
                 }
+            } else if table.0 == "legacy_binding" {
+                writeln!(
+                    bytes,
+                    r#"["true","v2_store_test","1","2","\\x{}","\\x{}"]"#,
+                    "ab".repeat(32),
+                    "cd".repeat(32)
+                )
+                .unwrap();
             } else if table.0 == "users" {
                 writeln!(
                     bytes,
@@ -962,6 +1005,9 @@ mod tests {
         validate(&mut archive.as_bytes()).unwrap();
         for (original, replacement) in [
             ("version:int4", "version:text"),
+            (r#"tag:bytea","count":1"#, r#"tag:bytea","count":0"#),
+            (r#"["true","v2_store_test""#, r#"["false","v2_store_test""#),
+            (r#"\\xabab"#, r#"\\xab"#),
             (r#"["1"]"#, r#"["2"]"#),
             (r#""name":"patients""#, r#""name":"unmanaged""#),
             (r#""last":8"#, r#""last":7"#),
@@ -976,6 +1022,83 @@ mod tests {
             assert_ne!(archive, bad);
             assert!(validate(&mut bad.as_bytes()).is_err(), "{original}");
         }
+    }
+
+    #[tokio::test]
+    async fn kn2_restore_rejects_a_structurally_valid_but_forged_binding() {
+        let url = std::env::var("V2_STORE_TEST_URL").unwrap();
+        let mut db = crate::connect(&url).await.unwrap();
+        db.query_one(
+            "SELECT FROM pg_database WHERE datname=current_database() AND datname='v2_store_test'",
+            &[],
+        )
+        .await
+        .unwrap();
+        db.query_one("SELECT pg_advisory_lock(20261212,4)", &[])
+            .await
+            .unwrap();
+        db.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
+            .await
+            .unwrap();
+        crate::apply(&mut db, &crate::STEPS[..29]).await.unwrap();
+        // A synthetic historical K24 event exists *before* migration 030.
+        // It must not disappear (or be replaced with today's catalog) in K10.
+        db.batch_execute(
+            "INSERT INTO v2.users(username,display_name,password_hash)
+                VALUES('kn2_gia','Người GIẢ','$argon2id$fixture');
+             INSERT INTO v2.drugs(code,name,name_key,strength,ingredient_count,ingredients_verified)
+                VALUES('FAKE','Thuốc GIẢ','thuoc gia','GIẢ',1,true);
+             INSERT INTO v2.drug_ingredients(drug_code,position,name,name_key)
+                VALUES('FAKE',1,'Chất GIẢ','chat gia');
+             INSERT INTO v2.controlled_policies(drug_code,version,group_code,reason,actor_id)
+                VALUES('FAKE',1,'restricted','Phân loại GIẢ',1);
+             INSERT INTO v2.controlled_identity_events
+                (drug_code,policy_version,observed_revision,observed_identity,reason)
+                SELECT drug_code,version,catalog_revision,identity_snapshot,'legacy_binding'
+                FROM v2.controlled_policies;",
+        )
+        .await
+        .unwrap();
+        crate::migrate(&mut db).await.unwrap();
+        let tx = db.transaction().await.unwrap();
+        let mut bytes = Vec::new();
+        dump(&tx, &mut bytes).await.unwrap();
+        let tag: String = tx
+            .query_one("SELECT encode(tag,'hex') FROM v2.legacy_binding", &[])
+            .await
+            .unwrap()
+            .get(0);
+        tx.commit().await.unwrap();
+        let archive = String::from_utf8(bytes).unwrap();
+        for altered in [
+            archive.replacen(&tag, &"0".repeat(64), 1),
+            archive.replacen("Phân loại GIẢ", "Đã thay GIẢ", 1),
+        ] {
+            assert!(archive != altered);
+            validate(&mut altered.as_bytes()).unwrap();
+            let tx = db.transaction().await.unwrap();
+            drop_schema(&tx).await.unwrap();
+            assert!(load(&tx, &mut altered.as_bytes()).await.is_err());
+            tx.rollback().await.unwrap();
+        }
+        let tx = db.transaction().await.unwrap();
+        crate::integrity::verify_integrity(&tx).await.unwrap();
+        assert!(
+            tx.query_one(
+                "SELECT FROM v2.legacy_binding WHERE encode(tag,'hex')=$1",
+                &[&tag]
+            )
+            .await
+            .is_ok()
+        );
+        drop_schema(&tx).await.unwrap();
+        load(&tx, &mut archive.as_bytes()).await.unwrap();
+        tx.query_one(
+            "SELECT FROM v2.controlled_identity_events WHERE reason='legacy_binding'
+             AND drug_code='FAKE' AND v2.controlled_issue_status(drug_code,1)='CONTROLLED_RECONFIRM'",
+            &[],
+        ).await.unwrap();
+        tx.rollback().await.unwrap();
     }
 
     #[tokio::test]

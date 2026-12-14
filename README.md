@@ -18,3 +18,4 @@
 - [K24 · Thuốc kiểm soát và sổ xuất–nhập–tồn](docs/THUOC_KIEM_SOAT_K24.md)
 - [K26 · Mẫu 03 khám sức khỏe đoàn, bản tạm](docs/MAU_03_K26.md)
 - [K27 · Quyết toán hợp đồng khám sức khỏe đoàn](docs/QUYET_TOAN_KSK_K27.md)
+- [KN2 · Phân quyền PostgreSQL, kiểm toàn vẹn và phục hồi K10](docs/KN2.md)

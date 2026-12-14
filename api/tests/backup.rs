@@ -15,6 +15,8 @@ use tokio::{net::TcpStream, task::JoinHandle};
 use tokio_postgres::{Client, Config, NoTls, config::Host};
 use tower::ServiceExt;
 
+#[path = "common/roles.rs"]
+mod roles;
 #[path = "../../store/tests/fixtures/ecg_pdf.rs"]
 mod synthetic;
 
@@ -716,8 +718,9 @@ impl Fixture {
         }
     }
 
-    // Independent digest of every persistent table (including generated columns)
-    // and the next-ID state. A session must not be revived from any backup.
+    // Independent digest of every business table (including generated columns)
+    // and the next-ID state. No old session may be revived. The KN2 source
+    // seal is intentionally rebound to the target and checked separately.
     async fn digest(&self) -> String {
         let mut hash = Sha256::new();
         for table in [
@@ -985,12 +988,13 @@ impl Drop for TestServer {
     }
 }
 
-async fn running_service_blocks_replace(cli: &Cli, archive: &Path, safety: &Path) {
+async fn running_service_blocks_replace(cli: &Cli, runtime: &str, archive: &Path, safety: &Path) {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     drop(socket);
     let mut server = TestServer(
         cli.command()
+            .env("V2_DATABASE_URL", runtime)
             .env("V2_BIND", addr.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1100,6 +1104,13 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
     };
     let mut db = Fixture::open(&cli.url).await;
     db.seed(&cli.url).await;
+    let app = roles::prepare(&cli.url).await;
+    let source_seal: Vec<u8> = db
+        .db
+        .query_one("SELECT tag FROM v2.legacy_binding", &[])
+        .await
+        .unwrap()
+        .get(0);
     let original = db.digest().await;
     let tmp = tempfile::tempdir().unwrap();
     let vault = tmp.path().join("vault");
@@ -1119,10 +1130,46 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
             .success()
     );
     assert!(archives(&vault).is_empty());
+    // Valid backup key does not let the runtime login do owner maintenance.
+    let app_cli = Cli {
+        url: app.clone(),
+        key: cli.key.clone(),
+    };
+    assert!(app_cli.run("backup", &vault, &[], false).contains("owner"));
+    // The canonical KN2 lock-key grants must be reproducible by K10.
+    // Any extra per-column grant must be rejected rather than silently lost.
+    db.db
+        .batch_execute("GRANT UPDATE(version) ON v2.schema_migrations TO v2_api_test_app")
+        .await
+        .unwrap();
+    cli.run("backup", &vault, &[], false);
+    db.db
+        .batch_execute("REVOKE UPDATE(version) ON v2.schema_migrations FROM v2_api_test_app")
+        .await
+        .unwrap();
+    assert!(archives(&vault).is_empty());
     cli.run("backup", &vault, &[], true);
     let source = only_archive(&vault);
     cli.run("backup-verify", &source, &[], true);
     db.check(&original, 1).await;
+
+    // A copied logical dataset without its proof cannot be blessed by
+    // publishing it through K10. Nor is missing state repaired by startup.
+    db.db
+        .execute("DELETE FROM v2.legacy_binding", &[])
+        .await
+        .unwrap();
+    assert!(store::open_runtime_database(&app).await.is_err());
+    cli.run("backup", &vault, &[], false);
+    assert_eq!(only_archive(&vault), source);
+    assert_eq!(
+        db.db
+            .query_one("SELECT count(*) FROM v2.legacy_binding", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
 
     // A public object alone disqualifies an otherwise empty destination.
     db.db
@@ -1139,10 +1186,55 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         .await
         .unwrap();
     empty.close().await;
+    // Decrypting a valid archive is insufficient to trust the source:
+    // wrong integrity key must roll back even after replaying the rows.
+    let wrong_integrity = key();
+    let bad = cli
+        .command()
+        .env("V2_BACKUP_KEY", &cli.key)
+        .env("V2_INTEGRITY_KEY", &wrong_integrity)
+        .arg("restore")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    for output in [&bad.stderr, &bad.stdout] {
+        let text = String::from_utf8_lossy(output);
+        assert!(
+            !text.contains(&wrong_integrity)
+                && !text.contains(&cli.key)
+                && !text.contains(&cli.url)
+        );
+    }
+    let still_empty = Fixture::open(&cli.url).await;
+    assert_eq!(store::version(&still_empty.db).await.unwrap(), 0);
+    assert!(
+        still_empty
+            .db
+            .query_one("SELECT to_regnamespace('v2') IS NULL", &[])
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    still_empty.close().await;
     cli.run("restore", &source, &[], true);
 
     let restored = Fixture::open(&cli.url).await;
     restored.check(&original, 0).await;
+    let rebound: bool = restored.db.query_one(
+        "SELECT tag<>$1 AND database_name=current_database() AND schema_oid='v2'::regnamespace::oid::bigint
+             AND database_oid=(SELECT oid::bigint FROM pg_database WHERE datname=current_database())
+           FROM v2.legacy_binding WHERE singleton",
+        &[&source_seal]).await.unwrap().get(0);
+    assert!(
+        rebound,
+        "K10 must rebind to the new schema, not blindly copy the source proof"
+    );
+    drop(
+        store::open_runtime_database(&app)
+            .await
+            .expect("K10 target starts as the app role"),
+    );
     let pdf = synthetic::blank_pdf(1, 0);
     let setting = restored
         .db
@@ -1365,7 +1457,7 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
     );
     assert!(wrong_name.contains("--replace phải đúng"));
     rejected_archives(&cli, &source, &safety);
-    running_service_blocks_replace(&cli, &source, &safety).await;
+    running_service_blocks_replace(&cli, &app, &source, &safety).await;
     busy_connections_block_replace(&cli, &source, &safety).await;
     let unusable = tmp.path().join("not-a-directory");
     fs::write(&unusable, b"synthetic").unwrap();

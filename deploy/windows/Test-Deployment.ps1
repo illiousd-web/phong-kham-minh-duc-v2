@@ -28,7 +28,7 @@ function Read-AppDirectory([bool]$Server) {
 
 function Read-LocalSchema {
     # No command in PATH and no user-supplied binary or arguments. The operator
-    # provides V2_DATABASE_URL in the maintenance environment, not on the CLI.
+    # provides V2_DATABASE_URL and V2_INTEGRITY_KEY in a protected environment.
     $dir = Read-AppDirectory $true
     $exe = Get-LocalPath (Join-Path $dir 'api.exe')
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
@@ -39,7 +39,7 @@ function Read-LocalSchema {
     $start.RedirectStandardError = $true
     $start.ArgumentList.Add('schema-version')
     foreach ($key in @($start.Environment.Keys)) {
-        if ($key -notin 'SystemRoot','WINDIR','V2_DATABASE_URL') { $null = $start.Environment.Remove($key) }
+        if ($key -notin 'SystemRoot','WINDIR','V2_DATABASE_URL','V2_INTEGRITY_KEY') { $null = $start.Environment.Remove($key) }
     }
     $process = [Diagnostics.Process]::Start($start)
     try {

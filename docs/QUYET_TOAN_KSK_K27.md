@@ -58,4 +58,4 @@ không sửa ảnh đã chốt.
   không tự migrate khi khởi động. Xem [triển khai](TRIEN_KHAI.md).
 - Chỉ dữ liệu giả trong repo/CI. Không thu thập, lưu, log, tìm kiếm hoặc
   xuất CCCD. Không deploy, không production, không SMS/Zalo.
-- **“nợ 4/5 KN2 trước dữ liệu thật”** vẫn còn; K27 không xử lý khoản này.
+- **“nợ 4/5 KN2 trước dữ liệu thật”** không thuộc K27; xem [trạng thái và điều kiện vận hành KN2](KN2.md).

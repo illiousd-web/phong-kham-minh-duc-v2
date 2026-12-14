@@ -4,6 +4,7 @@ use argon2::{
     password_hash::SaltString,
 };
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Transaction, error::SqlState};
 
@@ -390,6 +391,7 @@ pub struct Session<'a> {
     pub(crate) tx: Transaction<'a>,
     pub(crate) user: User,
     digest: Vec<u8>,
+    controlled: AtomicBool,
 }
 
 const USERS: &str = "SELECT id,username,display_name,locked,
@@ -551,10 +553,30 @@ impl<'a> Session<'a> {
             tx,
             user: actor,
             digest,
+            controlled: AtomicBool::new(false),
         })
     }
 
+    // Called under the K8 catalog lock. Only sales touching controlled
+    // drugs pay for the check; multiple lots share one transaction.
+    pub(crate) async fn guard_controlled(&self) -> Result<()> {
+        if !self.controlled.load(Ordering::Relaxed) {
+            crate::integrity::verify_integrity(&self.tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            self.controlled.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     pub async fn commit(self) -> Result<()> {
+        // Includes uncommitted ledger, audit and request receipt writes.
+        // Dropping the transaction on any error rolls back the entire unit.
+        if self.controlled.into_inner() {
+            crate::integrity::verify_integrity(&self.tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        }
         self.tx.commit().await?;
         Ok(())
     }

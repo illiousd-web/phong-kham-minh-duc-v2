@@ -39,6 +39,10 @@ enum Event {
     SchemaHistory = 1217,
     SchemaForm03 = 1218,
     SchemaGroupSettlement = 1219,
+    SchemaKn2 = 1220,
+    Integrity = 1221,
+    RuntimeRole = 1222,
+    IntegrityRecovered = 1002,
 }
 
 impl Event {
@@ -50,6 +54,9 @@ impl Event {
             StartupError::Older(_) => Self::SchemaOlder,
             StartupError::Newer(_) => Self::SchemaNewer,
             StartupError::Busy => Self::SchemaBusy,
+            StartupError::Kn2Layout => Self::SchemaKn2,
+            StartupError::Integrity => Self::Integrity,
+            StartupError::RuntimeRole => Self::RuntimeRole,
             StartupError::K27Layout => Self::SchemaGroupSettlement,
             StartupError::K26Layout => Self::SchemaForm03,
             StartupError::K24Layout => Self::SchemaLayout,
@@ -69,17 +76,23 @@ impl Event {
             Self::TlsName => "Invalid or missing V2_TLS_NAME",
             Self::Database => "Check V2_DATABASE_URL and local PostgreSQL",
             Self::Schema => {
-                "Schema incompatible or unreadable; expected migration 029. Check PostgreSQL and schema access"
+                "Schema incompatible or unreadable; expected migration 030. Check PostgreSQL and schema access"
             }
             Self::SchemaOlder => {
-                "Schema is older than required migration 029; stop service, back up, run api.exe migrate, then restart"
+                "Schema is older than required migration 030; stop service, back up, run api.exe migrate, then restart"
             }
             Self::SchemaNewer => {
-                "Schema is newer than supported migration 029; use a compatible server package"
+                "Schema is newer than supported migration 030; use a compatible server package"
             }
             Self::SchemaBusy => {
                 "Schema maintenance is in progress; wait for it to finish, then restart"
             }
+            Self::SchemaKn2 => "Migration 030 is recorded but KN2 structures do not match",
+            Self::Integrity => {
+                "KN2 integrity check failed; writes blocked. Check key configuration and K10"
+            }
+            Self::RuntimeRole => "Use the dedicated non-owner PostgreSQL application role",
+            Self::IntegrityRecovered => "KN2 integrity verified; operations unblocked",
             Self::SchemaGroupSettlement => {
                 "Migration 029 is recorded but K27 structures do not match; stop, back up and verify the group settlement schema before restarting"
             }
@@ -90,7 +103,7 @@ impl Event {
                 "Migration 027 is recorded but K24 structures do not match; back up, migrate the old 027 draft or recover a verified schema, then restart"
             }
             Self::SchemaHistory => {
-                "Migration history is invalid; expected migration 029. Back up and verify migration history before restarting"
+                "Migration history is invalid; expected migration 030. Back up and verify migration history before restarting"
             }
             Self::Tls => "TLS validation failed; check V2_TLS_DIR and V2_TLS_NAME",
             Self::Listen => "HTTPS listener failed; check V2_BIND",
@@ -134,6 +147,8 @@ struct Settings {
     url: String,
     bind: SocketAddr,
     name: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    integrity_key: store::integrity::Key,
 }
 
 fn parse(text: &str, tls: &Path) -> Result<Settings, Event> {
@@ -145,7 +160,7 @@ fn parse(text: &str, tls: &Path) -> Result<Settings, Event> {
         let (key, value) = line.split_once('=').ok_or(Event::Config)?;
         if !matches!(
             key,
-            "V2_DATABASE_URL" | "V2_BIND" | "V2_TLS_DIR" | "V2_TLS_NAME"
+            "V2_DATABASE_URL" | "V2_BIND" | "V2_TLS_DIR" | "V2_TLS_NAME" | "V2_INTEGRITY_KEY"
         ) || fields.insert(key, value).is_some()
             || value.contains('\0')
         {
@@ -171,13 +186,20 @@ fn parse(text: &str, tls: &Path) -> Result<Settings, Event> {
         return Err(Event::TlsDir);
     }
     let name = get("V2_TLS_NAME", Event::TlsName)?.to_owned();
-    Ok(Settings { url, bind, name })
+    let integrity_key = store::integrity::Key::parse(get("V2_INTEGRITY_KEY", Event::Integrity)?)
+        .map_err(|_| Event::Integrity)?;
+    Ok(Settings {
+        url,
+        bind,
+        name,
+        integrity_key,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const SAMPLE: &str = "V2_DATABASE_URL=host=127.0.0.1 password=synthetic-value dbname=minhduc_v2\nV2_BIND=127.0.0.1:8443\nV2_TLS_DIR=C:\\demo\\tls\nV2_TLS_NAME=clinic.internal";
+    const SAMPLE: &str = "V2_DATABASE_URL=host=127.0.0.1 password=synthetic-value dbname=minhduc_v2\nV2_BIND=127.0.0.1:8443\nV2_TLS_DIR=C:\\demo\\tls\nV2_TLS_NAME=clinic.internal\nV2_INTEGRITY_KEY=0101010101010101010101010101010101010101010101010101010101010101";
 
     #[test]
     fn only_fixed_config_fields_and_explicit_https() {
@@ -229,6 +251,10 @@ mod tests {
             Event::SchemaHistory,
             Event::SchemaForm03,
             Event::SchemaGroupSettlement,
+            Event::SchemaKn2,
+            Event::Integrity,
+            Event::RuntimeRole,
+            Event::IntegrityRecovered,
             Event::Tls,
             Event::Listen,
             Event::Lease,

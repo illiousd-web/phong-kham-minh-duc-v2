@@ -57,11 +57,10 @@ impl Session<'_> {
             return Err(Error::Field("items"));
         }
         // Concurrent checkouts take the shared lock until their payment commits.
+        self.price_fence(super::super::DRUG_PRICE_FENCE, true)
+            .await?;
         self.tx
-            .batch_execute(
-                "LOCK TABLE v2.drug_price_books IN SHARE ROW EXCLUSIVE MODE;
-                               LOCK TABLE v2.drugs IN SHARE MODE",
-            )
+            .batch_execute("LOCK TABLE v2.drugs IN SHARE MODE")
             .await?;
         let current: i64 = self
             .tx
@@ -138,8 +137,7 @@ impl Session<'_> {
         if items.is_empty() {
             return Err(Error::Field("items"));
         }
-        self.tx
-            .batch_execute("LOCK TABLE v2.drug_price_books IN SHARE MODE")
+        self.price_fence(super::super::DRUG_PRICE_FENCE, false)
             .await?;
         // Lock the patient against concurrent renames while snapshotting the
         // identity. The visit lock serializes sales and exam corrections.

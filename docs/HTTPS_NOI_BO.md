@@ -77,7 +77,7 @@ Cài cho đúng người dùng WinUI. Chỉ khi cần cho mọi tài khoản, qu
 
 V2_DATABASE_URL chỉ được trỏ tới PostgreSQL cục bộ. Dùng `localhost` (ghim 127.0.0.1 khi không có hostaddr), IP thuộc 127.0.0.0/8, ::1 hoặc một đường dẫn Unix socket tuyệt đối trên Unix. Không kết hợp socket với hostaddr. Máy chủ kiểm toàn bộ host và hostaddr, gồm danh sách nhiều đích và tham số URL. Một đích từ xa làm hỏng cả cấu hình, kể cả khi yêu cầu SSL. Không đặt sslmode. Bảo vệ quyền thư mục socket và xác thực PostgreSQL. Không đưa chuỗi kết nối vào log.
 
-Đặt V2_DATABASE_URL an toàn, chạy migrate theo [hướng dẫn môi trường](MOI_TRUONG_CODEX.md). Cấu hình DNS nội bộ để tên máy phân giải tới IP LAN. Giới hạn tường lửa Windows cho cổng đã chọn trên mạng riêng và đúng các máy trạm.
+Đặt `V2_DATABASE_URL` cho vai app và `V2_INTEGRITY_KEY` an toàn. Chạy migrate riêng bằng `V2_OWNER_DATABASE_URL` theo [quy trình KN2](KN2.md). Cấu hình DNS nội bộ để tên máy phân giải tới IP LAN. Giới hạn tường lửa Windows cho cổng đã chọn trên mạng riêng và đúng các máy trạm.
 
 ```powershell
 $env:V2_BIND = '192.168.1.10:8443'

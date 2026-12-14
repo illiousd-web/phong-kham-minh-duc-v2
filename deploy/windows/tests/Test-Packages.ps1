@@ -86,11 +86,12 @@ $serviceFiles = @(Get-ChildItem -LiteralPath (Join-Path $repo 'api/src/service')
 $serviceCode = ($serviceFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
 $scmCode = Get-Content -LiteralPath (Join-Path $repo 'api/src/service/scm.rs') -Raw
 $schemaCode = Get-Content -LiteralPath (Join-Path $repo 'store/src/schema.rs') -Raw
-$gateAt = $scmCode.IndexOf('store::open_ready_database(', [StringComparison]::Ordinal)
+$gateAt = $scmCode.IndexOf('store::open_runtime_database(', [StringComparison]::Ordinal)
 $bindAt = $scmCode.IndexOf('TcpListener::bind(', [StringComparison]::Ordinal)
 Assert-Check ($gateAt -ge 0 -and $bindAt -gt $gateAt -and
     $schemaCode -match 'expected\(version\(' -and $schemaCode -match 'k24::compatible\(' -and
     $schemaCode -match 'schema/k26\.sql' -and $schemaCode -match 'schema/k27\.sql' -and
+    $schemaCode -match 'schema/kn2\.sql' -and $schemaCode -match 'verify_integrity\(' -and
     $schemaCode -match 'pg_try_advisory_lock_shared\(' -and
     $serviceCode -notmatch 'store::migrate|Command::Migrate|--[Mm]igrate|"migrate"' -and
     $schemaCode -notmatch '(?:crate::|super::|store::)?\bmigrate\s*\(') 'service verifies schema before binding without automatic migration'

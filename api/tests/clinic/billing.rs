@@ -708,3 +708,33 @@ mod transfer;
 
 #[path = "settlement.rs"]
 mod settlement;
+
+#[tokio::test]
+async fn kn2_price_fence_serializes_app_publishers_without_update_grants() {
+    let a = App::start().await;
+    let first = a.actor("manager").await;
+    let second = a.actor("manager").await;
+    let book = json!({"version":0,"items":[{"code":"KHAM","name":"Khám bệnh","price":123}]});
+    let first_key = random();
+    let second_key = random();
+    let (left, right) = tokio::join!(
+        call(
+            &a.router,
+            &first,
+            "POST",
+            "billing/prices",
+            &first_key,
+            book.clone()
+        ),
+        call(
+            &a.router,
+            &second,
+            "POST",
+            "billing/prices",
+            &second_key,
+            book
+        ),
+    );
+    assert_eq!(winner(left, right, "STALE_VERSION")["version"], 1);
+    a.check("SELECT count(*)=1 FROM v2.price_books").await;
+}

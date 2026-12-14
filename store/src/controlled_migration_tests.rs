@@ -215,4 +215,30 @@ async fn k24_pre_review_027_upgrade_is_atomic_freezes_snapshot_and_requires_reco
     )
     .await
     .unwrap();
+    // 030 authenticates the immutable pre-review legacy events, not just
+    // their count. Later edits to their snapshots must invalidate the tag.
+    apply(&mut db, STEPS).await.unwrap();
+    let tx = db.transaction().await.unwrap();
+    tx.batch_execute("SET LOCAL TIME ZONE 'Pacific/Honolulu'")
+        .await
+        .unwrap();
+    integrity::verify_integrity(&tx).await.unwrap();
+    let original = std::env::var("V2_INTEGRITY_KEY").unwrap();
+    let mut wrong = hex::decode(original).unwrap();
+    wrong[0] ^= 1;
+    let wrong = integrity::Key::parse(&hex::encode(wrong)).unwrap();
+    assert!(integrity::verify_with_key(&tx, &wrong).await.is_err());
+    tx.batch_execute(
+        "ALTER TABLE v2.controlled_identity_events DISABLE TRIGGER keep_controlled_identity_events;
+         UPDATE v2.controlled_identity_events SET occurred_at=occurred_at + interval '1 second'
+         WHERE reason='legacy_binding';
+         ALTER TABLE v2.controlled_identity_events ENABLE TRIGGER keep_controlled_identity_events",
+    )
+    .await
+    .unwrap();
+    assert!(integrity::verify_integrity(&tx).await.is_err());
+    tx.rollback().await.unwrap();
+    integrity::verify_integrity(&db.transaction().await.unwrap())
+        .await
+        .unwrap();
 }

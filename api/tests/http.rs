@@ -1,3 +1,8 @@
+#[path = "common/integrity.rs"]
+mod integrity;
+#[path = "common/roles.rs"]
+mod roles;
+
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use tokio::{
@@ -134,6 +139,7 @@ impl Drop for Server {
 fn server_command(url: &str, addr: SocketAddr) -> std::process::Command {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_api"));
     cmd.env("V2_DATABASE_URL", url)
+        .env("V2_OWNER_DATABASE_URL", url)
         .env_remove("V2_TLS_DIR")
         .env_remove("V2_TLS_NAME")
         .env("V2_BIND", addr.to_string());
@@ -180,14 +186,14 @@ async fn verify_startup(url: &str) {
 
     assert!(
         std::process::Command::new(env!("CARGO_BIN_EXE_api"))
-            .env("V2_DATABASE_URL", url)
+            .env("V2_OWNER_DATABASE_URL", url)
             .arg("migrate")
             .status()
             .unwrap()
             .success()
     );
     assert_eq!(store::version(&c).await.unwrap(), store::LATEST);
-    verify_binary_health(cmd, addr).await;
+    drop(verify_binary_health(server_command(&roles::prepare(url).await, addr), addr).await);
 }
 
 async fn verify_binary_health(mut cmd: std::process::Command, addr: SocketAddr) -> Server {
@@ -288,10 +294,7 @@ async fn reject_before_listen(url: &str, cause: &str, health_code: &str) {
         .read_to_string(&mut error)
         .unwrap();
     assert!(!error.contains(url));
-    assert!(
-        error.contains(cause) && error.contains("migrate"),
-        "{error}"
-    );
+    assert!(error.contains(cause), "{error}");
     assert_eq!(
         TcpStream::connect(addr).await.unwrap_err().kind(),
         std::io::ErrorKind::ConnectionRefused
@@ -365,14 +368,14 @@ async fn k24_binary_refuses_pre_027_partial_and_numbered_draft_until_explicit_mi
     // broken structure even though the test manually fabricates 028/029.
     db.batch_execute(
         "CREATE TABLE v2.ksk_contract_settlements (contract_id bigint);
-                      INSERT INTO v2.schema_migrations VALUES(28),(29)",
+                      INSERT INTO v2.schema_migrations VALUES(28),(29),(30)",
     )
     .await
     .unwrap();
     reject_before_listen(&url, "cấu trúc K24", "K24_SCHEMA_INCOMPATIBLE").await;
     db.batch_execute(
         "DROP TABLE v2.ksk_contract_settlements;
-                      DELETE FROM v2.schema_migrations WHERE version IN (28,29)",
+                      DELETE FROM v2.schema_migrations WHERE version IN (28,29,30)",
     )
     .await
     .unwrap();
@@ -386,7 +389,7 @@ async fn k24_binary_refuses_pre_027_partial_and_numbered_draft_until_explicit_mi
     // Starting must not repair the draft. Only the explicit CLI can do so.
     assert!(
         std::process::Command::new(env!("CARGO_BIN_EXE_api"))
-            .env("V2_DATABASE_URL", &url)
+            .env("V2_OWNER_DATABASE_URL", &url)
             .arg("migrate")
             .status()
             .unwrap()
@@ -402,7 +405,8 @@ async fn k24_binary_refuses_pre_027_partial_and_numbered_draft_until_explicit_mi
     let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = reserved.local_addr().unwrap();
     drop(reserved);
-    let running = verify_binary_health(server_command(&url, addr), addr).await;
+    let running =
+        verify_binary_health(server_command(&roles::prepare(&url).await, addr), addr).await;
     // The lease must still be held after validation, while traffic is served.
     db.query_one(
         "SELECT WHERE NOT pg_try_advisory_xact_lock(20261212,2)",
@@ -485,14 +489,14 @@ async fn k26_binary_requires_real_028_preserves_k25_prints_and_restarts() {
     // broken structure even though the test manually fabricates 028/029.
     db.batch_execute(
         "CREATE TABLE v2.ksk_contract_settlements (contract_id bigint);
-                      INSERT INTO v2.schema_migrations VALUES(28),(29)",
+                      INSERT INTO v2.schema_migrations VALUES(28),(29),(30)",
     )
     .await
     .unwrap();
     reject_before_listen(&url, "cấu trúc K26", "K26_SCHEMA_INCOMPATIBLE").await;
     db.batch_execute(
         "DROP TABLE v2.ksk_contract_settlements;
-                      DELETE FROM v2.schema_migrations WHERE version IN (28,29)",
+                      DELETE FROM v2.schema_migrations WHERE version IN (28,29,30)",
     )
     .await
     .unwrap();
@@ -512,7 +516,8 @@ async fn k26_binary_requires_real_028_preserves_k25_prints_and_restarts() {
             before
         );
         drop(reserved);
-        let running = verify_binary_health(server_command(&url, addr), addr).await;
+        let running =
+            verify_binary_health(server_command(&roles::prepare(&url).await, addr), addr).await;
         drop(running);
     }
 
@@ -592,11 +597,11 @@ async fn k27_binary_requires_real_029_and_preserves_k25_on_upgrade_and_restart()
           JOIN v2.request_receipts r ON r.operation=e.action";
     let before: Value = db.query_one(lookup, &[]).await.unwrap().get(0);
     reject_before_listen(&url, "phiên bản 28", "DATABASE_OLDER").await;
-    db.batch_execute("INSERT INTO v2.schema_migrations VALUES(29)")
+    db.batch_execute("INSERT INTO v2.schema_migrations VALUES(29),(30)")
         .await
         .unwrap();
     reject_before_listen(&url, "cấu trúc K27", "K27_SCHEMA_INCOMPATIBLE").await;
-    db.batch_execute("DELETE FROM v2.schema_migrations WHERE version=29")
+    db.batch_execute("DELETE FROM v2.schema_migrations WHERE version IN (29,30)")
         .await
         .unwrap();
 
@@ -621,7 +626,7 @@ async fn k27_binary_requires_real_029_and_preserves_k25_on_upgrade_and_restart()
         .await
         .unwrap();
         drop(reserved);
-        drop(verify_binary_health(server_command(&url, addr), addr).await);
+        drop(verify_binary_health(server_command(&roles::prepare(&url).await, addr), addr).await);
     }
     db.batch_execute(
         "ALTER TABLE v2.ksk_contract_settlements DISABLE TRIGGER keep_ksk_contract_settlements",
@@ -641,5 +646,187 @@ async fn k27_binary_requires_real_029_and_preserves_k25_on_upgrade_and_restart()
                        ADD CONSTRAINT ksk_contract_settlements_snapshot_check CHECK (true)")
         .await.unwrap();
     reject_before_listen(&url, "cấu trúc K27", "K27_SCHEMA_INCOMPATIBLE").await;
+    db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
+}
+
+#[tokio::test]
+async fn kn2_binary_requires_real_030_valid_binding_right_key_and_non_owner() {
+    let (url, mut db) = startup_database().await;
+    db.batch_execute(concat!(
+        include_str!("../../store/migrations/001.sql"),
+        "INSERT INTO v2.schema_migrations VALUES(1);
+         ALTER TABLE v2.schema_migrations ADD CONSTRAINT fixture_through_029 CHECK(version<=29);"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        store::migrate(&mut db).await,
+        Err(store::MigrationError::Database)
+    );
+    assert_eq!(store::version(&db).await.unwrap(), 29);
+    let seed = "INSERT INTO v2.users(username,display_name,password_hash)
+                VALUES ('kn2_fake','Người GIẢ','$argon2id$fixture')
+                RETURNING to_jsonb(users)";
+    let before: Value = db.query_one(seed, &[]).await.unwrap().get(0);
+    db.batch_execute("ALTER TABLE v2.schema_migrations DROP CONSTRAINT fixture_through_029")
+        .await
+        .unwrap();
+    reject_before_listen(&url, "phiên bản 29", "DATABASE_OLDER").await;
+    db.batch_execute("INSERT INTO v2.schema_migrations VALUES(30)")
+        .await
+        .unwrap();
+    reject_before_listen(&url, "cấu trúc KN2", "KN2_SCHEMA_INCOMPATIBLE").await;
+    db.batch_execute("DELETE FROM v2.schema_migrations WHERE version=30")
+        .await
+        .unwrap();
+    store::migrate(&mut db).await.unwrap();
+    store::migrate(&mut db).await.unwrap();
+    assert_eq!(
+        db.query_one(
+            "SELECT to_jsonb(u) FROM v2.users u WHERE username='kn2_fake'",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, Value>(0),
+        before
+    );
+    let app_url = roles::prepare(&url).await;
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = reserved.local_addr().unwrap();
+    // A port held by the test distinguishes rejection before listener bind.
+    let mut wrong = server_command(&app_url, addr);
+    let bad = "0202020202020202020202020202020202020202020202020202020202020202";
+    let result = wrong.env("V2_INTEGRITY_KEY", bad).output().unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("Không xác minh được toàn vẹn KN2"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(bad) && !stderr.contains(&url));
+    let wrong_cli = wrong.arg("verify-integrity").output().unwrap();
+    assert!(!wrong_cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong_cli.stderr).contains("Không xác minh được toàn vẹn KN2")
+    );
+    let owner = server_command(&url, addr).output().unwrap();
+    assert!(!owner.status.success());
+    assert!(String::from_utf8_lossy(&owner.stderr).contains("không đạt phân quyền KN2"));
+    drop(reserved);
+    drop(verify_binary_health(server_command(&app_url, addr), addr).await);
+    db.batch_execute("DELETE FROM v2.legacy_binding")
+        .await
+        .unwrap();
+    reject_before_listen(&url, "Không xác minh được toàn vẹn", "KN2_INTEGRITY_FAILED").await;
+    // Explicit migrate must not recreate a binding on an already-versioned DB.
+    store::migrate(&mut db).await.unwrap();
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM v2.legacy_binding", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
+}
+
+#[tokio::test]
+async fn kn2_periodic_real_binding_failure_and_recovery_gate_writes() {
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, StatusCode},
+        routing::post,
+    };
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tower::ServiceExt;
+
+    let (url, mut db) = startup_database().await;
+    store::migrate(&mut db).await.unwrap();
+    let app_url = roles::prepare(&url).await;
+    // A valid-length proof computed with the wrong key is not a missing row.
+    // Inject a mismatching authentication tag as the maintenance owner.
+    let tag: Vec<u8> = db
+        .query_one("SELECT tag FROM v2.legacy_binding", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let bad = integrity::wrong_tag(&db).await;
+
+    let handled = Arc::new(AtomicUsize::new(0));
+    let counted = handled.clone();
+    let (router, gate) = api::IntegrityGate::protect(
+        Router::new().route(
+            "/write",
+            post(move || {
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        ),
+        None,
+    );
+    let write = || {
+        router
+            .clone()
+            .oneshot(Request::post("/write").body(Body::empty()).unwrap())
+    };
+    let (changed, mut states) = tokio::sync::mpsc::unbounded_channel();
+    let monitor = tokio::spawn(async move {
+        gate.monitor(&app_url, |healthy| changed.send(healthy).unwrap())
+            .await;
+    });
+    tokio::task::yield_now().await;
+    db.execute("UPDATE v2.legacy_binding SET tag=$1", &[&bad])
+        .await
+        .unwrap();
+    assert_eq!(write().await.unwrap().status(), StatusCode::NO_CONTENT);
+
+    // Step the real monitor's clock; resume elapsed time during TCP queries
+    // so Tokio doesn't auto-advance the verifier's I/O timeout in the test.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    tokio::time::resume();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(12), states.recv())
+            .await
+            .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        write().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+
+    db.execute("UPDATE v2.legacy_binding SET tag=$1", &[&tag])
+        .await
+        .unwrap();
+    assert_eq!(
+        write().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    tokio::time::resume();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(12), states.recv())
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(write().await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(handled.load(Ordering::SeqCst), 2);
+    monitor.abort();
+    let _ = monitor.await;
     db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
 }

@@ -201,7 +201,8 @@ async fn serve(
 ) -> Result<()> {
     // Same fail-closed gate as the console; no listener or readiness signal
     // is published while the schema is missing, stale or under migration.
-    let db = store::open_ready_database(&settings.url)
+    store::integrity::configure_runtime(settings.integrity_key).map_err(|_| Event::Integrity)?;
+    let db = store::open_runtime_database(&settings.url)
         .await
         .map_err(Event::for_schema)?;
 
@@ -209,10 +210,22 @@ async fn serve(
     let listener = TcpListener::bind(settings.bind).map_err(|_| Event::Listen)?;
     listener.set_nonblocking(true).map_err(|_| Event::Listen)?;
     let handle = axum_server::Handle::new();
+    let router = api::https_router(settings.url.clone(), tls.expires);
+    let (router, integrity) = api::IntegrityGate::protect(router, Some(tls.expires));
+    let monitor = integrity.monitor(&settings.url, |healthy| {
+        let _ = log(
+            logs,
+            if healthy {
+                Event::IntegrityRecovered
+            } else {
+                Event::Integrity
+            },
+        );
+    });
     let server = axum_server::from_tcp_rustls(listener, tls.config)
         .map_err(|_| Event::Listen)?
         .handle(handle.clone())
-        .serve(api::https_router(settings.url, tls.expires).into_make_service());
+        .serve(router.into_make_service());
     tokio::pin!(server);
     log(logs, Event::Running).map_err(|_| Event::Log)?;
     report(status, ServiceState::Running, None)?;
@@ -233,6 +246,7 @@ async fn serve(
     tokio::select! {
         _ = &mut server => Err(Event::Listen),
         failure = heartbeat => Err(failure),
+        _ = monitor => Err(Event::Integrity),
         _ = stopped => {
             report(status, ServiceState::StopPending, None)?;
             handle.graceful_shutdown(Some(Duration::from_secs(10)));

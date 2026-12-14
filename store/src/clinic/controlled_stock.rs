@@ -168,6 +168,7 @@ impl Session<'_> {
         if p.catalog_revision != revision {
             return Err(Error::StockStale);
         }
+        self.guard_controlled().await?;
         let current = self
             .tx
             .query_one(
