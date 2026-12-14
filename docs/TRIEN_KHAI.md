@@ -134,9 +134,13 @@ từ nguồn phát hành đáng tin, không tắt kiểm tra TLS hoặc chính s
    Dành riêng cụm cho phiên cài đặt; không chạy đồng thời DDL hay ứng dụng
    khác. Trước khi tạo DB/vai, cấp quyền hoặc phục hồi mật khẩu, bộ cài
    kiểm riêng catalog của `postgres` và `template1` bằng kết nối chỉ đọc.
-   Hai DB này phải kết nối được, không có đối tượng người dùng (kể cả
-   trong schema `public`); `template0` phải giữ nguyên trạng thái cấm
-   kết nối của `initdb`. Không kiểm được hoặc gặp đối tượng lạ thì dừng,
+   Hai DB này phải kết nối được và không có đối tượng người dùng, kể cả
+   đối tượng đặt trong `pg_catalog`. Bộ cài từ chối OID từ 16384 trong các
+   catalog collation, toán tử/họ/lớp toán tử và ánh xạ truy cập, phép ép
+   kiểu, chuyển mã, tìm kiếm văn bản, thống kê mở rộng, policy, trigger
+   và rule. Riêng `pg_ts_config_map` không có OID riêng nên kiểm OID của
+   cấu hình và từ điển được tham chiếu. `template0` phải giữ nguyên trạng
+   thái cấm kết nối của `initdb`. Không kiểm được hoặc gặp đối tượng lạ thì dừng,
    không xóa chúng để cài tiếp. Xác minh lại cụm hoặc dùng cụm UAT mới.
    Quy tắc trống này không áp vào dữ liệu thử đã có trong `minhduc_uat`.
    Cài mới: dùng mật khẩu bootstrap của cụm mới; chuẩn bị riêng mật khẩu

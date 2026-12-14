@@ -126,6 +126,26 @@ BEGIN
         OR EXISTS (SELECT FROM pg_class WHERE oid >= 16384 OR relnamespace='public'::regnamespace)
         OR EXISTS (SELECT FROM pg_proc WHERE oid >= 16384)
         OR EXISTS (SELECT FROM pg_type WHERE oid >= 16384)
+        -- Catalog objects need not have a public-schema dependency or a relation.
+        OR EXISTS (SELECT FROM pg_collation WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_operator WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_opclass WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_opfamily WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_amop WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_amproc WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_cast WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_conversion WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_ts_config WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_ts_dict WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_ts_parser WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_ts_template WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_statistic_ext WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_policy WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_trigger WHERE oid >= 16384)
+        OR EXISTS (SELECT FROM pg_rewrite WHERE oid >= 16384)
+        -- Configuration mappings have no row OID; check their owning config
+        -- and referenced dictionary for user allocations instead.
+        OR EXISTS (SELECT FROM pg_ts_config_map WHERE mapcfg >= 16384 OR mapdict >= 16384)
         -- Includes standalone functions, types, operators and other public objects.
         OR EXISTS (SELECT FROM pg_depend WHERE refclassid='pg_namespace'::regclass AND refobjid='public'::regnamespace)
         OR EXISTS (SELECT FROM pg_event_trigger)

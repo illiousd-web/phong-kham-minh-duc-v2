@@ -137,7 +137,49 @@ END $verify$;
             Assert-Uat $true "preserves row in $db and creates neither UAT role nor database"
         } finally { Invoke-UatPostgres $psql $db $dba 'DROP TABLE public.ke1_default_fixture;' }
     }
+    # A pg_catalog collation has no relation or dependency on public.
+    # Verify the original marked object survives, not just the failure status.
+    foreach ($db in 'postgres','template1') {
+        Invoke-UatPostgres $psql $db $dba @'
+CREATE COLLATION pg_catalog.ke1_no6_fixture FROM pg_catalog."C";
+COMMENT ON COLLATION pg_catalog.ke1_no6_fixture IS 'SYNTHETIC-ONLY';
+'@
+        try {
+            $rejected = $false
+            try { Initialize-UatDatabase $PgBin $cluster $dba $owner $app } catch { $rejected = $true }
+            Assert-Uat $rejected "refuses pg_catalog collation in $db"
+            Invoke-UatPostgres $psql $db $dba $noUat
+            Invoke-UatPostgres $psql $db $dba @'
+DO $verify$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_collation WHERE oid >= 16384
+        AND collnamespace='pg_catalog'::regnamespace AND collname='ke1_no6_fixture'
+        AND obj_description(oid,'pg_collation')='SYNTHETIC-ONLY')
+    THEN RAISE EXCEPTION 'Changed synthetic collation'; END IF;
+END $verify$;
+'@
+            Assert-Uat $true "preserves collation in $db and creates neither UAT role nor database"
+        } finally { Invoke-UatPostgres $psql $db $dba 'DROP COLLATION pg_catalog.ke1_no6_fixture;' }
+    }
+
+    # Some rows require a parent object already rejected by the gate.
+    # Check their independent predicates without editing the system catalogs.
+    $preflight = (Get-Command Initialize-UatDatabase).Definition
+    foreach ($catalog in 'pg_amop','pg_amproc','pg_statistic_ext','pg_policy','pg_trigger','pg_rewrite') {
+        Assert-Uat ($preflight -match "OR\s+EXISTS\s*\(SELECT\s+FROM\s+$catalog\s+WHERE\s+oid\s*>=\s*16384\s*\)") "preflight checks $catalog by OID"
+    }
+    Assert-Uat ($preflight -match 'FROM\s+pg_ts_config_map\s+WHERE\s+mapcfg\s*>=\s*16384\s+OR\s+mapdict\s*>=\s*16384') 'preflight checks both text-search mapping OIDs'
+
     $objects = @(
+        @{ Kind='operator'; Create='CREATE OPERATOR pg_catalog.=== (FUNCTION=int4eq, LEFTARG=int4, RIGHTARG=int4);'; Remove='DROP OPERATOR pg_catalog.=== (int4,int4);' },
+        @{ Kind='operator family'; Create='CREATE OPERATOR FAMILY pg_catalog.ke1_foreign USING btree;'; Remove='DROP OPERATOR FAMILY pg_catalog.ke1_foreign USING btree;' },
+        @{ Kind='operator class, amop, amproc'; Create='CREATE OPERATOR CLASS pg_catalog.ke1_foreign FOR TYPE int4 USING btree AS OPERATOR 1 <, FUNCTION 1 btint4cmp(int4,int4);'; Remove='DROP OPERATOR FAMILY pg_catalog.ke1_foreign USING btree CASCADE;' },
+        @{ Kind='cast'; Create='CREATE CAST (boolean AS date) WITH INOUT;'; Remove='DROP CAST (boolean AS date);' },
+        @{ Kind='conversion'; Create="CREATE CONVERSION pg_catalog.ke1_foreign FOR 'UTF8' TO 'LATIN1' FROM pg_catalog.utf8_to_iso8859_1;"; Remove='DROP CONVERSION pg_catalog.ke1_foreign;' },
+        @{ Kind='text search config and mapping'; Create='CREATE TEXT SEARCH CONFIGURATION pg_catalog.ke1_foreign (COPY=pg_catalog.simple);'; Remove='DROP TEXT SEARCH CONFIGURATION pg_catalog.ke1_foreign;' },
+        @{ Kind='text search dictionary'; Create='CREATE TEXT SEARCH DICTIONARY pg_catalog.ke1_foreign (TEMPLATE=pg_catalog.simple);'; Remove='DROP TEXT SEARCH DICTIONARY pg_catalog.ke1_foreign;' },
+        @{ Kind='text search parser'; Create='CREATE TEXT SEARCH PARSER pg_catalog.ke1_foreign (START=prsd_start, GETTOKEN=prsd_nexttoken, END=prsd_end, LEXTYPES=prsd_lextype);'; Remove='DROP TEXT SEARCH PARSER pg_catalog.ke1_foreign;' },
+        @{ Kind='text search template'; Create='CREATE TEXT SEARCH TEMPLATE pg_catalog.ke1_foreign (LEXIZE=dsimple_lexize);'; Remove='DROP TEXT SEARCH TEMPLATE pg_catalog.ke1_foreign;' },
         @{ Kind='empty custom schema'; Create='CREATE SCHEMA ke1_foreign;'; Remove='DROP SCHEMA ke1_foreign;' },
         @{ Kind='function'; Create="CREATE FUNCTION public.ke1_foreign() RETURNS int LANGUAGE sql AS 'SELECT 1';"; Remove='DROP FUNCTION public.ke1_foreign();' },
         @{ Kind='type'; Create="CREATE TYPE public.ke1_foreign AS ENUM ('SYNTHETIC');"; Remove='DROP TYPE public.ke1_foreign;' },
