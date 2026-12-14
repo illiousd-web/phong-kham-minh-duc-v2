@@ -6,10 +6,17 @@ pub mod auth;
 pub mod backup;
 pub mod clinic;
 #[cfg(test)]
+mod controlled_migration_tests;
+#[cfg(test)]
 mod group_exam_migration_tests;
 mod local;
 pub mod practitioner;
+mod schema;
 pub mod transfer;
+pub use schema::{StartupError, check_readiness, open_ready_database};
+
+// Manual migrate() and the lifetime server lease must use the same key.
+const MIGRATION_LOCK: (i32, i32) = (20261212, 2);
 
 const STEPS: &[&str] = &[
     include_str!("../migrations/001.sql"),
@@ -53,6 +60,7 @@ const STEPS: &[&str] = &[
         include_str!("../migrations/026_k25_money.sql"),
         include_str!("../migrations/026_k25_print.sql"),
     ),
+    include_str!("../migrations/027.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {
@@ -133,6 +141,49 @@ pub async fn migrate(c: &mut Client) -> Result<(), MigrationError> {
     apply(c, STEPS).await
 }
 
+// Only the unreleased, pre-review K24 draft can have the old v27 layout.
+// Keep this in the explicit migration command, never in version()/startup.
+const K24_BINDING: &str = "-- K24_IDENTITY_BINDING";
+async fn upgrade_draft_027(
+    tx: &tokio_postgres::Transaction<'_>,
+    sql: &str,
+) -> Result<(), MigrationError> {
+    let layout = tx
+        .query_one(
+            "SELECT to_regclass('v2.controlled_identity_events') IS NOT NULL,
+                    to_regclass('v2.controlled_ledger') IS NOT NULL,
+                    ARRAY(SELECT attname::text FROM pg_catalog.pg_attribute
+                          WHERE attrelid=to_regclass('v2.controlled_policies')
+                            AND attnum>0 AND NOT attisdropped ORDER BY attnum)",
+            &[],
+        )
+        .await?;
+    let (events, ledger, columns): (bool, bool, Vec<String>) =
+        (layout.get(0), layout.get(1), layout.get(2));
+    let mut expected = vec![
+        "drug_code",
+        "version",
+        "group_code",
+        "max_quantity",
+        "reason",
+        "actor_id",
+        "created_at",
+    ];
+    if events {
+        expected.extend(["catalog_revision", "identity_snapshot", "reconfirmed"]);
+    }
+    if !ledger || columns != expected {
+        return Err(MigrationError::InvalidHistory);
+    }
+    if !events {
+        let (_, binding) = sql
+            .split_once(K24_BINDING)
+            .ok_or(MigrationError::InvalidHistory)?;
+        tx.batch_execute(binding).await?;
+    }
+    Ok(())
+}
+
 async fn apply(c: &mut Client, steps: &[&str]) -> Result<(), MigrationError> {
     loop {
         // Do not pin a snapshot before waiting for another migrator or a
@@ -144,9 +195,15 @@ async fn apply(c: &mut Client, steps: &[&str]) -> Result<(), MigrationError> {
             .start()
             .await?;
         // Re-read after obtaining the database-wide lock on every step.
-        tx.query_one("SELECT pg_advisory_xact_lock(20261212, 2)", &[])
-            .await?;
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock($1,$2)",
+            &[&MIGRATION_LOCK.0, &MIGRATION_LOCK.1],
+        )
+        .await?;
         let current = version(&tx).await?;
+        if current == 27 && steps.len() >= 27 {
+            upgrade_draft_027(&tx, steps[26]).await?;
+        }
         let Some(sql) = steps.get(current as usize) else {
             tx.commit().await?;
             return Ok(());

@@ -114,14 +114,20 @@ public static class StockRules
         if (problem.Status is 401 or 403) return new(problem.UserMessage);
         return problem.Problem?.Code switch
         {
+            "CONTROLLED_RECONFIRM" or "CONTROLLED_IDENTITY_IN_STOCK" =>
+                new(ControlledDrug.Blocked(problem.Problem.Code), "drug_code"),
+            "CONTROLLED_UNCONFIGURED" or "CONTROLLED_LIMIT" => new(ControlledDrug.Blocked(problem.Problem.Code), "quantity"),
             "STOCK_SHORTAGE" => new("Không đủ tồn khả dụng. Kiểm tra tồn mới nhất.", "quantity"),
-            "STOCK_STALE" or "STALE_VERSION" => new("Tồn hoặc lô đã thay đổi. Tải lại và kiểm tra trước khi xác nhận.", "version"),
+            "STOCK_STALE" or "STALE_VERSION" => new("Danh mục, cấu hình hoặc tồn kho đã thay đổi. Tải lại và kiểm tra trước khi xác nhận.", "version"),
             "STOCK_DUPLICATE" or "IDEMPOTENCY_CONFLICT" => new("Chứng từ đã được sử dụng. Đối chiếu sổ trước khi tiếp tục.", "document"),
-            "STOCK_UNVERIFIED" => new("Thuốc chưa xác minh hoạt chất. Nhờ quản trị nạp lại danh mục trước khi nhập kho.", "drug_code"),
+            "STOCK_UNVERIFIED" => new("Chế phẩm chưa xác minh. Nhờ quản trị kiểm tra lại danh mục.", "drug_code"),
             "STOCK_UNIT" => new("Đơn vị không khớp với thuốc. Tải lại danh mục.", "unit"),
             "STOCK_REVERSED" => new("Dòng sổ đã được đảo.", "original_id"),
             "STOCK_INVALID" => new(problem.Problem.Field switch
             {
+                "catalog_revision" or "confirm_identity" => "Tải lại danh mục và đối chiếu đúng chế phẩm trước khi xác nhận.",
+                "group_code" => "Chọn đúng nhóm thuốc kiểm soát.",
+                "max_quantity" => "Kiểm tra đơn vị kho và giới hạn nguyên dương theo chứng từ.",
                 "expires_on" => "Kiểm tra hạn dùng. Không nhận thuốc hết hạn.",
                 "received_on" => "Ngày nhập không được ở tương lai.",
                 "quantity" => "Số lượng không hợp lệ đối với lô và thao tác này.",

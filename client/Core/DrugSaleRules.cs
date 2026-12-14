@@ -162,6 +162,8 @@ public static class SaleRules
             "SALE_LINE_INVALID" => new("Thuốc không thuộc phiếu hoặc chọn trùng dòng.", field),
             "SALE_PRICE_INVALID" => new("Kiểm tra đơn giá thuốc nguyên dương và giới hạn thành tiền.", field),
             "STOCK_SHORTAGE" => new("Thiếu tồn khả dụng cho số lượng đã chọn.", field),
+            "CONTROLLED_RECONFIRM" or "CONTROLLED_IDENTITY_IN_STOCK" or "CONTROLLED_UNCONFIGURED" or "CONTROLLED_LIMIT" =>
+                new(ControlledDrug.Blocked(p.Problem.Code), field),
             "STOCK_STALE" or "STALE_VERSION" => new("Đơn, giá hoặc phân bổ lô đã đổi. Tải lại và xác nhận lại.", field),
             "IDEMPOTENCY_CONFLICT" => new("Thao tác đã được xử lý. Đối chiếu phiếu gốc trước khi tiếp tục."),
             _ => new(BillingDesk.Message(error), field)

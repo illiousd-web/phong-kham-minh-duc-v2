@@ -119,13 +119,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         _ => return Err(USAGE.into()),
     };
     let url = env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
-    let mut client = store::connect(&url).await?;
+    // Import/bootstrap use the same compatibility gate as serving. The
+    // manual migration command must be able to open an old/draft schema.
+    let mut client = if matches!(&command, Command::Migrate) {
+        store::connect(&url).await?
+    } else {
+        store::open_ready_database(&url)
+            .await
+            .map_err(|error| error.to_string())?
+    };
     match command {
         Command::Import(catalog) => {
             use store::auth::{Permission, Session};
-            if store::version(&client).await.map_err(|e| e.message())? != store::LATEST {
-                return Err("Cần chạy migrate trước".into());
-            }
             let token = rpassword::prompt_password("Token phiên quản trị: ")?;
             let bytes = std::fs::read(&args[1]).map_err(|_| "Không đọc được tệp CSV")?;
             let dry_run = matches!(catalog, Catalog::Icd { dry_run: true });
@@ -169,10 +174,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Command::Bootstrap => {
             use std::io::{self, IsTerminal};
             let username = env::args().nth(2).ok_or("Thiếu tên đăng nhập")?;
-            if env::args().len() != 3
-                || store::version(&client).await.map_err(|e| e.message())? != store::LATEST
-            {
-                return Err("Kiểm tra cú pháp và chạy migrate trước".into());
+            if env::args().len() != 3 {
+                return Err("Kiểm tra cú pháp bootstrap-admin".into());
             }
             let password = if io::stdin().is_terminal() {
                 rpassword::prompt_password("Mật khẩu quản trị: ")?
@@ -196,18 +199,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
                 return Err(error.message().into());
             }
-            if store::version(&client).await.map_err(|e| e.message())? != store::LATEST {
-                return Err("Phiên bản CSDL không phù hợp".into());
-            }
+            // Never report migration success on a nominally current but
+            // structurally incompatible database.
+            store::check_readiness(&url)
+                .await
+                .map_err(|error| error.to_string())?;
         }
         Command::Serve(addr, tls) => {
-            let current = store::version(&client).await.map_err(|e| e.message())?;
-            if current != store::LATEST {
-                return Err(format!(
-                    "CSDL đang ở phiên bản {current}, yêu cầu phiên bản {}. Hãy chạy cargo run --locked -p api -- migrate từ gốc repo rồi khởi động lại.",
-                    store::LATEST
-                ).into());
-            }
             // Retain a dedicated PG session for the entire service lifetime,
             // including when the HTTP listener is idle. Never serve without it.
             let service = async {

@@ -47,10 +47,9 @@ pub(super) async fn run(args: &[String]) -> CliResult<()> {
         return Err("CSV rỗng hoặc quá 12 MiB".into());
     }
     let url = std::env::var("V2_DATABASE_URL").map_err(|_| "Thiếu V2_DATABASE_URL")?;
-    let mut db = store::connect(&url).await?;
-    if store::version(&db).await.map_err(|e| e.message())? != store::LATEST {
-        return Err("Cần chạy migrate trước".into());
-    }
+    let mut db = store::open_ready_database(&url)
+        .await
+        .map_err(|error| error.to_string())?;
     let token = rpassword::prompt_password("Token phiên quản lý (nhập ẩn trên console): ")
         .map_err(
             |_| "Cần console cục bộ để nhập token; không truyền token trong stdin hoặc đối số",

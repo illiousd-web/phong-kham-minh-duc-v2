@@ -231,6 +231,13 @@ impl Session<'_> {
                 .execute(&insert_parts, &[&d.code, &parts, &part_keys])
                 .await
                 .map_err(|_| db_error)?;
+            // Compare the finished formulation, never the temporary empty
+            // ingredient list during replace. Keep this latch in the same
+            // locked import transaction; even a later revert cannot clear it.
+            self.tx
+                .query_one("SELECT v2.controlled_note_identity_change($1)", &[&d.code])
+                .await
+                .map_err(|_| db_error)?;
         }
         self.log_clinic("drugs.import", None, None)
             .await

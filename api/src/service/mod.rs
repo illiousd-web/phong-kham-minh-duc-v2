@@ -32,9 +32,28 @@ enum Event {
     Lease = 1210,
     Control = 1211,
     Log = 1212,
+    SchemaOlder = 1213,
+    SchemaNewer = 1214,
+    SchemaBusy = 1215,
+    SchemaLayout = 1216,
+    SchemaHistory = 1217,
 }
 
 impl Event {
+    #[cfg(windows)]
+    fn for_schema(error: store::StartupError) -> Self {
+        use store::StartupError;
+        match error {
+            StartupError::Connection(_) => Self::Database,
+            StartupError::Older(_) => Self::SchemaOlder,
+            StartupError::Newer(_) => Self::SchemaNewer,
+            StartupError::Busy => Self::SchemaBusy,
+            StartupError::K24Layout => Self::SchemaLayout,
+            StartupError::InvalidHistory => Self::SchemaHistory,
+            StartupError::Timeout | StartupError::Inspection => Self::Schema,
+        }
+    }
+
     fn message(self) -> &'static str {
         match self {
             Self::Running => "HTTPS ready",
@@ -45,7 +64,24 @@ impl Event {
             Self::TlsDir => "Invalid or missing V2_TLS_DIR",
             Self::TlsName => "Invalid or missing V2_TLS_NAME",
             Self::Database => "Check V2_DATABASE_URL and local PostgreSQL",
-            Self::Schema => "Schema incompatible or unreadable; manual migration required",
+            Self::Schema => {
+                "Schema incompatible or unreadable; expected migration 027. Check PostgreSQL and schema access"
+            }
+            Self::SchemaOlder => {
+                "Schema is older than required migration 027; stop service, back up, run api.exe migrate, then restart"
+            }
+            Self::SchemaNewer => {
+                "Schema is newer than supported migration 027; use a compatible server package"
+            }
+            Self::SchemaBusy => {
+                "Schema maintenance is in progress; wait for it to finish, then restart"
+            }
+            Self::SchemaLayout => {
+                "Migration 027 is recorded but K24 structures do not match; back up, migrate the old 027 draft or recover a verified schema, then restart"
+            }
+            Self::SchemaHistory => {
+                "Migration history is invalid; expected migration 027. Back up and verify migration history before restarting"
+            }
             Self::Tls => "TLS validation failed; check V2_TLS_DIR and V2_TLS_NAME",
             Self::Listen => "HTTPS listener failed; check V2_BIND",
             Self::Lease => "Database lease lost; stopping",
@@ -176,6 +212,11 @@ mod tests {
             Event::TlsName,
             Event::Database,
             Event::Schema,
+            Event::SchemaOlder,
+            Event::SchemaNewer,
+            Event::SchemaBusy,
+            Event::SchemaLayout,
+            Event::SchemaHistory,
             Event::Tls,
             Event::Listen,
             Event::Lease,
@@ -187,6 +228,8 @@ mod tests {
         let path = dir.path().join("service.log");
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("1207 Schema incompatible"));
+        assert!(text.contains("1216 Migration 027 is recorded"));
+        assert!(text.contains("1215 Schema maintenance is in progress"));
         for secret in [
             "fake-session",
             "synthetic-value",

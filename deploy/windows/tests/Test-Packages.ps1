@@ -84,8 +84,15 @@ Assert-Check ($serverSource -match 'windows-service' -and $serverSource -notmatc
 $repo = [IO.Path]::GetFullPath((Join-Path $root '../..'))
 $serviceFiles = @(Get-ChildItem -LiteralPath (Join-Path $repo 'api/src/service') -Filter '*.rs' -File)
 $serviceCode = ($serviceFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
-Assert-Check ($serviceCode -match 'store::version' -and $serviceCode -match 'store::LATEST' -and
-    $serviceCode -notmatch 'store::migrate|Command::Migrate|--[Mm]igrate|"migrate"') 'service checks schema without automatic migration'
+$scmCode = Get-Content -LiteralPath (Join-Path $repo 'api/src/service/scm.rs') -Raw
+$schemaCode = Get-Content -LiteralPath (Join-Path $repo 'store/src/schema.rs') -Raw
+$gateAt = $scmCode.IndexOf('store::open_ready_database(', [StringComparison]::Ordinal)
+$bindAt = $scmCode.IndexOf('TcpListener::bind(', [StringComparison]::Ordinal)
+Assert-Check ($gateAt -ge 0 -and $bindAt -gt $gateAt -and
+    $schemaCode -match 'expected\(version\(' -and $schemaCode -match 'k24::compatible\(' -and
+    $schemaCode -match 'pg_try_advisory_lock_shared\(' -and
+    $serviceCode -notmatch 'store::migrate|Command::Migrate|--[Mm]igrate|"migrate"' -and
+    $schemaCode -notmatch '(?:crate::|super::|store::)?\bmigrate\s*\(') 'service verifies schema before binding without automatic migration'
 $uninstall = $ast['Uninstall-Server.ps1']
 $uninstallSource = SourceCode $uninstall
 $deletes = @($uninstall.FindAll({

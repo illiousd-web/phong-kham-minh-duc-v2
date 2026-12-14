@@ -4,6 +4,7 @@ pub mod appointments;
 pub mod billing;
 pub mod catalogs;
 pub mod cls;
+pub mod controlled_stock;
 mod drugs;
 pub mod exam;
 pub mod group_exam;
@@ -73,6 +74,7 @@ pub enum Creation {
     Imaging(imaging::Command),
     Sale(sales::Command),
     Stock(stock::Command),
+    ControlledPolicy(controlled_stock::Policy),
     Prices(billing::PriceBook),
     Bill(billing::Command),
     Finish(exam::Finish),
@@ -142,6 +144,7 @@ impl Session<'_> {
             Creation::Imaging(c) => c.policy(),
             Creation::Sale(c) => c.policy(),
             Creation::Stock(c) => c.policy(),
+            Creation::ControlledPolicy(_) => ("controlled.policy", Permission::StockApprove),
             Creation::Prices(_) => ("billing.prices", Permission::BillManage),
             Creation::Bill(c) => c.action.policy(),
             Creation::Finish(_) => ("exam.finish", Permission::Examine),
@@ -205,6 +208,7 @@ impl Session<'_> {
             Creation::Imaging(c) => self.change_imaging(c).await?,
             Creation::Sale(c) => self.change_sale(c).await?,
             Creation::Stock(c) => self.change_stock(c).await?,
+            Creation::ControlledPolicy(p) => self.change_controlled_policy(p).await?,
             Creation::Prices(p) => self.publish_prices(p).await?,
             Creation::Bill(c) => self.change_bill(c).await?,
             Creation::Finish(f) => self.finish(f).await?,

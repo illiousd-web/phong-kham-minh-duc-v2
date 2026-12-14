@@ -98,7 +98,7 @@ Invoke-RestMethod https://clinic.internal:8443/api/v2/health
 Invoke-RestMethod https://192.168.1.10:8443/api/v2/health
 ```
 
-Kiểm tra HTTP 200, database_ok bằng true và migration_version bằng 9. HTTPS trả tls.days_remaining tính từ đồng hồ máy chủ, làm tròn lên theo ngày 24 giờ. tls.warning có thông báo khi còn tối đa 30 ngày, kể cả đúng 30 ngày. HTTP loopback trả `"tls": null`. Kiểm tra định kỳ trước khi hết hạn vì máy khách có thể từ chối kết nối sau hạn.
+Kiểm tra HTTP 200, `database_ok` bằng true và `migration_version` bằng `schema` do binary này báo trong `deployment-info` (K24: 27). `/api/v2/health` kiểm tính sẵn sàng, không chỉ xem tiến trình còn sống. Nó trả 503 khi DB không đọc được, sai phiên bản/cấu trúc hoặc đang migrate. Khi sai schema ngay từ lúc khởi động, không có cổng nghe để gọi health. Việc kiểm tra chỉ đọc, không tự migrate. HTTPS trả tls.days_remaining tính từ đồng hồ máy chủ, làm tròn lên theo ngày 24 giờ. tls.warning có thông báo khi còn tối đa 30 ngày, kể cả đúng 30 ngày. HTTP loopback trả `"tls": null`. Kiểm tra định kỳ trước khi hết hạn vì máy khách có thể từ chối kết nối sau hạn.
 
 ## 4. Gia hạn và sự cố lộ khóa
 

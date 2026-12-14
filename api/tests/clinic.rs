@@ -722,6 +722,9 @@ mod administrative;
 #[path = "clinic/inventory.rs"]
 mod inventory;
 
+#[path = "clinic/controlled_stock.rs"]
+mod controlled_stock;
+
 #[path = "clinic/catalogs.rs"]
 mod catalogs;
 #[path = "clinic/cls.rs"]

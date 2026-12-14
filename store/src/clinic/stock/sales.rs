@@ -68,6 +68,8 @@ impl Session<'_> {
         let today = self.stock_today().await?;
         for (code, (qty, revision)) in ordered {
             let stock = self.lock_stock(code).await?;
+            self.check_controlled_issue(&stock.code, positive(qty, "quantity")?)
+                .await?;
             if stock.revision != revision {
                 return Err(Error::SaleLine {
                     drug_code: code.clone(),
@@ -119,6 +121,8 @@ impl Session<'_> {
         let today = self.stock_today().await?;
         for (index, line) in lines.iter().enumerate() {
             let stock = self.lock_stock(&line.drug_code).await?;
+            self.check_controlled_issue(&stock.code, positive(line.quantity, "quantity")?)
+                .await?;
             let allocations = stock.allocate(line.quantity)?;
             let actual = stock.sale_line(line.quantity, &allocations);
             if expected.get(&stock.code) != Some(&actual) || line.lots != actual["lots"] {
