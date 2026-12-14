@@ -54,6 +54,7 @@ public sealed class ClinicProblem(int status, ApiProblem? problem)
         (_, "PRINT_NOT_READY") => "Chứng từ chưa được chốt hoặc đã bị hủy. Hãy tải lại trước khi in.",
         (_, "PRINT_CHANGED") => "Chứng từ, khổ giấy hoặc lượt in đã đổi. Hãy xem trước lại.",
         (_, "PRINT_TOO_LONG") => "Nội dung vượt giới hạn PDF. Hãy kiểm tra chứng từ trước khi in.",
+        (413, _) => "Nội dung gửi quá dài. Hãy rút ngắn nội dung trước khi gửi lại.",
         (422, "APPOINTMENT_FIELD") => Problem?.Message ?? "Kiểm tra nội dung hoặc ngày giờ hẹn.",
         (422, _) => "Cần nhập lý do hợp lệ (1–500 ký tự).",
         (409, "STALE_VERSION") => "Lượt đã thay đổi. Kiểm tra lại dữ liệu vừa tải trước khi thao tác.",

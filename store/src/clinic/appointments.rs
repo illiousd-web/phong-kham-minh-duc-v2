@@ -1,7 +1,10 @@
 use super::*;
 use domain::clinic::{clean, date, search_key};
-use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+use time::{Date, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio_postgres::{Row, error::SqlState};
+
+pub const REASON_LIMIT: usize = 500;
+pub const PREPARATION_LIMIT: usize = 1000;
 
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -59,7 +62,7 @@ pub struct PatientSearch {
 pub struct NewAppointment {
     patient_id: i64,
     visit_id: Option<i64>,
-    scheduled_at: String,
+    scheduled_at: Option<String>,
     reason: String,
     preparation: Option<String>,
 }
@@ -68,7 +71,7 @@ pub struct NewAppointment {
 #[serde(deny_unknown_fields)]
 pub struct Reschedule {
     version: i64,
-    scheduled_at: String,
+    scheduled_at: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -104,7 +107,19 @@ impl Command {
     }
 }
 
-fn parse_time(input: &str) -> Result<OffsetDateTime> {
+// Keep dates within the civil range shared with the Windows client.
+fn supported_date(day: Date) -> bool {
+    (1601..=9999).contains(&day.year())
+}
+
+pub(super) fn supported_time(t: OffsetDateTime) -> bool {
+    let vietnam = UtcOffset::from_hms(7, 0, 0).expect("fixed Vietnam offset");
+    t.checked_to_offset(vietnam)
+        .is_some_and(|local| supported_date(local.date()))
+}
+
+fn parse_time(input: Option<&str>) -> Result<OffsetDateTime> {
+    let input = input.ok_or(Error::AppointmentField("scheduled_at"))?;
     // PostgreSQL persists microseconds. Reject lossy precision before an insert
     // or comparison can collapse two different RFC 3339 inputs to one instant.
     if input.len() > 40 {
@@ -115,7 +130,7 @@ fn parse_time(input: &str) -> Result<OffsetDateTime> {
     let utc = t
         .checked_to_offset(UtcOffset::UTC)
         .ok_or(Error::AppointmentField("scheduled_at"))?;
-    if !(1..=9999).contains(&utc.year()) || !utc.nanosecond().is_multiple_of(1000) {
+    if !supported_time(utc) || !utc.nanosecond().is_multiple_of(1000) {
         return Err(Error::AppointmentField("scheduled_at"));
     }
     Ok(utc)
@@ -126,11 +141,15 @@ fn cleaned(input: &str, max: usize, field: &'static str) -> Result<String> {
     if input.chars().count() > max || input.chars().any(char::is_control) {
         return Err(Error::AppointmentField(field));
     }
-    Ok(clean(input))
+    Ok(if field == "q" {
+        clean(input)
+    } else {
+        domain::clinic::clean_preserving_composition(input)
+    })
 }
 
 fn required(input: &str, field: &'static str) -> Result<String> {
-    let value = cleaned(input, 500, field)?;
+    let value = cleaned(input, REASON_LIMIT, field)?;
     (!value.is_empty())
         .then_some(value)
         .ok_or(Error::AppointmentField(field))
@@ -151,11 +170,19 @@ const JOINS: &str = " FROM v2.appointments a JOIN v2.patients p ON a.patient_id=
     JOIN v2.appointment_events e ON e.appointment_id=a.id AND e.version=a.version ";
 
 fn item(row: Row) -> Result<Value> {
+    // Legacy invalid dates stay visible but cannot be passed into a date
+    // control, edited, or printed. Do not substitute a plausible date.
+    let scheduled = row
+        .try_get::<_, OffsetDateTime>(6)
+        .ok()
+        .filter(|&t| supported_time(t))
+        .map(utc)
+        .transpose()?;
     Ok(json!({
         "id":row.get::<_,i64>(0), "patient_id":row.get::<_,i64>(1),
         "patient_name":row.get::<_,String>(2), "patient_code":row.get::<_,String>(3),
         "visit_id":row.get::<_,Option<i64>>(4), "visit_date":row.get::<_,Option<String>>(5),
-        "scheduled_at":utc(row.get(6))?, "reason":row.get::<_,String>(7),
+        "scheduled_at":scheduled, "reason":row.get::<_,String>(7),
         "preparation":row.get::<_,Option<String>>(8), "status":row.get::<_,String>(9),
         "version":row.get::<_,i64>(10), "cancel_reason":row.get::<_,Option<String>>(11),
         "created_at":utc(row.get(12))?, "updated_at":utc(row.get(13))?,
@@ -212,8 +239,12 @@ impl Session<'_> {
 
     async fn list_for_appointment(&self, f: Filter, q: Option<String>) -> Result<Value> {
         self.require(Permission::ManageAppointments)?;
-        let start = date(&f.from).ok_or(Error::AppointmentField("from"))?;
-        let end = date(&f.to).ok_or(Error::AppointmentField("to"))?;
+        let start = date(&f.from)
+            .filter(|&d| supported_date(d))
+            .ok_or(Error::AppointmentField("from"))?;
+        let end = date(&f.to)
+            .filter(|&d| supported_date(d))
+            .ok_or(Error::AppointmentField("to"))?;
         if !(0..=30).contains(&(end - start).whole_days()) {
             return Err(Error::AppointmentField("to"));
         }
@@ -335,7 +366,7 @@ impl Session<'_> {
                 self.edit_appointment(
                     id,
                     p.version,
-                    Edit::Reschedule(parse_time(&p.scheduled_at)?),
+                    Edit::Reschedule(parse_time(p.scheduled_at.as_deref())?),
                 )
                 .await?
             }
@@ -381,11 +412,11 @@ impl Session<'_> {
         {
             return Err(Error::AppointmentField("visit_id"));
         }
-        let scheduled = parse_time(&p.scheduled_at)?;
+        let scheduled = parse_time(p.scheduled_at.as_deref())?;
         let reason = required(&p.reason, "reason")?;
         let prep = p
             .preparation
-            .map(|s| cleaned(&s, 1000, "preparation"))
+            .map(|s| cleaned(&s, PREPARATION_LIMIT, "preparation"))
             .transpose()?
             .filter(|s| !s.is_empty());
         let row = self.tx.query_opt(
@@ -424,7 +455,11 @@ impl Session<'_> {
         if row.get::<_, i64>(4) != version {
             return Err(Error::Stale);
         }
-        let old_at: OffsetDateTime = row.get(2);
+        let old_at: OffsetDateTime = row
+            .try_get(2)
+            .ok()
+            .filter(|&t| supported_time(t))
+            .ok_or(Error::AppointmentField("scheduled_at"))?;
         let from: String = row.get(3);
         let (new_at, to, reason, action, audit_action) = match edit {
             Edit::Reschedule(at) if from == "scheduled" && at != old_at => (

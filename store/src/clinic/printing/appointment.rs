@@ -20,13 +20,19 @@ impl Session<'_> {
                 to_char(a.scheduled_at AT TIME ZONE 'Asia/Ho_Chi_Minh','DD/MM/YYYY'),
                 to_char(a.scheduled_at AT TIME ZONE 'Asia/Ho_Chi_Minh','HH24:MI'),
                 extract(isodow FROM a.scheduled_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::integer,
-                a.status='cancelled'
+                a.status='cancelled', a.scheduled_at
              FROM v2.appointments a JOIN v2.patients p ON p.id=a.patient_id
              WHERE a.id=$1 FOR NO KEY UPDATE OF a",
                 &[&id],
             )
             .await?
             .ok_or(Error::MissingRecord)?;
+        if !row
+            .try_get(10)
+            .is_ok_and(super::super::appointments::supported_time)
+        {
+            return Err(Error::AppointmentField("scheduled_at"));
+        }
         let version: i64 = row.get(1);
         let mut src = Source::without_visit(version.to_string());
         src.visit = row.get(0);

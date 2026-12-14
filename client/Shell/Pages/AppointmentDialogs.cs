@@ -1,4 +1,3 @@
-using System.Globalization;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -20,13 +19,13 @@ internal static class AppointmentDialogs
         var note = Notice();
         body.Children.Add(note);
         var modal = Dialog(root, row is null ? "Tạo lịch hẹn" : "Hẹn lại", body);
-        var vietnamNow = AppointmentRules.LocalDate(DateTimeOffset.UtcNow);
-        var rowDate = row is null ? vietnamNow : AppointmentRules.LocalDate(row.ScheduledAt);
-        var date = AppointmentPage.Input("Ngày hẹn (dd/MM/yyyy)", 10, AppointmentRules.DateText(rowDate));
-        var time = AppointmentPage.Input("Giờ hẹn (HH:mm, giờ Việt Nam)", 5,
-            row is null ? "" : AppointmentRules.TimeText(TimeOnly.FromDateTime(AppointmentRules.InVietnam(row.ScheduledAt).DateTime)));
-        var reason = AppointmentPage.Input("Nội dung hẹn (bắt buộc, tối đa 500 ký tự)", 500);
-        var prep = AppointmentPage.Input("Ghi chú chuẩn bị (nếu có, tối đa 1.000 ký tự)", 1000);
+        var rowDate = AppointmentRules.LocalDate(row is null ? DateTimeOffset.UtcNow : row.ScheduledAt);
+        var initialTime = AppointmentRules.InVietnam(row?.ScheduledAt) is DateTimeOffset local
+            ? AppointmentRules.TimeText(TimeOnly.FromDateTime(local.DateTime)) : "";
+        var date = AppointmentPage.Input("Ngày hẹn (dd/MM/yyyy)", AppointmentRules.DateText(rowDate));
+        var time = AppointmentPage.Input("Giờ hẹn (HH:mm, giờ Việt Nam)", initialTime);
+        var reason = AppointmentPage.Input("Nội dung hẹn (bắt buộc, tối đa 500 ký tự)");
+        var prep = AppointmentPage.Input("Ghi chú chuẩn bị (nếu có, tối đa 1.000 ký tự)");
         var selectedPatient = seed?.Patient;
         var lookingUp = false;
         var saving = false;
@@ -36,12 +35,12 @@ internal static class AppointmentDialogs
         PrescriptionWarningDialog.SuppressEnter(submit);
 
         var visitDate = seed?.VisitDate;
-        if (row?.VisitId is not null && DateOnly.TryParseExact(row.VisitDate, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-            DateTimeStyles.None, out var parsedDate)) visitDate = parsedDate;
+        if (row?.VisitId is not null)
+            visitDate = AppointmentRules.TryVisitDate(row.VisitDate, out var parsedDate) ? parsedDate : null;
         var hasVisit = seed?.VisitId is not null || row?.VisitId is not null;
-        var canSubmit = !hasVisit || visitDate.HasValue;
+        var canSubmit = rowDate.HasValue && (!hasVisit || AppointmentRules.ValidDate(visitDate));
         if (!canSubmit)
-            Warn(note, "Chưa xác minh được ngày lượt khám nguồn. Không thể dùng dữ liệu này để hẹn.", InfoBarSeverity.Error);
+            Warn(note, "Ngày hẹn hoặc ngày lượt khám nguồn không hợp lệ. Không thể dùng dữ liệu này để hẹn.", InfoBarSeverity.Error);
 
         if (row is not null)
         {
@@ -51,7 +50,7 @@ internal static class AppointmentDialogs
         else if (seed is not null) body.Children.Add(Text($"{seed.Patient.FullName} · {seed.Patient.Code}"));
         else
         {
-            var q = AppointmentPage.Input("Tìm bệnh nhân bằng họ tên hoặc mã hồ sơ", 120);
+            var q = AppointmentPage.Input("Tìm bệnh nhân bằng họ tên hoặc mã hồ sơ");
             var choices = new ListView { Height = 116, SelectionMode = ListViewSelectionMode.Single };
             AutomationProperties.SetName(choices, "Chọn bệnh nhân để hẹn");
             var search = new Button { Content = "Tìm hồ sơ" };
@@ -70,7 +69,7 @@ internal static class AppointmentDialogs
                 if (lookingUp || saving || ct.IsCancellationRequested) return;
                 if (!AppointmentRules.ValidQuery(q.Text) || string.IsNullOrWhiteSpace(q.Text))
                 {
-                    Warn(note, "Nhập họ tên hoặc mã bệnh nhân để tìm hồ sơ.");
+                    Warn(note, "Nhập họ tên hoặc mã bệnh nhân trên một dòng, tối đa 120 ký tự.");
                     return;
                 }
                 lookingUp = true;
@@ -112,7 +111,7 @@ internal static class AppointmentDialogs
         body.Children.Add(time);
         if (row is null && seed is not null && seed.VisitId is long visitId)
             body.Children.Add(Text($"Từ lượt khám #{visitId} · Ngày lượt: " +
-                (visitDate.HasValue ? AppointmentRules.DateText(visitDate.Value) : "chưa xác minh")));
+                (AppointmentRules.ValidDate(visitDate) ? AppointmentRules.DateText(visitDate) : "chưa xác minh")));
         var quick = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         foreach (var days in new[] { 7, 14, 30 })
         {
@@ -120,6 +119,11 @@ internal static class AppointmentDialogs
             button.Click += (_, _) =>
             {
                 var target = AppointmentRules.QuickDate(visitDate, DateTimeOffset.UtcNow, days);
+                if (target is null)
+                {
+                    Warn(note, "Không thể hẹn nhanh ngoài phạm vi ngày hợp lệ. " + AppointmentRules.DateHint);
+                    return;
+                }
                 // Date only: the chosen time, other fields and server are untouched.
                 date.Text = AppointmentRules.DateText(target);
             };
@@ -140,23 +144,26 @@ internal static class AppointmentDialogs
             {
                 Warn(note, "Chọn đúng hồ sơ bệnh nhân trước khi lưu."); return;
             }
-            if (!AppointmentRules.TryDate(date.Text, out var day) || !AppointmentRules.TryTime(time.Text, out var clock))
+            if (!AppointmentRules.TryDate(date.Text, out var day) || !AppointmentRules.TryTime(time.Text, out var clock) ||
+                AppointmentRules.At(day, clock) is not DateTimeOffset instant)
             {
-                Warn(note, "Nhập ngày theo dd/MM/yyyy và giờ theo HH:mm (ví dụ: 08:30)."); return;
+                Warn(note, AppointmentRules.DateHint + " Nhập giờ theo HH:mm (ví dụ: 08:30)."); return;
             }
-            var instant = AppointmentRules.At(day, clock);
             if (instant <= DateTimeOffset.UtcNow)
             {
                 Warn(note, "Ngày giờ hẹn phải ở tương lai."); return;
             }
-            if (row is not null && day == rowDate &&
-                time.Text.Trim() == AppointmentRules.TimeText(TimeOnly.FromDateTime(AppointmentRules.InVietnam(row.ScheduledAt).DateTime)))
+            if (row is not null && day == rowDate && time.Text.Trim() == initialTime)
             {
                 Warn(note, "Chọn ngày hoặc giờ mới khác lịch hiện tại."); return;
             }
-            if (row is null && (!ClinicRules.ValidReason(reason.Text) || !AppointmentRules.ValidPreparation(prep.Text)))
+            if (row is null && !AppointmentRules.ValidReason(reason.Text))
             {
-                Warn(note, "Nhập nội dung hẹn hợp lệ (1–500 ký tự), ghi chú chuẩn bị tối đa 1.000 ký tự."); return;
+                Warn(note, "Nhập nội dung hẹn trên một dòng, từ 1 đến 500 ký tự."); return;
+            }
+            if (row is null && !AppointmentRules.ValidPreparation(prep.Text))
+            {
+                Warn(note, "Nhập ghi chú chuẩn bị trên một dòng, tối đa 1.000 ký tự."); return;
             }
             saving = true;
             submit.IsEnabled = false;
@@ -206,7 +213,7 @@ internal static class AppointmentDialogs
         body.Children.Add(Text($"{row.PatientCode} · {row.PatientName}\n{AppointmentRules.WhenText(row.ScheduledAt)}"));
         body.Children.Add(Text(cancel ? "Lịch đã hủy vẫn xuất hiện trong lịch sử và trên giấy hẹn in sẽ có dấu ĐÃ HỦY."
             : $"Chuyển từ {AppointmentRules.StatusText(row.Status)} sang {AppointmentRules.StatusText(status!)}?"));
-        var reason = AppointmentPage.Input("Lý do hủy (bắt buộc)", 500);
+        var reason = AppointmentPage.Input("Lý do hủy (bắt buộc, tối đa 500 ký tự)");
         if (cancel) body.Children.Add(reason);
         var submit = new Button { Content = cancel ? "Xác nhận hủy lịch" : "Xác nhận đổi trạng thái" };
         PrescriptionWarningDialog.SuppressEnter(submit);
@@ -219,9 +226,9 @@ internal static class AppointmentDialogs
         submit.Click += async (_, _) =>
         {
             if (saving || needsReload || scope.IsCancellationRequested) return;
-            if (cancel && !ClinicRules.ValidReason(reason.Text))
+            if (cancel && !AppointmentRules.ValidReason(reason.Text))
             {
-                Warn(notice, "Nhập lý do hủy hợp lệ (1–500 ký tự)."); return;
+                Warn(notice, "Nhập lý do hủy trên một dòng, từ 1 đến 500 ký tự."); return;
             }
             saving = true;
             submit.IsEnabled = reason.IsEnabled = false;

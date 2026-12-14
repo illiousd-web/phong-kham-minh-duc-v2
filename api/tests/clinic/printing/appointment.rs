@@ -201,8 +201,17 @@ async fn appointment_print_wraps_long_synthetic_notes_without_losing_text_or_sig
             json!({"full_name":"Bệnh nhân GIẢ dài"}),
         )
         .await;
-    let reason = format!("{} CUỐI NỘI DUNG GIẢ", "V".repeat(480));
-    let preparation = format!("{} CUỐI CHUẨN BỊ GIẢ", "B".repeat(980));
+    let reason_end = " CUỐI NỘI DUNG GIẢ";
+    let prep_end = " CUỐI CHUẨN BỊ GIẢ";
+    let reason = format!(
+        "{}{reason_end}",
+        "ắ".repeat(500 - reason_end.chars().count())
+    );
+    let prep_compounding = "a\u{306}\u{301}";
+    let preparation = format!(
+        "{prep_compounding}{}{prep_end}",
+        "ể".repeat(1000 - prep_end.chars().count() - prep_compounding.chars().count())
+    );
     let app = a
         .post(
             &reception,
@@ -218,7 +227,54 @@ async fn appointment_print_wraps_long_synthetic_notes_without_losing_text_or_sig
     let text = text_from_pdf(&preview);
     let continuous = text.replace('\n', "");
     assert!(continuous.contains(&reason));
-    assert!(continuous.contains(&preparation));
+    assert!(continuous.contains(&preparation.replacen(prep_compounding, "ắ", 1)));
     assert!(text.contains("Người lập giấy hẹn (Ký, ghi rõ họ tên)"));
     assert!(text.contains("Trang 1/1 · A4"));
+}
+
+#[tokio::test]
+async fn appointment_legacy_min_date_is_marked_unusable_and_never_printed() {
+    let a = App::start().await;
+    let r = a.actor("reception").await;
+    let (id, _) = fake_appointment(&a, &r).await;
+    let route = path("appointment", id);
+    let before = a.get(&r, &route).await;
+    // A synthetic pre-fix record: PostgreSQL accepts the timestamp, but it is
+    // outside the range the K22 client can safely use.
+    a.db.execute(
+        "UPDATE v2.appointments SET scheduled_at='0001-01-01T00:00:00Z' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    let row = a.get(&r, &format!("appointments/{id}")).await;
+    assert_eq!(row["scheduled_at"], Value::Null);
+    for (method, target, body) in [
+        ("GET", route, Value::Null),
+        (
+            "POST",
+            "printing/issue".into(),
+            issue("appointment", id, &before),
+        ),
+    ] {
+        let error = a.send(&r, method, &target, &random(), body, 422).await;
+        assert_eq!(error["code"], "APPOINTMENT_FIELD");
+        assert_eq!(error["field"], "scheduled_at");
+    }
+    let error = a
+        .send(
+            &r,
+            "POST",
+            &format!("appointments/{id}/cancel"),
+            &random(),
+            json!({"version":1,"reason":"Kiểm tra GIẢ"}),
+            422,
+        )
+        .await;
+    assert_eq!(error["field"], "scheduled_at");
+    a.check(
+        "SELECT NOT EXISTS(SELECT FROM v2.document_prints)
+        AND NOT EXISTS(SELECT FROM v2.audit_log WHERE action IN ('print.issue','print.reissue'))",
+    )
+    .await;
 }

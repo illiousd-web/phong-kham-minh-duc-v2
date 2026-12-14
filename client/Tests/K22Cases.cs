@@ -7,6 +7,9 @@ internal static class K22Cases
     public static IEnumerable<(string Name, Func<Task> Run)> All()
     {
         yield return ("K22: Vietnamese day, quick dates across month/year/leap, preserve entered time", Calendar);
+        yield return ("K22: Vietnamese limits before NFC, escaped JSON and no silent clipping", TextLimits);
+        yield return ("K22: reject invalid dates before UTC conversion, quick date arithmetic and HTTP", DateLimits);
+        yield return ("K22: invalid legacy appointments stay readable but cannot be changed or printed", LegacyDates);
         yield return ("K22: only reception/manager navigate, print and call appointment API", Roles);
         yield return ("K22: bounded searches in POST body, detail and malformed replies", Reads);
         yield return ("K22: appointment writes bind patient/visit/version and never retry automatically", Writes);
@@ -34,14 +37,124 @@ internal static class K22Cases
         Check(AppointmentRules.QuickDate(visit, now, 14) == new DateOnly(2028, 3, 7), "leap month rollover");
         Check(AppointmentRules.QuickDate(new DateOnly(2026, 12, 12), now, 30) == new DateOnly(2027, 1, 11), "year rollover");
         var time = new TimeOnly(8, 43);
-        var when = AppointmentRules.At(AppointmentRules.QuickDate(visit, now, 7), time);
-        Check(when.Offset == TimeSpan.FromHours(7) && when.UtcDateTime.Hour == 1 &&
+        var instant = AppointmentRules.At(AppointmentRules.QuickDate(visit, now, 7), time);
+        Check(instant is DateTimeOffset when && when.Offset == TimeSpan.FromHours(7) && when.UtcDateTime.Hour == 1 &&
             when.Minute == time.Minute && AppointmentRules.WhenText(when) == "29/02/2028 08:43 (giờ Việt Nam)",
             "quick changing only the date does not change chosen time");
         Check(!AppointmentRules.TryDate("29/02/2027", out _) && !AppointmentRules.TryTime("24:00", out _) &&
             AppointmentRules.TryDate("29/02/2028", out var leap) && leap.Month == 2 &&
             AppointmentRules.TryTime("08:43", out var clock) && clock == time, "strict editable date and time");
         return Task.CompletedTask;
+    }
+
+    private static async Task TextLimits()
+    {
+        using var fake = new AppointmentServer();
+        using var session = await Open(fake);
+        var api = new ClinicApi(session);
+        var time = new DateTimeOffset(2099, 12, 12, 8, 30, 0, TimeSpan.FromHours(7));
+        // Synthetic: precomposed Vietnamese, combining marks and surrogate pairs.
+        foreach (var suffix in new[] { "ắ", "a\u0306\u0301", "🗓" })
+        {
+            string Sample(int size) => new string('ể', size - suffix.EnumerateRunes().Count()) + suffix;
+            foreach (int delta in new[] { -1, 0 })
+            {
+                fake.Status = "scheduled";
+                var reason = Sample(500 + delta);
+                var prep = Sample(1000 + delta);
+                var row = await api.CreateAppointmentAsync(42, 7, time, reason, prep, default);
+                var sent = fake.Requests[^1].Body;
+                Check(fake.WireBytes > 8192 && sent.GetProperty("reason").GetString() == reason &&
+                    sent.GetProperty("preparation").GetString() == prep, "escaped JSON before and at limits");
+                await api.CancelAppointmentAsync(row, reason, default);
+                Check(fake.Requests[^1].Body.GetProperty("reason").GetString() == reason, "exact cancel reason");
+                await api.SearchAppointmentPatientsAsync(Sample(120 + delta), null, default);
+            }
+            fake.Status = "scheduled";
+            var current = await api.AppointmentAsync(91, default);
+            var before = fake.Requests.Count;
+            await Reject<ArgumentException>(() => api.CreateAppointmentAsync(42, 7, time, Sample(501), "", default));
+            await Reject<ArgumentException>(() => api.CreateAppointmentAsync(42, 7, time, "GIẢ", Sample(1001), default));
+            await Reject<ArgumentException>(() => api.CancelAppointmentAsync(current, Sample(501), default));
+            await Reject<ArgumentException>(() => api.SearchAppointmentPatientsAsync(Sample(121), null, default));
+            Check(fake.Requests.Count == before, "over-limit scalar counts do not send");
+        }
+        Check(!AppointmentRules.ValidReason("\u200b") && !AppointmentRules.ValidReason("GIẢ\n") &&
+            !AppointmentRules.ValidPreparation("GIẢ\t") && !AppointmentRules.ValidQuery("\ud800") &&
+            !new ClinicProblem(413, null).UserMessage.Contains("413"), "reject controls, invalid UTF-16 and hide raw HTTP");
+    }
+
+    private static async Task DateLimits()
+    {
+        foreach (var text in new[] { "01/01/0001", "31/12/1600", "", null, "01/01/21000" })
+            Check(!AppointmentRules.TryDate(text, out _), "invalid civil date");
+        Check(!AppointmentRules.TryTime(null, out _) && !AppointmentRules.TryVisitDate("0001-01-01", out _) &&
+            !AppointmentRules.TryVisitDate(null, out _) && !AppointmentRules.ValidRange(default, default), "no implicit min");
+        Check(AppointmentRules.At(DateOnly.MinValue, new TimeOnly(0, 1)) is null &&
+            AppointmentRules.At(null, default) is null && AppointmentRules.At(default(DateOnly), new TimeOnly(7, 0)) is null &&
+            AppointmentRules.InVietnam(default(DateTimeOffset)) is null && AppointmentRules.InVietnam(null) is null &&
+            AppointmentRules.InVietnam(DateTimeOffset.MaxValue) is null, "no UTC underflow or Vietnam overflow");
+        var first = new DateOnly(1601, 1, 1);
+        var last = DateOnly.MaxValue;
+        Check(AppointmentRules.TryDate("01/01/1601", out var from) && from == first &&
+            AppointmentRules.TryDate("31/12/9999", out var to) && to == last &&
+            AppointmentRules.LocalDate(AppointmentRules.At(first, TimeOnly.MinValue)) == first &&
+            AppointmentRules.LocalDate(AppointmentRules.At(last, new TimeOnly(23, 59))) == last,
+            "accept both ends in Vietnam, not UTC");
+        foreach (var days in new[] { 7, 14, 30 })
+        {
+            Check(AppointmentRules.QuickDate(DateOnly.MinValue, DateTimeOffset.UtcNow, days) is null &&
+                AppointmentRules.QuickDate(null, null, days) is null &&
+                AppointmentRules.QuickDate(null, DateTimeOffset.MaxValue, days) is null &&
+                AppointmentRules.QuickDate(last.AddDays(1 - days), null, days) is null &&
+                AppointmentRules.QuickDate(last.AddDays(-days), null, days) == last &&
+                AppointmentRules.QuickDate(first, null, days) == first.AddDays(days), "bounded quick date");
+        }
+        using var fake = new AppointmentServer();
+        using var session = await Open(fake);
+        var api = new ClinicApi(session);
+        var row = await api.AppointmentAsync(91, default);
+        await Reject<ArgumentException>(() => api.SearchAppointmentsAsync(default, default, "", null, 0, default));
+        foreach (var bad in new[] { DateTimeOffset.MinValue, DateTimeOffset.MaxValue })
+        {
+            await Reject<ArgumentException>(() => api.CreateAppointmentAsync(42, 7, bad, "GIẢ", "", default));
+            await Reject<ArgumentException>(() => api.RescheduleAppointmentAsync(row, bad, default));
+        }
+        Check(fake.Requests.Count == 1, "no writes or search using invalid day");
+    }
+
+    private static async Task LegacyDates()
+    {
+        using var fake = new AppointmentServer();
+        using var session = await Open(fake);
+        var api = new ClinicApi(session);
+        var today = new DateOnly(2099, 12, 12);
+        var valid = fake.ScheduledAt;
+        foreach (var invalid in new[] { null, "0001-01-01T00:00:00Z", "0001-01-01T00:00:00+07:00",
+            "9999-12-31T17:00:00Z", "2099-12-12T08:30:00", "bad" })
+        {
+            fake.ScheduledAt = invalid;
+            var row = (await api.SearchAppointmentsAsync(today, today, "", null, 0, default)).Items.Single();
+            var detail = await api.AppointmentAsync(91, default);
+            Check(AppointmentRules.WhenText(row.ScheduledAt) == AppointmentRules.InvalidDate &&
+                AppointmentRules.DateProblem(detail) == AppointmentRules.InvalidDate, "bad row visible, marked invalid");
+            var before = fake.Requests.Count;
+            await Reject<ArgumentException>(() => api.ChangeAppointmentStatusAsync(row, "arrived", default));
+            await Reject<ArgumentException>(() => api.RescheduleAppointmentAsync(detail, DateTimeOffset.UtcNow.AddDays(1), default));
+            await Reject<ArgumentException>(() => api.CancelAppointmentAsync(detail, "GIẢ", default));
+            Check(fake.Requests.Count == before, "malformed date is read-only");
+        }
+        fake.ScheduledAt = valid;
+        foreach (var invalid in new[] { null, "0001-01-01", "1600-12-31" })
+        {
+            fake.VisitDate = invalid;
+            var row = await api.AppointmentAsync(91, default);
+            Check(AppointmentRules.DateProblem(row)?.Contains("lượt khám nguồn") == true, "no fallback for linked bad day");
+        }
+        fake.VisitDate = "1601-01-01";
+        Check(AppointmentRules.DateProblem(await api.AppointmentAsync(91, default)) is null, "valid first visit day");
+        fake.ScheduledAt = null;
+        await Reject<JsonException>(() => api.CreateAppointmentAsync(42, 7, DateTimeOffset.UtcNow.AddDays(1), "GIẢ", "", default));
     }
 
     private static async Task Roles()
@@ -98,7 +211,7 @@ internal static class K22Cases
         using var fake = new AppointmentServer();
         using var session = await Open(fake);
         var api = new ClinicApi(session);
-        var time = AppointmentRules.At(new DateOnly(2099, 12, 20), new TimeOnly(8, 34));
+        var time = AppointmentRules.At(new DateOnly(2099, 12, 20), new TimeOnly(8, 34)) ?? throw new Exception("valid day");
         var row = await api.CreateAppointmentAsync(42, 7, time, " Hẹn GIẢ ", " Chuẩn bị GIẢ ", default);
         Check(row.Id == 91 && fake.Requests[^1].Body.GetProperty("patient_id").GetInt64() == 42 &&
             fake.Requests[^1].Body.GetProperty("visit_id").GetInt64() == 7 &&
@@ -165,7 +278,11 @@ internal static class K22Cases
             page.Contains("Chưa tải được lịch hẹn") && page.Contains("Lý do hủy:") &&
             forms.Contains("new[] { 7, 14, 30 }") && forms.Contains("AppointmentRules.QuickDate(visitDate") &&
             forms.Contains("date.Text = AppointmentRules.DateText(target)") && forms.Contains("DefaultButton = ContentDialogButton.Close") &&
-            forms.Contains("SuppressEnter(submit)") && forms.Contains("ClinicRules.ValidReason(reason.Text)"),
+            forms.Contains("SuppressEnter(submit)") && forms.Contains("AppointmentRules.ValidReason(reason.Text)") &&
+            !page.Contains("MaxLength =") && forms.Contains("AppointmentRules.At(day, clock) is not DateTimeOffset instant") &&
+            forms.Contains("if (target is null)") && queue.Contains("AppointmentRules.TryVisitDate(visit.ServiceDate") &&
+            page.Contains("AppointmentRules.DateProblem(row) is null ? row.Id : null") &&
+            page.Contains("AppointmentRules.DateProblem(invalid)"),
             "draft quick dates, visible states, explicit guarded cancellation");
         return Task.CompletedTask;
     }
@@ -186,10 +303,12 @@ internal static class K22Cases
         internal bool FailNext, WrongPaper;
         internal int Count;
         internal string Status = "scheduled";
+        internal string? ScheduledAt = "2099-12-12T01:30:00Z", VisitDate = "2099-12-01";
+        internal int WireBytes;
         private object Appointment() => new
         {
             id = 91, patient_id = 42, patient_name = "Tên GIẢ", patient_code = "GIA0001", visit_id = 7,
-            visit_date = "2099-12-01", scheduled_at = "2099-12-12T01:30:00Z",
+            visit_date = VisitDate, scheduled_at = ScheduledAt,
             reason = "GIẢ", preparation = "GIẢ", status = Status, version = Version
         };
         private static HttpResponseMessage Reply(object data) => new(HttpStatusCode.OK)
@@ -201,7 +320,9 @@ internal static class K22Cases
             if (path.EndsWith("/login")) return Reply(new { token = new string('a', 64) });
             if (path.EndsWith("/session"))
                 return Reply(new { id = 1, display_name = "GIẢ", roles = new[] { Role }, locked = false });
-            using var json = JsonDocument.Parse(req.Content is null ? "{}" : await req.Content.ReadAsStringAsync(ct));
+            var wire = req.Content is null ? "{}"u8.ToArray() : await req.Content.ReadAsByteArrayAsync(ct);
+            WireBytes = wire.Length;
+            using var json = JsonDocument.Parse(wire);
             var body = json.RootElement.Clone();
             Requests.Add(new(req.Method, path, req.Headers.TryGetValues("Idempotency-Key", out var key) ? key.Single() : null, body));
             if (FailNext) { FailNext = false; throw new HttpRequestException("Kết nối giả bị ngắt"); }

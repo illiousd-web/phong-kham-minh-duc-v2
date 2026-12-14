@@ -386,3 +386,193 @@ async fn k22_appointment_roles_check_reads_and_writes_and_concurrent_duplicate()
     a.check("SELECT count(*)=1 FROM v2.appointments").await;
     a.check("SELECT count(*)=1 FROM v2.audit_log WHERE action IN ('appointment.create','appointment.reschedule','appointment.cancel','appointment.status')").await;
 }
+
+#[tokio::test]
+async fn k22_appointment_rejects_unusable_dates_and_keeps_vietnam_boundary() {
+    let a = App::start().await;
+    clock(&a, "1600-12-31 16:00:00+00").await;
+    let r = a.actor("reception").await;
+    let p = patient(&a, &r, "Bệnh nhân GIẢ kiểm ngày biên").await;
+    for invalid in [
+        Value::Null,
+        json!("0001-01-01T00:00:00+00:00"),
+        json!("1600-12-31T16:59:59Z"),
+        json!("9999-12-31T17:00:00Z"),
+    ] {
+        let mut input = appointment(&p, "2032-01-05T18:30:00Z");
+        input["scheduled_at"] = invalid;
+        let error = a
+            .send(&r, "POST", "appointments", &random(), input, 422)
+            .await;
+        assert_eq!(error["code"], "APPOINTMENT_FIELD");
+        assert_eq!(error["field"], "scheduled_at");
+    }
+    a.check(
+        "SELECT NOT EXISTS(SELECT FROM v2.appointments)
+        AND NOT EXISTS(SELECT FROM v2.appointment_events)",
+    )
+    .await;
+    for (day, field) in [("0001-01-01", "from"), ("1600-12-31", "from")] {
+        let error = a
+            .send(
+                &r,
+                "GET",
+                &format!("appointments?from={day}&to={day}"),
+                "",
+                Value::Null,
+                422,
+            )
+            .await;
+        assert_eq!(error["code"], "APPOINTMENT_FIELD");
+        assert_eq!(error["field"], field);
+    }
+    let valid = a
+        .post(
+            &r,
+            "appointments",
+            appointment(&p, "1601-01-01T00:00:00+07:00"),
+        )
+        .await;
+    assert_eq!(valid["scheduled_at"], "1600-12-31T17:00:00Z");
+    for invalid in [Value::Null, json!("0001-01-01T00:00:00Z")] {
+        let error = a
+            .send(
+                &r,
+                "POST",
+                &uri(&valid, "/reschedule"),
+                &random(),
+                json!({"version":1, "scheduled_at":invalid}),
+                422,
+            )
+            .await;
+        assert_eq!(error["field"], "scheduled_at");
+    }
+    a.check("SELECT count(*)=1 AND bool_and(version=1) FROM v2.appointment_events")
+        .await;
+}
+// Match WinUI's default JSON encoder: each non-ASCII UTF-16 unit is
+// represented by a six-byte escape, not by its original UTF-8 bytes.
+async fn escaped_post(a: &App, actor: &str, path: &str, payload: Value, expected: u16) -> Value {
+    use std::fmt::Write;
+    let mut wire = String::new();
+    for unit in payload.to_string().encode_utf16() {
+        if unit < 128 {
+            wire.push(unit as u8 as char);
+        } else {
+            write!(wire, "\\u{unit:04X}").unwrap();
+        }
+    }
+    let size = wire.len();
+    let request = Request::post(format!("/api/v2/{path}"))
+        .header("authorization", format!("Bearer {actor}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", random())
+        .body(Body::from(wire))
+        .unwrap();
+    let response = a.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status().as_u16(), expected, "{path}: {size} bytes");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn k22_appointment_escaped_vietnamese_round_trip_at_text_limits() {
+    let a = App::start().await;
+    let r = a.actor("reception").await;
+    let p = patient(&a, &r, "Hồ sơ kiểm thử GIẢ").await;
+    clock(&a, "2032-02-27 08:00:00+07").await;
+    for (n, ending) in [(500, "ấ"), (499, "ệ"), (500, "e\u{302}\u{323}"), (500, "🗓")] {
+        let sample = |size: usize| {
+            let fill = if ending == "🗓" { "🗓" } else { "ế" };
+            format!("{}{ending}", fill.repeat(size - ending.chars().count()))
+        };
+        let reason = sample(n);
+        let prep = sample(n + 500);
+        let mut data = appointment(&p, "2032-02-28T10:00:00+07:00");
+        data["reason"] = json!(reason);
+        data["preparation"] = json!(prep);
+        let appt = escaped_post(&a, &r, "appointments", data, 200).await;
+        let moved = a
+            .post(
+                &r,
+                &uri(&appt, "/reschedule"),
+                json!({"version":1, "scheduled_at":"2032-02-29T10:00:00+07:00"}),
+            )
+            .await;
+        let cancelled = escaped_post(
+            &a,
+            &r,
+            &uri(&appt, "/cancel"),
+            json!({"version":2,"reason":reason}),
+            200,
+        )
+        .await;
+        let saved = a.get(&r, &uri(&appt, "")).await;
+        for row in [&appt, &moved, &cancelled, &saved] {
+            assert_eq!(row["reason"], reason);
+            assert_eq!(row["preparation"], prep);
+        }
+        assert_eq!(saved["cancel_reason"], reason);
+    }
+}
+
+#[tokio::test]
+async fn k22_appointment_text_and_wire_overflow_are_vietnamese_validation_errors() {
+    let a = App::start().await;
+    let r = a.actor("reception").await;
+    let p = patient(&a, &r, "Hồ sơ kiểm thử GIẢ").await;
+    clock(&a, "2032-02-27 08:00:00+07").await;
+    let mut data = appointment(&p, "2032-02-28T10:00:00+07:00");
+    data["reason"] = json!("ấ".repeat(500));
+    data["preparation"] = json!("ệ".repeat(1000));
+    let check = |err: Value, field: &str| {
+        assert_eq!(err["code"], "APPOINTMENT_FIELD");
+        assert_eq!(err["field"], field);
+        assert!(!err["message"].as_str().unwrap().is_ascii());
+    };
+    for (field, n, rejected) in [
+        ("reason", 501, "reason"),
+        ("preparation", 1001, "preparation"),
+        ("preparation", 4000, "body"),
+    ] {
+        let mut invalid = data.clone();
+        invalid[field] = json!("ộ".repeat(n));
+        check(
+            escaped_post(&a, &r, "appointments", invalid, 422).await,
+            rejected,
+        );
+    }
+    a.check("SELECT count(*)=0 FROM v2.appointments").await;
+    let appt = a.post(&r, "appointments", data).await;
+    for (n, field) in [(501, "reason"), (1500, "body")] {
+        check(
+            escaped_post(
+                &a,
+                &r,
+                &uri(&appt, "/cancel"),
+                json!({"version":1,"reason":"ể".repeat(n)}),
+                422,
+            )
+            .await,
+            field,
+        );
+    }
+    for n in [119, 120, 121] {
+        let q = "ế".repeat(n);
+        for (path, payload) in [
+            ("appointments/patients", json!({"q":q})),
+            (
+                "appointments/search",
+                json!({"from":"2032-02-28","to":"2032-02-28","q":q}),
+            ),
+        ] {
+            let reply = escaped_post(&a, &r, path, payload, if n > 120 { 422 } else { 200 }).await;
+            if n > 120 {
+                check(reply, "q");
+            }
+        }
+    }
+    a.check("SELECT count(*)=1 AND max(version)=1 FROM v2.appointment_events")
+        .await;
+}

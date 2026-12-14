@@ -25,6 +25,10 @@ Các đường dẫn dưới đây có tiền tố `/api/v2/`, cần phiên HTTP
 | POST `appointments/{id}/cancel` | `version`, `reason` |
 | POST `appointments/{id}/status` | `version`, trạng thái đích |
 
+Ngày lịch hẹn và ngày lọc phải nằm trong khoảng **01/01/1601–31/12/9999** theo ngày Việt Nam. Kiểm cả ngày sau khi đổi múi giờ; không tự cộng hẹn nhanh nếu kết quả vượt khoảng. Tạo hoặc hẹn lại vẫn cần thời điểm sau hiện tại. Lịch cũ có giờ ngoài khoảng trả `scheduled_at: null` khi đọc: WinUI báo ngày không hợp lệ, không tự điền ngày khác; máy chủ không sửa hoặc cấp giấy hẹn cho bản ghi đó.
+
+Nội dung và lý do hủy: **1–500 ký tự Unicode**; ghi chú chuẩn bị: **tối đa 1.000**; từ khóa: **tối đa 120**. Đếm điểm mã Unicode trước khi chuẩn hóa khoảng trắng, không đếm byte UTF-8, đơn vị UTF-16 hay cụm chữ hiển thị. Không cắt ngắn khi nhập; nội dung đã nhập giữ dấu tổ hợp khi lưu/đọc, với quy tắc khoảng trắng và ký tự vô hình cũ. Giấy hẹn chuẩn hóa dấu khi dàn chữ. Riêng tuyến tạo hẹn có trần **19.024 byte JSON** để chứa cả biểu diễn Unicode thoát dài nhất của hai trường và các trường điều khiển; vượt trần ở POST lịch hẹn trả lỗi tiếng Việt `422 APPOINTMENT_FIELD` (trường `body`), không lưu dở dang. Hẹn lại chỉ đổi ngày giờ; không có trường lý do hẹn lại theo hợp đồng K22.
+
 Từ chối thao tác không có quyền (403), không thấy lịch (404), trường không hợp lệ (422), phiên bản cũ, trùng lịch hoặc chuyển sai trạng thái (409). Đọc lại lịch để kiểm tra khi có xung đột; không tự ghi đè và không tự thử lại thao tác nhạy cảm. Quản lý dùng tìm kiếm theo phạm vi lịch hẹn, không được cấp quyền đọc hồ sơ chi tiết.
 
 ## Giấy hẹn

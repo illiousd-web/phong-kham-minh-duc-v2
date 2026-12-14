@@ -13,9 +13,9 @@ internal sealed class AppointmentPage : UserControl, IDisposable
     private readonly AppointmentContext? context;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationToken scope;
-    private readonly TextBox from = Input("Từ ngày (dd/MM/yyyy)", 10);
-    private readonly TextBox to = Input("Đến ngày (dd/MM/yyyy)", 10);
-    private readonly TextBox query = Input("Tên hoặc mã bệnh nhân", 120);
+    private readonly TextBox from = Input("Từ ngày (dd/MM/yyyy)");
+    private readonly TextBox to = Input("Đến ngày (dd/MM/yyyy)");
+    private readonly TextBox query = Input("Tên hoặc mã bệnh nhân");
     private readonly ComboBox status = new() { Header = "Trạng thái" };
     private readonly ListView rows = new() { SelectionMode = ListViewSelectionMode.Single };
     private readonly InfoBar notice = new() { IsClosable = false };
@@ -37,7 +37,8 @@ internal sealed class AppointmentPage : UserControl, IDisposable
     private sealed record Filter(DateOnly From, DateOnly To, string Query, string? Status);
     private Appointment? Selected => (rows.SelectedItem as ListViewItem)?.Tag as Appointment;
     public bool IsWorking => busy;
-    public long? PrintId => !busy && loadedFilter is not null && ActiveFilter() == loadedFilter ? Selected?.Id : null;
+    public long? PrintId => !busy && loadedFilter is not null && ActiveFilter() == loadedFilter &&
+        Selected is Appointment row && AppointmentRules.DateProblem(row) is null ? row.Id : null;
 
     public AppointmentPage(ClinicApi api, DialogGate dialogs, CancellationToken workspace, AppointmentContext? context)
     {
@@ -123,13 +124,15 @@ internal sealed class AppointmentPage : UserControl, IDisposable
         Style = (Style)Application.Current.Resources["ExamCard"], Child = child
     };
 
-    internal static TextBox Input(string header, int max, string text = "") => new()
+    // MaxLength would clip pasted input by UTF-16 units before validation.
+    // Keep the complete input so the user can correct it without losing text.
+    internal static TextBox Input(string header, string text = "") => new()
     {
-        Header = header, Text = text, MaxLength = max, IsSpellCheckEnabled = false,
+        Header = header, Text = text, IsSpellCheckEnabled = false,
         IsTextPredictionEnabled = false
     };
 
-    private void SetDates(DateOnly date) => from.Text = to.Text = AppointmentRules.DateText(date);
+    private void SetDates(DateOnly? date) => from.Text = to.Text = AppointmentRules.DateText(date);
 
     private Filter? ActiveFilter()
     {
@@ -145,7 +148,7 @@ internal sealed class AppointmentPage : UserControl, IDisposable
         var filter = ActiveFilter();
         if (filter is null)
         {
-            Message("Nhập ngày dd/MM/yyyy theo đúng thứ tự, tối đa 31 ngày; bộ lọc bệnh nhân tối đa 120 ký tự.",
+            Message(AppointmentRules.DateHint + " Khoảng ngày tối đa 31 ngày; bộ lọc bệnh nhân tối đa 120 ký tự.",
                 InfoBarSeverity.Warning);
             return;
         }
@@ -166,7 +169,7 @@ internal sealed class AppointmentPage : UserControl, IDisposable
                 {
                     Tag = item,
                     Content = new TextBlock { TextWrapping = TextWrapping.Wrap,
-                        Text = $"{AppointmentRules.WhenText(item.ScheduledAt)} · {AppointmentRules.StatusText(item.Status)}" +
+                        Text = $"{AppointmentRules.DateProblem(item) ?? AppointmentRules.WhenText(item.ScheduledAt)} · {AppointmentRules.StatusText(item.Status)}" +
                             $"\n{item.PatientCode} · {item.PatientName}" }
                 };
                 rows.Items.Add(row);
@@ -189,6 +192,11 @@ internal sealed class AppointmentPage : UserControl, IDisposable
         nextPage.IsEnabled = current && next.HasValue;
         priorPage.IsEnabled = current && offset > 0;
         actions.Children.Clear();
+        if (current && Selected is Appointment invalid && AppointmentRules.DateProblem(invalid) is string problem)
+        {
+            detail.Text = $"{invalid.PatientName} · {invalid.PatientCode}\n{problem}. Không thể sửa hoặc in. Hãy kiểm tra lại dữ liệu nguồn.";
+            return;
+        }
         detail.Text = current && Selected is Appointment selected
             ? $"{selected.PatientName} · {selected.PatientCode}\n{AppointmentRules.WhenText(selected.ScheduledAt)}" +
                 $"\n{AppointmentRules.StatusText(selected.Status)}\nNội dung: {selected.Reason}" +

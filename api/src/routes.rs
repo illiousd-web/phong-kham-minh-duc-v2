@@ -449,7 +449,12 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
     for &(method, path, op) in ROUTES {
         // At most 30 service names of 80 Unicode characters; JSON serializers
         // can escape a non-BMP character as two six-byte surrogate sequences.
-        let max_bytes = if op == EcgUpload {
+        let max_bytes = if op == AppointmentCreate {
+            // WinUI JSON may use two six-byte escapes per Unicode scalar.
+            // 500 for reason + 1,000 for preparation, plus IDs, time and syntax.
+            use store::clinic::appointments::{PREPARATION_LIMIT, REASON_LIMIT};
+            (REASON_LIMIT + PREPARATION_LIMIT) * 12 + 1024
+        } else if op == EcgUpload {
             ecg_pdf::BODY_MAX
         } else if op == ImagingUpload {
             // Largest allowed encoded image (12 MiB) + bounded envelope.
@@ -483,10 +488,17 @@ pub(super) fn registered(expires: Option<i64>) -> Router<Arc<str>> {
                 >| async move {
                     let body = match body {
                         Ok(body) => body,
-                        Err(e)
-                            if op == EcgUpload && e.status() == StatusCode::PAYLOAD_TOO_LARGE =>
-                        {
-                            let mut r = failure(Error::Imaging("ECG_SIZE_LIMIT"));
+                        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                            let mut r = match op {
+                                EcgUpload => failure(Error::Imaging("ECG_SIZE_LIMIT")),
+                                AppointmentCreate
+                                | AppointmentCancel
+                                | AppointmentReschedule
+                                | AppointmentStatus
+                                | AppointmentPatients
+                                | AppointmentSearch => failure(Error::AppointmentField("body")),
+                                _ => return e.into_response(),
+                            };
                             r.headers_mut().insert(
                                 header::CACHE_CONTROL,
                                 HeaderValue::from_static("no-store"),
@@ -652,12 +664,18 @@ fn failure(e: Error) -> Response {
             StatusCode::UNPROCESSABLE_ENTITY,
             "APPOINTMENT_FIELD",
             match field {
-                "scheduled_at" => "Chọn ngày giờ hẹn hợp lệ và sau thời điểm hiện tại",
+                "scheduled_at" => {
+                    "Ngày giờ hẹn không hợp lệ: dùng năm từ 1601 đến 9999 và chọn giờ hẹn sau hiện tại khi tạo hoặc hẹn lại"
+                }
                 "visit_id" => "Lượt khám không thuộc bệnh nhân hoặc đã hủy",
                 "patient_id" => "Chọn bệnh nhân đã có hồ sơ",
-                "from" | "to" => "Chọn khoảng tối đa 31 ngày theo giờ Việt Nam",
+                "from" | "to" => {
+                    "Chọn khoảng tối đa 31 ngày theo giờ Việt Nam, trong các năm từ 1601 đến 9999"
+                }
                 "reason" => "Nhập lý do từ 1 đến 500 ký tự",
                 "preparation" => "Ghi chú chuẩn bị tối đa 1.000 ký tự",
+                "q" => "Nhập tên hoặc mã tìm kiếm tối đa 120 ký tự",
+                "body" => "Nội dung lịch hẹn quá dài. Hãy rút gọn nội dung rồi thử lại.",
                 _ => "Giá trị trường lịch hẹn không hợp lệ hoặc còn thiếu",
             },
         ),

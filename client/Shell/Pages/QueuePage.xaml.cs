@@ -75,8 +75,8 @@ public sealed partial class QueuePage : UserControl
         Add(row, Cell(visit.QueueNumber?.ToString(CultureInfo.InvariantCulture) ?? "—"), 0);
         Add(row, Cell(visit.FullName ?? "—"), 1);
         Add(row, Cell(visit.Code ?? "—"), 2);
-        var serviceDate = DateOnly.TryParseExact(visit.ServiceDate, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-            DateTimeStyles.None, out var date) ? date.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture) : "—";
+        var validSource = AppointmentRules.TryVisitDate(visit.ServiceDate, out var sourceDate);
+        var serviceDate = validSource ? AppointmentRules.DateText(sourceDate) : "Ngày không hợp lệ";
         Add(row, Cell(serviceDate + (visit.CarriedOver ? " · Qua ngày" : "")), 3);
         Add(row, Cell(visit.Status switch
         {
@@ -118,9 +118,7 @@ public sealed partial class QueuePage : UserControl
         }
         if (NavigationPolicy.Allows(Screen.Appointments, user.Roles) &&
             visit.Status is "registered" or "waiting" or "in_progress" &&
-            visit.Code is string code && visit.FullName is string name &&
-            DateOnly.TryParseExact(visit.ServiceDate, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                DateTimeStyles.None, out var sourceDate))
+            visit.Code is string code && visit.FullName is string name && validSource)
         {
             var appointment = Button("Hẹn", $"Tạo lịch hẹn từ lượt {visit.QueueNumber} · {code}");
             appointment.Click += async (_, _) => await openAppointment(
