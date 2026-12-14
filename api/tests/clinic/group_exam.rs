@@ -1,6 +1,9 @@
 //! K25 acceptance through HTTP + disposable PostgreSQL. All values are synthetic.
 use super::*;
 
+#[path = "group_exam/patient_link.rs"]
+mod patient_link;
+
 const W: &str = "group-exam/command";
 const Q: &str = "group-exam/query";
 const HEADER: &str = "member_code,patient_code,full_name,birth_date";

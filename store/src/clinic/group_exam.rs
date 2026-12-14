@@ -92,6 +92,11 @@ pub enum Command {
     Admit {
         member_id: i64,
     },
+    LinkPatient {
+        member_id: i64,
+        patient_id: i64,
+        confirmed: bool,
+    },
     Pay(finance::Pay),
     Adjust(finance::Adjust),
 }
@@ -105,6 +110,7 @@ impl Command {
             Self::Batch { .. } => ("ksk.batch", Permission::GroupAdmin),
             Self::Import { .. } => ("ksk.import", Permission::GroupAdmin),
             Self::Admit { .. } => ("ksk.admit", Permission::GroupAdmin),
+            Self::LinkPatient { .. } => ("ksk.link_patient", Permission::GroupAdmin),
             Self::Pay(_) => ("ksk.pay", Permission::GroupCollect),
             Self::Adjust(_) => ("ksk.adjust", Permission::GroupAdjust),
         }
@@ -180,6 +186,11 @@ impl Session<'_> {
                 self.enter_ledger().await?;
                 self.ksk_admit(member_id).await?
             }
+            Command::LinkPatient {
+                member_id,
+                patient_id,
+                confirmed,
+            } => self.ksk_link_patient(member_id, patient_id, confirmed).await?,
             Command::Pay(x) => return self.ksk_pay(x).await,
             Command::Adjust(x) => return self.ksk_adjust(x).await,
         };
@@ -190,7 +201,10 @@ impl Session<'_> {
                 &[&self.user.id, &action, &id, &result],
             )
             .await?;
-        self.log_clinic(action, None, result["visit_id"].as_i64())
+        let patient = (action == "ksk.link_patient")
+            .then(|| result["patient_id"].as_i64())
+            .flatten();
+        self.log_clinic(action, patient, result["visit_id"].as_i64())
             .await?;
         Ok(result)
     }

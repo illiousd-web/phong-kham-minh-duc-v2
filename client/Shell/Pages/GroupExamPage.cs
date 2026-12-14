@@ -190,6 +190,7 @@ internal sealed partial class GroupExamPage : UserControl, IDisposable
             {
                 { Count: long count } => $"Đã nhập {count} thành viên.",
                 { VisitId: long visit } => $"Đã tiếp nhận · Lượt khám #{visit}.",
+                { PatientCode: string code } => $"Đã gắn hồ sơ {code}. Chọn Tiếp nhận để tạo lượt khám.",
                 { Remaining: Money remaining } => $"Đã ghi phiếu #{saved.Id} · Còn phải thu {remaining}.",
                 _ => $"Đã lưu thành công · #{saved.Id}."
             };

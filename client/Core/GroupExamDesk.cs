@@ -11,6 +11,8 @@ public sealed class GroupError(string message, string field = "") : Exception(me
     // K25 validation is not necessarily a missing reason (the legacy 422 hint).
     public static string MessageFor(ClinicProblem problem) => problem switch
     {
+        { Problem.Code: "GROUP_PATIENT_MATCH_REQUIRED" } =>
+            "Đã có hồ sơ bệnh nhân gần trùng. Chọn Đối chiếu lại hồ sơ K3 trước khi tiếp nhận.",
         { Status: 400 or 409 or 422, Problem.Message: { Length: > 0 } text } => text,
         { Status: 422 } => "Kiểm tra dữ liệu khám đoàn trước khi gửi.",
         _ => problem.UserMessage
@@ -38,13 +40,24 @@ public sealed record GroupPerson(string MemberCode, string? PatientCode, string 
 {
     public override string ToString() => nameof(GroupPerson);
 }
+public sealed record GroupCandidate(long PatientId, string PatientCode, string FullName, string? BirthDate,
+    string? PhoneMasked, [property: JsonRequired] bool Linkable)
+{
+    public override string ToString() => nameof(GroupCandidate);
+    public string Label => $"{PatientCode} · {FullName}\nNgày sinh: {GroupRules.Display(BirthDate)} · Điện thoại: " +
+        (string.IsNullOrWhiteSpace(PhoneMasked) ? "—" : PhoneMasked);
+}
+public sealed record GroupCandidates(GroupCandidate[] Items, bool Truncated);
 public sealed record GroupIssue(long Row, string Column, string Message);
 public sealed record GroupPreview(long Total, GroupPerson[] Items, GroupIssue[] Errors)
 {
     public bool Valid => Errors.Length == 0 && Total is >= 1 and <= 500 && Items.Length == Total;
 }
 public sealed record GroupResult([property: JsonRequired] long Id, long? Count, long? VisitId, long? PatientId,
-    long? BatchId, string? Kind, Money? Amount, Money? Remaining);
+    long? BatchId, string? Kind, Money? Amount, Money? Remaining, string? PatientCode = null)
+{
+    public override string ToString() => nameof(GroupResult);
+}
 public sealed record GroupPosting(long Id, long BatchId, string Kind, long? OriginalId, string? Method,
     [property: JsonRequired] Money Amount, string? TransactionCode, string? Note, long ActorId,
     string ActorName, DateTimeOffset CreatedAt, [property: JsonRequired] Money Refundable);
@@ -140,7 +153,9 @@ public sealed class GroupExamDesk(ClinicApi api, Func<string, string, string, Ta
     private (long Batch, string Csv, GroupPreview Preview)? staged;
     private (long Batch, GroupBalance Balance)? account;
 
-    public void Clear() { staged = null; account = null; }
+    private (GroupMember Member, GroupCandidates Matches)? patients;
+
+    public void Clear() { staged = null; account = null; patients = null; }
 
     private static void Require(bool allowed)
     {
@@ -292,9 +307,52 @@ public sealed class GroupExamDesk(ClinicApi api, Func<string, string, string, Ta
         return saved;
     }
 
+    private static bool Unlinked(GroupMember m) => m.Id > 0 && m.BatchId > 0 && m.Status == "pending" &&
+        m.VisitId is null && m.PatientId is null && string.IsNullOrEmpty(m.PatientCode);
+
+    public async Task<GroupCandidates> CandidatesAsync(GroupMember member, CancellationToken ct)
+    {
+        Require(Operations && Unlinked(member));
+        patients = null;
+        var matches = await api.GroupQueryAsync<GroupCandidates>(
+            new { action = "patient_candidates", member_id = member.Id }, ct);
+        ct.ThrowIfCancellationRequested();
+        if (matches.Items is null || matches.Items.Length > 50 ||
+            matches.Items.Any(p => p is null || p.PatientId <= 0 || string.IsNullOrWhiteSpace(p.PatientCode) ||
+                string.IsNullOrWhiteSpace(p.FullName)) ||
+            matches.Items.Select(p => p.PatientId).Distinct().Count() != matches.Items.Length)
+            throw new JsonException();
+        patients = (member, matches with { Items = matches.Items.ToArray() });
+        return matches;
+    }
+
+    public async Task<GroupResult?> LinkPatientAsync(GroupMember member, GroupCandidate? candidate, CancellationToken ct)
+    {
+        Require(Operations && Unlinked(member));
+        if (candidate is not { Linkable: true } || patients is not { } p ||
+            !ReferenceEquals(member, p.Member) || !p.Matches.Items.Any(c => ReferenceEquals(c, candidate)))
+            throw new GroupError("Chọn hồ sơ hợp lệ từ danh sách đối chiếu của đúng thành viên.");
+        var saved = await SendAsync("Gắn hồ sơ bệnh nhân có sẵn?",
+            $"Thành viên {member.MemberCode} · {member.FullName} · {GroupRules.Display(member.BirthDate)}\n" +
+            $"Hồ sơ K3: {candidate.Label}\nChỉ gắn khi đã xác minh đúng người. Bước này chưa tạo lượt khám.",
+            "Xác nhận gắn hồ sơ", new { action = "link_patient", member_id = member.Id,
+                patient_id = candidate.PatientId, confirmed = true }, ct);
+        if (saved is not null && (saved.Id != member.Id || saved.BatchId != member.BatchId ||
+            saved.PatientId != candidate.PatientId || saved.PatientCode != candidate.PatientCode || saved.VisitId is not null))
+            throw new JsonException();
+        return saved;
+    }
+
     public async Task<GroupResult?> AdmitAsync(GroupMember member, CancellationToken ct)
     {
         Require(Operations && member.Id > 0 && member.Status == "pending" && member.VisitId is null);
+        if (member.PatientId is null)
+        {
+            if (!Unlinked(member) || patients is not { } p || !ReferenceEquals(member, p.Member) ||
+                p.Matches.Truncated || p.Matches.Items.Length != 0)
+                throw new GroupError("Đối chiếu hồ sơ K3 trước khi tiếp nhận.");
+        }
+        else Require(member.PatientId > 0 && !string.IsNullOrWhiteSpace(member.PatientCode));
         var saved = await SendAsync("Tiếp nhận thành viên?", $"{member.MemberCode} · {member.FullName} · {GroupRules.Display(member.BirthDate)}\n" +
             (string.IsNullOrEmpty(member.PatientCode) ? "Tạo hồ sơ bệnh nhân mới." : $"Mã bệnh nhân: {member.PatientCode}"),
             "Tạo lượt khám", new { action = "admit", member_id = member.Id }, ct);

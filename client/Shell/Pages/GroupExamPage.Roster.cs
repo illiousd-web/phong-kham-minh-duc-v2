@@ -26,7 +26,7 @@ internal sealed partial class GroupExamPage
             right.Children.Add(Text("Nhập CSV UTF-8 · tối đa 500 dòng dữ liệu, 256 KiB. Dòng đầu:", true));
             right.Children.Add(Text("member_code,patient_code,full_name,birth_date"));
             right.Children.Add(Text("Ngày sinh yyyy-MM-dd hoặc để trống. Hồ sơ đã có: điền mã bệnh nhân. " +
-                "Để trống mã chỉ khi cần lập hồ sơ mới lúc tiếp nhận.", true));
+                "Nếu chưa có mã, đối chiếu hồ sơ K3 trước khi tiếp nhận.", true));
             right.Children.Add(Link("Chọn tệp CSV và xem trước", () => PickRoster(batch)));
         }
         if (desk.Finance)
@@ -83,13 +83,48 @@ internal sealed partial class GroupExamPage
             $"{GroupRules.Display(m.BirthDate)} · {GroupRules.Status(m.Status)}",
         m => Member(batch, m), ["pending", "admitted"]);
 
-    private Task Member(GroupBatch batch, GroupMember member)
+    private async Task Member(GroupBatch batch, GroupMember member)
     {
         Edit(BatchLabel(batch));
         right.Children.Add(Text($"{member.MemberCode} · {member.FullName} · {GroupRules.Display(member.BirthDate)}\n" +
-            $"{member.PatientCode} · {GroupRules.Status(member.Status)}"));
+            $"{member.PatientCode ?? "Chưa gắn hồ sơ"} · {GroupRules.Status(member.Status)}"));
         if (member.Status == "pending" && member.VisitId is null)
+        {
+            if (member.PatientId is null)
+            {
+                right.Children.Add(Link("Đối chiếu lại hồ sơ K3", () => Member(batch, member)));
+                var matches = await desk.CandidatesAsync(member, scope);
+                if (scope.IsCancellationRequested) return;
+                if (matches.Items.Length > 0 || matches.Truncated)
+                {
+                    right.Children.Add(Text("Có hồ sơ gần trùng. Kiểm tra mã, họ tên, ngày sinh và số điện thoại đã che. " +
+                        "Chỉ chọn khi xác minh được đúng người. Nếu chưa rõ, quay lại, không gắn hồ sơ."));
+                    if (matches.Truncated)
+                        right.Children.Add(Text("Chỉ hiện tối đa 50 hồ sơ. Nếu không thấy người cần tìm, " +
+                            "đề nghị bộ phận tiếp đón kiểm tra hồ sơ K3."));
+                    foreach (var candidate in matches.Items)
+                    {
+                        right.Children.Add(Text(candidate.Label));
+                        if (!candidate.Linkable)
+                        {
+                            right.Children.Add(Text("Không thể gắn: hồ sơ thiếu ngày sinh cần đối chiếu hoặc đã có thành viên khác trong đợt.", true));
+                            continue;
+                        }
+                        Submit($"Chọn hồ sơ {candidate.PatientCode} để đối chiếu",
+                            () => desk.LinkPatientAsync(member, candidate, scope), async () =>
+                            {
+                                await refresh();
+                                if (!scope.IsCancellationRequested)
+                                    await Member(batch, member with { PatientCode = candidate.PatientCode, PatientId = candidate.PatientId });
+                            });
+                    }
+                    right.Children.Add(Link("Quay lại danh sách", () => refresh()));
+                    return;
+                }
+                right.Children.Add(Text("Chưa thấy hồ sơ trùng. Tiếp nhận sẽ lập hồ sơ mới.", true));
+            }
             Submit("Tiếp nhận vào đợt khám", () => desk.AdmitAsync(member, scope));
+        }
         else if (member.VisitId is > 0)
             right.Children.Add(Link($"Mở hồ sơ đoàn · Lượt #{member.VisitId}", async () =>
             {
@@ -99,6 +134,5 @@ internal sealed partial class GroupExamPage
                 right.Children.Add(Text($"{row.MemberCode} · BN {row.PatientCode}\n{row.FullName}\n" +
                     $"Ngày sinh: {GroupRules.Display(row.BirthDate)}\n{GroupRules.Status(row.Status)}"));
             }));
-        return Task.CompletedTask;
     }
 }

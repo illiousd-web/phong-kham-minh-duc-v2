@@ -14,6 +14,8 @@ internal static class K25Cases
         yield return ("K25: scoped paged POST, explicit row selection, member + visit identity", Members);
         yield return ("K25: exact CSV preview, row errors, invalidated or cross-batch import blocked", Roster);
         yield return ("K25: admission pinned to member; no automatic retry or unsafe confirmation", Admission);
+        yield return ("K25: choose K3 match, cancel, confirm link then admit separately", Match);
+        yield return ("K25: restricted, missing, stale or uncertain K3 match fails closed", MatchSafety);
         yield return ("K25: partial/full payments, bounded refunds, cancellations and stale balances", Money);
         yield return ("K25: K16 labels, aggregate scopes, inconsistent balances fail closed", Totals);
         yield return ("K25: K21 receipt A4 only and guarded F4 through posting id", Print);
@@ -159,6 +161,71 @@ internal static class K25Cases
         Check(server.Keys.Count == 2, "never automatically replay a lost response");
     }
 
+    private static async Task Match()
+    {
+        using var server = new Server("ksk") { Confirm = false };
+        var desk = await server.Open();
+        var person = Person with { PatientId = null, PatientCode = null };
+        server.Reply = new GroupCandidates([
+            new(8, "BN00000008", person.FullName, "2000-01-01", "***111", true),
+            new(9, "BN00000009", person.FullName, "1999-12-31", "***222", true)], false);
+        var matches = await desk.CandidatesAsync(person, default);
+        Check(server.At("action") == "patient_candidates" && server.Id("member_id") == person.Id &&
+            server.Calls == 1 && server.Keys.Count == 0 && server.Prompts == 0, "query never links or admits");
+        var choice = matches.Items[1];
+        Check(choice.Label.Contains("***222") && choice.Label.Contains("31/12/1999") &&
+            !choice.ToString().Contains(choice.FullName), "distinguish without PII in diagnostic output");
+        await Reject<GroupError>(() => desk.AdmitAsync(person, default));
+        await Reject<GroupError>(() => desk.LinkPatientAsync(person, null, default));
+        Check(await desk.LinkPatientAsync(person, choice, default) is null && server.Prompts == 1 &&
+            server.Keys.Count == 0 && server.Calls == 1, "cancel has no side effects");
+        server.Confirm = true;
+        server.Reply = new { id = 15, batch_id = 14, patient_id = 9, patient_code = "BN00000009" };
+        var linked = await desk.LinkPatientAsync(person, choice, default);
+        Check(linked?.PatientCode == Person.PatientCode && server.Id("member_id") == 15 &&
+            server.At("action") == "link_patient" && server.Id("patient_id") == 9 &&
+            server.Body.GetProperty("confirmed").GetBoolean() && server.Body.EnumerateObject().Count() == 4 &&
+            server.Keys.Count == 1 && server.Calls == 2, "confirmed selection sends only identifiers; no auto admission");
+        await Reject<GroupError>(() => desk.LinkPatientAsync(person, choice, default));
+        server.Reply = new { id = 15, batch_id = 14, patient_id = 9, visit_id = 18 };
+        var admitted = await desk.AdmitAsync(Person, default);
+        Check(admitted?.VisitId == 18 && admitted.PatientId == 9 && server.At("action") == "admit" &&
+            server.Keys.Count == 2 && server.Calls == 3, "separate admission linked to correct K3 record");
+    }
+
+    private static async Task MatchSafety()
+    {
+        var person = Person with { PatientId = null, PatientCode = null };
+        var candidate = new GroupCandidate(9, "BN00000009", person.FullName, null, null, false);
+        using var cashier = new Server("cashier");
+        var other = await cashier.Open();
+        await Reject<GroupError>(() => other.CandidatesAsync(person, default));
+        await Reject<GroupError>(() => other.LinkPatientAsync(person, candidate, default));
+        Check(cashier.Calls == 0, "no unauthorized query/write");
+        using var server = new Server("manager") { Reply = new GroupCandidates([candidate], false) };
+        var desk = await server.Open();
+        await Reject<GroupError>(() => desk.CandidatesAsync(Person, default));
+        var matches = await desk.CandidatesAsync(person, default);
+        await Reject<GroupError>(() => desk.LinkPatientAsync(person, matches.Items.Single(), default));
+        await Reject<GroupError>(() => desk.LinkPatientAsync(person, candidate with { Linkable = true }, default));
+        await Reject<GroupError>(() => desk.AdmitAsync(person, default));
+        server.Reply = new GroupCandidates([candidate with { Linkable = true }], false);
+        var only = (await desk.CandidatesAsync(person, default)).Items.Single();
+        await Reject<GroupError>(() => desk.LinkPatientAsync(person with { Id = 38 }, only, default));
+        desk.Clear();
+        await Reject<GroupError>(() => desk.LinkPatientAsync(person, only, default));
+        server.Reply = new GroupCandidates([], true);
+        await desk.CandidatesAsync(person, default);
+        await Reject<GroupError>(() => desk.AdmitAsync(person, default));
+        Check(server.Keys.Count == 0 && server.Prompts == 0, "no bypass or silent selection");
+        server.Reply = new GroupCandidates([], false);
+        await desk.CandidatesAsync(person, default);
+        server.Reply = new { id = 15, batch_id = 14, patient_id = 78, visit_id = 19 };
+        Check((await desk.AdmitAsync(person, default))?.PatientId == 78, "empty result permits normal registration");
+        var changed = new ClinicProblem(409, new ApiProblem { Code = "GROUP_PATIENT_MATCH_REQUIRED" });
+        Check(GroupError.MessageFor(changed).Contains("Đối chiếu lại hồ sơ K3"), "race directs operator to reload");
+    }
+
     private static async Task Money()
     {
         foreach (var (kind, amount, method) in new[] { ("pay", 80, "cash"), ("pay", 150, "transfer"),
@@ -222,6 +289,8 @@ internal static class K25Cases
         var shell = File.ReadAllText("client/Shell/MainWindow.xaml.cs");
         Check(page.Contains("GroupError.MessageFor(p)") && roster.Contains("issue.Row") && roster.Contains("issue.Column") &&
             page.Contains("GridUnitType.Star") && page.Contains("ScrollBarVisibility.Auto") &&
+            roster.Contains("desk.CandidatesAsync") && roster.Contains("desk.LinkPatientAsync") &&
+            roster.Contains("!candidate.Linkable") && roster.Contains("Đối chiếu lại hồ sơ K3") &&
             page.Contains("AccountConfirmation.ShowAsync") && page.Contains("SuppressEnter(button)") &&
             shell.Contains("Screen.GroupExam => groupExamPage = new GroupExamPage") &&
             shell.Contains("groupExamPage?.Dispose()") && payment.Contains("PrintKind.KskReceipt, posting.Id") &&

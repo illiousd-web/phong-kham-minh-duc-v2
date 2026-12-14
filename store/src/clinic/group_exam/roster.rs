@@ -276,6 +276,95 @@ impl Session<'_> {
         Ok(json!({"id":batch,"count":inserted}))
     }
 
+    // Use the same active-roster scope as admission. The write path locks the
+    // batch and member before looking at the chosen patient, as admission does.
+    async fn ksk_unlinked_member(&self, member: i64, write: bool) -> Result<Row> {
+        let lock = if write {
+            " FOR UPDATE OF b,m FOR SHARE OF c,co"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT m.patient_id,m.visit_id,m.search_name,m.birth_date,m.batch_id
+             FROM v2.ksk_members m JOIN v2.ksk_batches b ON b.id=m.batch_id
+             JOIN v2.ksk_contracts c ON b.contract_id=c.id JOIN v2.ksk_companies co ON c.company_id=co.id
+             WHERE m.id=$1 AND c.status='active' AND co.active{lock}"
+        );
+        let row = self
+            .tx
+            .query_opt(&sql, &[&member])
+            .await?
+            .ok_or_else(|| invalid(STATE))?;
+        if row.get::<_, Option<i64>>(0).is_some() || row.get::<_, Option<i64>>(1).is_some() {
+            return Err(invalid(STATE));
+        }
+        Ok(row)
+    }
+
+    pub(super) async fn ksk_patient_candidates(&self, member: i64) -> Result<Value> {
+        self.require(Permission::GroupAdmin)?;
+        let row = self.ksk_unlinked_member(member, false).await?;
+        let search: &str = row.get(2);
+        let birth: Option<Date> = row.get(3);
+        let batch: i64 = row.get(4);
+        // CSV carries no phone. Use the name + DOB branch of K3 when DOB is
+        // known, plus K25's conservative check for missing dates. Expose only
+        // K3's masked contact projection, never unrelated patient data.
+        let rows = self.tx.query(
+            "SELECT p.id,p.code,p.full_name,p.birth_date,
+                    CASE WHEN p.phone IS NOT NULL THEN '***'||right(p.phone,3) END,
+                    (($2::date IS NULL OR p.birth_date=$2) IS TRUE AND
+                     NOT EXISTS(SELECT 1 FROM v2.ksk_members m
+                                WHERE m.batch_id=$3 AND m.patient_id=p.id)) AS linkable
+             FROM v2.patients p WHERE p.search_name=$1
+               AND ($2::date IS NULL OR p.birth_date IS NULL OR p.birth_date=$2)
+             ORDER BY (p.birth_date=$2) DESC NULLS LAST,p.id LIMIT 51",
+            &[&search, &birth, &batch],
+        ).await?;
+        let items: Vec<_> = rows
+            .iter()
+            .take(50)
+            .map(|r| {
+                json!({"patient_id":r.get::<_,i64>(0),"patient_code":r.get::<_,&str>(1),
+                       "full_name":r.get::<_,&str>(2),"birth_date":r.get::<_,Option<Date>>(3).map(|d| d.to_string()),
+                       "phone_masked":r.get::<_,Option<&str>>(4),"linkable":r.get::<_,bool>(5)})
+            })
+            .collect();
+        Ok(json!({"items":items,"truncated":rows.len()>50}))
+    }
+
+    pub(super) async fn ksk_link_patient(
+        &self,
+        member: i64,
+        patient: i64,
+        confirmed: bool,
+    ) -> Result<Value> {
+        self.require(Permission::GroupAdmin)?;
+        if !confirmed {
+            return Err(invalid("confirmed"));
+        }
+        let row = self.ksk_unlinked_member(member, true).await?;
+        let search: &str = row.get(2);
+        let birth: Option<Date> = row.get(3);
+        let batch: i64 = row.get(4);
+        let chosen = self.tx.query_opt(
+            "SELECT code FROM v2.patients WHERE id=$1 AND search_name=$2
+               AND ($3::date IS NULL OR birth_date=$3) FOR SHARE",
+            &[&patient, &search, &birth],
+        ).await?.ok_or_else(|| invalid(STALE))?;
+        let code: &str = chosen.get(0);
+        let changed = self.tx.execute(
+            "UPDATE v2.ksk_members SET patient_id=$1
+             WHERE id=$2 AND patient_id IS NULL AND visit_id IS NULL",
+            &[&patient, &member],
+        ).await.map_err(duplicate)?;
+        if changed != 1 {
+            return Err(invalid(STALE));
+        }
+        Ok(json!({"id":member,"batch_id":batch,"patient_id":patient,"patient_code":code,
+                  "previous_patient_id":null,"status":"pending"}))
+    }
+
     pub(super) async fn ksk_admit(&self, member: i64) -> Result<Value> {
         self.require(Permission::GroupAdmin)?;
         let r=self.tx.query_opt("SELECT m.patient_id,m.visit_id,m.full_name,m.search_name,m.birth_date,b.id
@@ -304,7 +393,7 @@ impl Session<'_> {
                     )
                     .await?;
                 if self.tx.query_opt("SELECT 1 FROM v2.patients WHERE search_name=$1 AND ($2::date IS NULL OR birth_date IS NULL OR birth_date=$2) LIMIT 1",
-                    &[&search,&birth]).await?.is_some(){return Err(invalid("GROUP_DUPLICATE"));}
+                    &[&search,&birth]).await?.is_some(){return Err(invalid("GROUP_PATIENT_MATCH_REQUIRED"));}
                 let p = Patient {
                     full_name: r.get(2),
                     birth_date: birth.map(|d| d.to_string()),

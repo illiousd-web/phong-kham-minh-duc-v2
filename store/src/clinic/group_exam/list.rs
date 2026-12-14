@@ -25,6 +25,7 @@ enum Query {
     Members(Filter),
     Record { member_id: i64, visit_id: i64 },
     Preview { batch_id: i64, csv: String },
+    PatientCandidates { member_id: i64 },
     Balance(finance::Balance),
 }
 
@@ -47,6 +48,7 @@ impl Session<'_> {
         let query: Query = serde_json::from_value(body).map_err(|_| invalid("data"))?;
         let (f,sql)=match query {
             Query::Balance(x)=>return self.ksk_balance(x).await,
+            Query::PatientCandidates { member_id } => return self.ksk_patient_candidates(member_id).await,
             Query::Companies(f)=>(f,"SELECT co.id,co.code,co.name,co.version,co.active,
                 CASE WHEN a.admin THEN co.tax_code END tax_code, CASE WHEN a.admin THEN co.address END address,
                 CASE WHEN a.admin THEN co.contact END contact, CASE WHEN a.admin THEN co.phone END phone,

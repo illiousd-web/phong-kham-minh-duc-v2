@@ -693,6 +693,11 @@ fn failure(e: Error) -> Response {
                     code,
                     "Mã hoặc hồ sơ khám đoàn đã tồn tại.",
                 ),
+                "GROUP_PATIENT_MATCH_REQUIRED" => (
+                    StatusCode::CONFLICT,
+                    code,
+                    "Có hồ sơ bệnh nhân gần trùng. Hãy tải lại danh sách ứng viên, đối chiếu và xác nhận gắn hồ sơ có sẵn.",
+                ),
                 "GROUP_STATE" => (
                     StatusCode::CONFLICT,
                     code,
@@ -729,6 +734,7 @@ fn failure(e: Error) -> Response {
                         "email" => "Địa chỉ email không hợp lệ.",
                         "name" | "full_name" => "Nhập tên hợp lệ, không vượt độ dài cho phép.",
                         "csv" => "Chọn tệp CSV UTF-8 hợp lệ trong giới hạn cho phép.",
+                        "confirmed" => "Cần xác nhận rõ trước khi gắn hồ sơ bệnh nhân.",
                         _ => "Kiểm tra trường dữ liệu của hồ sơ khám đoàn.",
                     },
                 ),

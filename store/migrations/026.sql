@@ -101,7 +101,7 @@ CREATE TABLE v2.ksk_events (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     actor_id bigint NOT NULL REFERENCES v2.users(id),
     occurred_at timestamptz NOT NULL DEFAULT v2.clinic_now(),
-    action text NOT NULL CHECK(action IN ('ksk.company','ksk.package','ksk.contract','ksk.transition','ksk.batch','ksk.import','ksk.admit')),
+    action text NOT NULL CHECK(action IN ('ksk.company','ksk.package','ksk.contract','ksk.transition','ksk.batch','ksk.import','ksk.admit','ksk.link_patient')),
     entity_id bigint NOT NULL CHECK(entity_id>0),
     details jsonb NOT NULL CHECK (jsonb_typeof(details)='object')
 );
@@ -120,4 +120,4 @@ ALTER TABLE v2.request_receipts DROP CONSTRAINT request_receipts_operation_check
          'cls.adjustment.request','cls.adjustment.decide','lab.enter','lab.approve',
          'imaging.upload','imaging.save','imaging.approve','imaging.settings','imaging.ecg',
          'appointments.create','appointments.reschedule','appointments.cancel','appointments.status',
-         'ksk.company','ksk.package','ksk.contract','ksk.transition','ksk.batch','ksk.import','ksk.admit','ksk.pay','ksk.adjust'));
+         'ksk.company','ksk.package','ksk.contract','ksk.transition','ksk.batch','ksk.import','ksk.admit','ksk.link_patient','ksk.pay','ksk.adjust'));
