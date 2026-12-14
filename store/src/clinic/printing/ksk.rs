@@ -93,6 +93,13 @@ impl Session<'_> {
     }
 }
 
+// Each rendered set gets a fresh opaque code, with no patient data embedded.
+pub(super) fn form03_set_code() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
+    Ok(hex::encode_upper(bytes))
+}
+
 // Project only the names required on the temporary administrative sheet.
 // A legacy free-text name with an apparent personal number is not a source
 // of identification data. Refuse the sheet; do not log or echo the value.

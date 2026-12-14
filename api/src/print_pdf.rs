@@ -177,7 +177,28 @@ fn text(
         .end_text();
 }
 
-pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> Result<Vec<u8>> {
+pub(crate) fn render(
+    doc: &Document,
+    paper: Paper,
+    mark: Mark,
+    issue: &str,
+    set_code: Option<&str>,
+) -> Result<Vec<u8>> {
+    render_with_page_input(doc, paper, mark, issue, set_code, |pages| pages)
+}
+
+fn render_with_page_input(
+    doc: &Document,
+    paper: Paper,
+    mark: Mark,
+    issue: &str,
+    set_code: Option<&str>,
+    page_input: impl FnOnce(Vec<form03::Page>) -> Vec<form03::Page>,
+) -> Result<Vec<u8>> {
+    if doc.provisional_ksk != set_code.is_some() || set_code.is_some_and(|c| !form03::valid_code(c))
+    {
+        return Err(form03::INVALID_SET);
+    }
     let (w, h) = paper.size_mm();
     let (width, height) = (w * 72.0 / 25.4, h * 72.0 / 25.4);
     let cancelled = doc.visit_cancelled || doc.appointment_cancelled;
@@ -199,7 +220,7 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
         if !matches!(paper, Paper::A4) || lines.len() > form03::MAX_ADMIN_LINES {
             return Err(Error::Print("PRINT_TOO_LONG"));
         }
-        form03::PAGES
+        form03::PAGES as i32
     } else {
         lines.len().div_ceil(lines_per_page) as i32
     };
@@ -208,6 +229,7 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
         .kids((0..n).map(|i| Ref::new(8 + 2 * i)))
         .count(n);
     let mut used = BTreeMap::new();
+    let mut form_pages = Vec::new();
     for i in 0..n as usize {
         let page = Ref::new(8 + 2 * i as i32);
         let body = Ref::new(9 + 2 * i as i32);
@@ -256,8 +278,9 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
             text(&mut c, &f, &mut used, height - offset, 13.0, "TỰ DUYỆT");
         }
         c.set_fill_rgb(0.05, 0.08, 0.11);
-        if doc.provisional_ksk {
-            form03::paint(&mut c, &f, &mut used, height, i, &lines);
+        if let Some(code) = set_code {
+            form03::paint(&mut c, &f, &mut used, height, i, &lines)?;
+            form_pages.push(form03::Page::finish(c, &f, &mut used, height, code, i));
         } else {
             let rows = &lines[i * lines_per_page..lines.len().min((i + 1) * lines_per_page)];
             for (row, line) in rows.iter().enumerate() {
@@ -270,16 +293,24 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
                     line,
                 );
             }
+            text(
+                &mut c,
+                &f,
+                &mut used,
+                30.0,
+                9.0,
+                &format!("Trang {}/{} · {}", i + 1, n, paper.code()),
+            );
+            pdf.stream(body, &c.finish());
         }
-        text(
-            &mut c,
-            &f,
-            &mut used,
-            30.0,
-            9.0,
-            &format!("Trang {}/{} · {}", i + 1, n, paper.code()),
-        );
-        pdf.stream(body, &c.finish());
+    }
+    if let Some(code) = set_code {
+        for (i, body) in form03::assemble(code, page_input(form_pages))?
+            .iter()
+            .enumerate()
+        {
+            pdf.stream(Ref::new(9 + 2 * i as i32), body);
+        }
     }
     let mut image = pdf.image_xobject(logo_id, &logo.compressed);
     image.filter(Filter::FlateDecode);

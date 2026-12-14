@@ -175,6 +175,10 @@ pub struct Packet {
     pub printed_at: Option<String>,
     pub appointment_preview_day: Option<String>,
 }
+pub struct Form03Output<T> {
+    pub set_code: String,
+    pub rendered: T,
+}
 struct Source {
     visit: Option<i64>,
     revision: String,
@@ -592,12 +596,13 @@ impl Session<'_> {
         })
     }
 
-    pub async fn document_print(
+    pub async fn document_print<T>(
         &self,
         target: Target,
         issue: Option<Issue>,
         validate_form03_text: fn(&Document) -> Result<()>,
-    ) -> Result<Packet> {
+        render_form03: impl FnOnce(&Document, Paper, &str, i64, Option<&str>) -> Result<T>,
+    ) -> Result<(Packet, Option<Form03Output<T>>)> {
         if !(matches!(target.kind, Kind::Lab | Kind::Imaging)
             && Permission::Reception.allows(&self.user.roles))
         {
@@ -745,7 +750,7 @@ impl Session<'_> {
         // latest locked visit state and is recorded in this new issue only.
         document.visit_cancelled = cancelled;
         document.appointment_cancelled = appointment_cancelled;
-        let canonical = serde_json::to_value(&document).map_err(|_| Error::Unavailable)?;
+        let mut canonical = serde_json::to_value(&document).map_err(|_| Error::Unavailable)?;
         if canonical.to_string().len() > 512 * 1024 {
             return Err(Error::Print("PRINT_TOO_LONG"));
         }
@@ -772,7 +777,7 @@ impl Session<'_> {
             )))
         };
         let fingerprint = fingerprint_for(&document)?;
-        let (count, printed_at) = if let Some(req) = issue {
+        let issue_count = if let Some(req) = issue {
             // A financial document can be issued if cancellation alone won
             // the race since preview. Never accept other stale source/paper/
             // count changes; the new PDF always carries the server label.
@@ -788,7 +793,42 @@ impl Session<'_> {
             if req.expected_count != prior || req.reprint != (prior > 0) || !same_version {
                 return Err(Error::Print("PRINT_CHANGED"));
             }
-            let n = prior.checked_add(1).ok_or(Error::Unavailable)?;
+            Some(prior.checked_add(1).ok_or(Error::Unavailable)?)
+        } else {
+            None
+        };
+        // An issue and its PDF must use exactly the same timestamp. Preview
+        // renders too, but never reserves a print number or writes metadata.
+        let mut form03_at: Option<time::OffsetDateTime> = None;
+        let form03 = if document.provisional_ksk {
+            let local_at: Option<String> = if issue_count.is_some() {
+                let row = self.tx.query_one(
+                    "SELECT at,to_char(at AT TIME ZONE 'Asia/Ho_Chi_Minh','DD/MM/YYYY HH24:MI:SS')
+                     FROM (SELECT v2.clinic_now() AS at) AS t", &[]
+                ).await?;
+                form03_at = Some(row.get(0));
+                Some(row.get(1))
+            } else {
+                None
+            };
+            let set_code = ksk::form03_set_code()?;
+            // Render the full verified set BEFORE reserving any SQL identity.
+            // Only the successful bytes are subsequently returned to the API.
+            let rendered = render_form03(
+                &document,
+                paper,
+                &set_code,
+                issue_count.unwrap_or(prior),
+                local_at.as_deref(),
+            )?;
+            if issue_count.is_some() {
+                canonical["form03_set_code"] = json!(set_code);
+            }
+            Some(Form03Output { set_code, rendered })
+        } else {
+            None
+        };
+        let (count, printed_at) = if let Some(n) = issue_count {
             match target.kind {
                 Kind::ServiceReceipt => self.advance_service_print(id, cancelled).await?,
                 Kind::DrugReceipt => {
@@ -798,10 +838,10 @@ impl Session<'_> {
                 _ => (),
             }
             let row = self.tx.query_one(
-                "INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot,paper)
-                 VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+                "INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot,paper,printed_at)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,coalesce($9::timestamptz,v2.clinic_now()))
                  RETURNING id,to_char(printed_at AT TIME ZONE 'Asia/Ho_Chi_Minh','DD/MM/YYYY HH24:MI:SS')",
-                &[&code,&id,&src.visit,&src.revision,&n,&self.user.id,&canonical,&paper.code()]).await?;
+                &[&code,&id,&src.visit,&src.revision,&n,&self.user.id,&canonical,&paper.code(),&form03_at]).await?;
             let action = if n == 1 {
                 "print.issue"
             } else {
@@ -833,13 +873,16 @@ impl Session<'_> {
         } else {
             None
         };
-        Ok(Packet {
-            paper,
-            document,
-            count,
-            preview_version: fingerprint,
-            printed_at,
-            appointment_preview_day,
-        })
+        Ok((
+            Packet {
+                paper,
+                document,
+                count,
+                preview_version: fingerprint,
+                printed_at,
+                appointment_preview_day,
+            },
+            form03,
+        ))
     }
 }

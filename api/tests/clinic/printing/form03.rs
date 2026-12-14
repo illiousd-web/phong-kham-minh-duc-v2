@@ -23,10 +23,45 @@ async fn setup(a: &App, actor: &str) -> (i64, i64) {
     (r.get(0), r.get(1))
 }
 
+async fn add_fake(a: &App, actor: &str, suffix: i64, name: &str) -> i64 {
+    let id = a.db.query_one("INSERT INTO v2.ksk_members(batch_id,member_code,full_name,search_name,birth_date,amount)
+      SELECT id,$1,$2,$1,'2000-02-29',amount FROM v2.ksk_batches RETURNING id",
+      &[&format!("GIA{suffix}"),&name]).await.unwrap().get(0);
+    a.post(
+        actor,
+        "group-exam/command",
+        json!({"action":"admit","member_id":id}),
+    )
+    .await;
+    id
+}
+
+fn inspect_set(v: &Value) -> (String, &str) {
+    assert_eq!(v["paper"], "A4");
+    let code = v["form03_set_code"].as_str().unwrap();
+    assert_eq!(code.len(), 32);
+    assert!(code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')));
+    let text = text_from_pdf(v);
+    let mut tail = text.as_str();
+    let label = format!("Mã bộ: {code}");
+    for page in 1..=4 {
+        let end = format!(
+            "Trang {page}/4 · A4
+"
+        );
+        let (stream, rest) = tail.split_once(&end).expect("next A4 page");
+        assert_eq!(stream.matches("Mã bộ:").count(), 1);
+        assert_eq!(stream.matches(&label).count(), 1);
+        assert_eq!(stream.matches(WARNING).count(), 1);
+        tail = rest;
+    }
+    assert!(tail.is_empty());
+    (text, code)
+}
+
 fn inspect(v: &Value) -> String {
     assert_eq!(v["paper"], "A4");
-    let text = text_from_pdf(v);
-    assert_eq!(text.matches(WARNING).count(), 4);
+    let (text, _) = inspect_set(v);
     for part in [
         "MẪU 03",
         "Họ và tên: Người GIẢ Một",
@@ -152,6 +187,8 @@ async fn k26_unauthorized_wrong_paper_unknown_identifiers_cancelled_first_issue_
         "cccd",
         "identity_number",
         "signature",
+        "form03_set_code",
+        "pages",
         "visit_id",
         "patient_id",
         "q",
@@ -263,18 +300,6 @@ async fn k26_bad_print_name_rejected_before_reserving_an_issue_number() {
     let u = a.actor("ksk").await;
     let (member, _) = setup(&a, &u).await;
     let prior_preview = a.get(&u, &path(KIND, member)).await;
-    async fn add_fake(a: &App, actor: &str, suffix: i64, name: &str) -> i64 {
-        let id = a.db.query_one("INSERT INTO v2.ksk_members(batch_id,member_code,full_name,search_name,birth_date,amount)
-          SELECT id,$1,$2,$1,'2000-02-29',amount FROM v2.ksk_batches RETURNING id",
-          &[&format!("GIA{suffix}"),&name]).await.unwrap().get(0);
-        a.post(
-            actor,
-            "group-exam/command",
-            json!({"action":"admit","member_id":id}),
-        )
-        .await;
-        id
-    }
     // 例 used to fall back to '?'; a zero-width space used to disappear.
     for (suffix, invalid) in [
         (3, "Người GIẢ 例"),
@@ -349,4 +374,95 @@ async fn k26_frozen_bad_name_cannot_be_reprinted_using_current_source() {
       AND (SELECT last_value=1 FROM v2.document_prints_id_seq)",
     )
     .await;
+}
+
+#[tokio::test]
+async fn k26_two_fake_members_get_four_ordered_pages_and_distinct_preview_issue_reprint_codes() {
+    let a = App::start().await;
+    let u = a.actor("ksk").await;
+    let (member_a, _) = setup(&a, &u).await;
+    let member_b = add_fake(&a, &u, 3, "Người GIẢ Khác").await;
+    let url_a = path(KIND, member_a);
+    let url_b = path(KIND, member_b);
+    let (p_a, p_b) = tokio::join!(a.get(&u, &url_a), a.get(&u, &url_b));
+    let foreign_req = issue(KIND, member_b, &p_a);
+    let e = a.send(&u, "POST", ISSUE, "", foreign_req, 409).await;
+    assert_eq!(e["code"], "PRINT_CHANGED");
+    assert!(e.get("data_base64").is_none());
+
+    // Force the actual prepared-render failure at the authorized transaction
+    // boundary (the renderer test supplies genuine foreign page streams).
+    let target = serde_json::from_value(json!({"kind":KIND, "id":member_a})).unwrap();
+    let command = serde_json::from_value(issue(KIND, member_a, &p_a)).unwrap();
+    let mut db = store::connect(&std::env::var("V2_API_TEST_URL").unwrap())
+        .await
+        .unwrap();
+    let session = store::auth::Session::begin(&mut db, &u, store::auth::Permission::GroupAdmin)
+        .await
+        .unwrap();
+    let failure = session
+        .document_print(
+            target,
+            Some(command),
+            |_| Ok(()),
+            |_, _, _, _, _| Err::<(), _>(store::auth::Error::Print("KSK_FORM03_PAGE_SET")),
+        )
+        .await;
+    assert!(matches!(
+        failure,
+        Err(store::auth::Error::Print("KSK_FORM03_PAGE_SET"))
+    ));
+    // Even COMMIT here cannot record an issue or consume a sequence number.
+    session.commit().await.unwrap();
+    a.check(
+        "SELECT NOT EXISTS(SELECT FROM v2.document_prints)
+          AND NOT EXISTS(SELECT FROM v2.audit_log WHERE action IN ('print.issue','print.reissue'))
+          AND NOT (SELECT is_called FROM v2.document_prints_id_seq)",
+    )
+    .await;
+
+    let (first_a, first_b) = tokio::join!(
+        a.post(&u, ISSUE, issue(KIND, member_a, &p_a)),
+        a.post(&u, ISSUE, issue(KIND, member_b, &p_b))
+    );
+    let re_preview = a.get(&u, &url_a).await;
+    let repeat_a = a.post(&u, ISSUE, issue(KIND, member_a, &re_preview)).await;
+    let mut codes = std::collections::HashSet::new();
+    for (v, own, foreign) in [
+        (&p_a, "Người GIẢ Một", "Người GIẢ Khác"),
+        (&p_b, "Người GIẢ Khác", "Người GIẢ Một"),
+        (&first_a, "Người GIẢ Một", "Người GIẢ Khác"),
+        (&first_b, "Người GIẢ Khác", "Người GIẢ Một"),
+        (&re_preview, "Người GIẢ Một", "Người GIẢ Khác"),
+        (&repeat_a, "Người GIẢ Một", "Người GIẢ Khác"),
+    ] {
+        let (text, code) = inspect_set(v);
+        assert!(codes.insert(code));
+        assert!(text.split_once("Trang 1/4").unwrap().0.contains(own));
+        assert!(!text.split_once("Trang 1/4").unwrap().1.contains(own));
+        assert!(!text.contains(foreign));
+    }
+    let rows =
+        a.db.query(
+            "SELECT document_id,print_number,snapshot->>'form03_set_code'
+        FROM v2.document_prints ORDER BY document_id, print_number",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, (member, num, packet)) in rows.iter().zip([
+        (member_a, 1_i64, &first_a),
+        (member_a, 2, &repeat_a),
+        (member_b, 1, &first_b),
+    ]) {
+        assert_eq!(row.get::<_, i64>(0), member);
+        assert_eq!(row.get::<_, i64>(1), num);
+        assert_eq!(
+            row.get::<_, &str>(2),
+            packet["form03_set_code"].as_str().unwrap()
+        );
+    }
+    a.check("SELECT count(*)=3 FROM v2.audit_log WHERE action IN ('print.issue','print.reissue')")
+        .await;
 }

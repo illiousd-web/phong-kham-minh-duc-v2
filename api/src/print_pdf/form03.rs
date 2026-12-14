@@ -3,7 +3,74 @@
 //! signatures are unpopulated vector boxes, never AcroForm inputs or images.
 use super::*;
 
-pub(super) const PAGES: i32 = 4;
+pub(super) const PAGES: usize = 4;
+pub(super) const INVALID_SET: Error = Error::Print("KSK_FORM03_PAGE_SET");
+
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct Page {
+    set_code: String,
+    index: usize,
+    content: Vec<u8>,
+}
+
+impl Page {
+    // A page's visible code/ordinal and its routing metadata are written
+    // together. No caller can attach a different tag to finished bytes.
+    pub(super) fn finish(
+        mut c: Content,
+        font: &Face<'_>,
+        used: &mut BTreeMap<u16, char>,
+        height: f32,
+        set_code: &str,
+        index: usize,
+    ) -> Self {
+        c.save_state()
+            .transform([1., 0., 0., 1., 318. - MARGIN, 0.]);
+        text(
+            &mut c,
+            font,
+            used,
+            height - 103.,
+            8.5,
+            &format!("Mã bộ: {set_code}"),
+        );
+        c.restore_state();
+        text(
+            &mut c,
+            font,
+            used,
+            30.,
+            9.,
+            &format!("Trang {}/{PAGES} · A4", index + 1),
+        );
+        Self {
+            set_code: set_code.into(),
+            index,
+            content: c.finish().into_vec(),
+        }
+    }
+}
+
+pub(super) fn valid_code(code: &str) -> bool {
+    code.len() == 32 && code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+}
+
+// Verify against the server's expected code, never against a page supplied
+// to the assembler. Move payloads together with their original code/index.
+pub(super) fn assemble(expected: &str, pages: Vec<Page>) -> Result<[Vec<u8>; PAGES]> {
+    if !valid_code(expected) || pages.len() != PAGES {
+        return Err(INVALID_SET);
+    }
+    let mut slots: [Vec<u8>; PAGES] = Default::default();
+    for page in pages {
+        let slot = slots.get_mut(page.index).ok_or(INVALID_SET)?;
+        if page.set_code != expected || page.content.is_empty() || !slot.is_empty() {
+            return Err(INVALID_SET);
+        }
+        *slot = page.content;
+    }
+    Ok(slots)
+}
 pub(super) const MAX_ADMIN_LINES: usize = 17;
 const WARNING: &str = "[CẦN ĐỐI CHIẾU] — bản tạm, chưa phải mẫu pháp lý đã duyệt";
 const RIGHT: f32 = 560.0;
@@ -242,17 +309,132 @@ pub(super) fn paint(
     h: f32,
     page: usize,
     lines: &[String],
-) {
+) -> Result<()> {
     let mut s = Sheet { c, font, glyphs, h };
     s.c.set_line_width(0.55).set_stroke_rgb(0.48, 0.6, 0.63);
     match page {
         0 => s.admin(lines),
         1 => s.history(),
         2 => s.physical(),
-        _ => s.conclusion(),
+        3 => s.conclusion(),
+        _ => return Err(INVALID_SET),
     }
     s.rule(MARGIN, 796., RIGHT);
     s.c.set_fill_rgb(0.58, 0.10, 0.12);
     s.label(140., 812., 9.5, WARNING);
     s.c.set_fill_rgb(0.05, 0.08, 0.11);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const B: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+    fn document(who: &str) -> Document {
+        Document {
+            title: "MẪU 03".into(),
+            lines: vec![format!("Họ và tên: {who}")],
+            visit_cancelled: false,
+            self_approved: false,
+            appointment_cancelled: false,
+            provisional_ksk: true,
+        }
+    }
+
+    fn actual_pages(who: &str, code: &str) -> (Vec<u8>, Vec<Page>) {
+        let mut captured = Vec::new();
+        let pdf = render_with_page_input(
+            &document(who),
+            Paper::A4,
+            Mark::Original,
+            "GIẢ",
+            Some(code),
+            |pages| {
+                captured.clone_from(&pages);
+                pages
+            },
+        )
+        .unwrap();
+        (pdf, captured)
+    }
+
+    fn assert_rejected(result: Result<Vec<u8>>) {
+        assert!(matches!(result, Err(Error::Print("KSK_FORM03_PAGE_SET"))));
+    }
+
+    #[test]
+    fn two_fake_members_interleaved_pages_reassemble_in_order_or_reject() {
+        let (pdf_a, a) = actual_pages("Người GIẢ A", A);
+        let (pdf_b, b) = actual_pages("Người GIẢ B", B);
+        let interleaved: Vec<Page> = a
+            .iter()
+            .rev()
+            .zip(b.iter().rev())
+            .flat_map(|(a, b)| [b.clone(), a.clone()])
+            .collect();
+        // Feed shuffled pages from the interleaved input into the actual
+        // server PDF writer, once per verified member's expected set.
+        for (code, who, expected_pdf) in [(A, "Người GIẢ A", pdf_a), (B, "Người GIẢ B", pdf_b)]
+        {
+            let grouped = render_with_page_input(
+                &document(who),
+                Paper::A4,
+                Mark::Original,
+                "GIẢ",
+                Some(code),
+                |_| {
+                    interleaved
+                        .iter()
+                        .filter(|p| p.set_code == code)
+                        .cloned()
+                        .collect()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                grouped, expected_pdf,
+                "the exact four page streams and order must be unchanged"
+            );
+        }
+        let mixed = |pages| {
+            render_with_page_input(
+                &document("Người GIẢ A"),
+                Paper::A4,
+                Mark::Original,
+                "GIẢ",
+                Some(A),
+                |_| pages,
+            )
+        };
+        // A foreign page has exactly the right ordinal but the wrong set.
+        let mut swapped = a.clone();
+        swapped[1] = b[1].clone();
+        assert_rejected(mixed(swapped));
+        assert_rejected(mixed(interleaved));
+        assert_rejected(mixed(b));
+        let mut duplicate = a.clone();
+        duplicate[1] = a[0].clone();
+        assert_rejected(mixed(duplicate));
+        assert_rejected(mixed(a[..3].to_vec()));
+        let mut out_of_range = a.clone();
+        out_of_range[1].index = PAGES;
+        assert_rejected(mixed(out_of_range));
+        assert_rejected(render(
+            &document("Người GIẢ A"),
+            Paper::A4,
+            Mark::Original,
+            "GIẢ",
+            None,
+        ));
+        assert_rejected(render(
+            &document("Người GIẢ A"),
+            Paper::A4,
+            Mark::Original,
+            "GIẢ",
+            Some(""),
+        ));
+    }
 }

@@ -893,6 +893,9 @@ fn failure(e: Error) -> Response {
                 "KSK_FORM03_SOURCE" => {
                     "Có thông tin không phù hợp trong tên trên hồ sơ nguồn. Cần kiểm tra lại trước khi in Mẫu 03."
                 }
+                "KSK_FORM03_PAGE_SET" => {
+                    "Bộ Mẫu 03 phải có đủ bốn trang cùng mã. Không có bản in mới được cấp."
+                }
                 "KSK_FORM03_PRINT_TEXT" => {
                     "Mẫu 03 có ký tự trong tên không thể hiển thị nguyên vẹn bằng phông chữ PDF. Cần đối chiếu tên trong hồ sơ hoặc bản đã cấp. Không có bản in mới được cấp."
                 }
@@ -1600,8 +1603,27 @@ async fn perform(
                 query(uri)?
             };
             let appointment = matches!(target.kind, Kind::Appointment);
-            let packet = session
-                .document_print(target, request, validate_form03_text)
+            let (packet, form03) = session
+                .document_print(
+                    target,
+                    request,
+                    validate_form03_text,
+                    |doc, paper, code, count, issued_at| {
+                        let (mark, heading) = if let Some(at) = issued_at {
+                            (
+                                if count > 1 {
+                                    Mark::Reprint
+                                } else {
+                                    Mark::Original
+                                },
+                                format!("Lượt in {count} · {at} · Giờ Việt Nam"),
+                            )
+                        } else {
+                            (Mark::Preview, format!("Xem trước · Đã cấp {count} lượt in"))
+                        };
+                        render(doc, paper, mark, &heading, Some(code))
+                    },
+                )
                 .await?;
             let (mark, heading) = if let Some(at) = &packet.printed_at {
                 (
@@ -1629,15 +1651,23 @@ async fn perform(
                     },
                 )
             };
-            // Rendering happens before commit: a failed PDF never consumes a number.
-            let bytes = render(&packet.document, packet.paper, mark, &heading)?;
-            return Ok(
-                json!({"media_type":"application/pdf","data_base64":STANDARD.encode(bytes),
+            let (bytes, set_code) = if let Some(form03) = form03 {
+                (form03.rendered, Some(form03.set_code))
+            } else {
+                (
+                    render(&packet.document, packet.paper, mark, &heading, None)?,
+                    None,
+                )
+            };
+            let mut reply = json!({"media_type":"application/pdf","data_base64":STANDARD.encode(bytes),
                 "print_count":packet.count,"preview_version":packet.preview_version,"paper":packet.paper,
                 "issued":packet.printed_at.is_some(),"reprint":packet.printed_at.is_some() && packet.count>1,
                 "visit_cancelled":packet.document.visit_cancelled,
-                "appointment_cancelled":packet.document.appointment_cancelled}),
-            );
+                "appointment_cancelled":packet.document.appointment_cancelled});
+            if let Some(code) = set_code {
+                reply["form03_set_code"] = json!(code);
+            }
+            return Ok(reply);
         }
         CatalogList => return session.catalogs(query(uri)?).await,
         CatalogVersions => return session.catalog_versions(query(uri)?).await,

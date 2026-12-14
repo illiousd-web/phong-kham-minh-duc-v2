@@ -49,8 +49,8 @@ public sealed record PrintChoice(PrintKind Kind, long Id, string Label);
 
 public sealed class PrintTicket : IDisposable
 {
-    internal PrintTicket(PrintKind kind, long id, PrintPaper paper, byte[] data, long count, string version, bool issued, bool reprint)
-    { Kind = kind; Id = id; Paper = paper; Data = data; Count = count; Version = version; Issued = issued; Reprint = reprint; }
+    internal PrintTicket(PrintKind kind, long id, PrintPaper paper, byte[] data, long count, string version, bool issued, bool reprint, string? form03SetCode)
+    { Form03SetCode = form03SetCode; Kind = kind; Id = id; Paper = paper; Data = data; Count = count; Version = version; Issued = issued; Reprint = reprint; }
     internal PrintKind Kind { get; }
     internal long Id { get; }
     internal string Version { get; }
@@ -59,6 +59,8 @@ public sealed class PrintTicket : IDisposable
     public long Count { get; }
     public bool Issued { get; }
     public bool Reprint { get; }
+    public string? Form03SetCode { get; }
+    public bool AcceptsPageCount(uint count) => Kind == PrintKind.KskForm03 ? count == 4 : count is > 0 and <= 48;
     private int used;
     internal bool Consume() => Interlocked.Exchange(ref used, 1) == 0;
     public void Dispose() { Interlocked.Exchange(ref used, 1); CryptographicOperations.ZeroMemory(Data); }
@@ -69,7 +71,7 @@ public sealed class DocumentPrintError(string message) : Exception(message);
 public sealed partial class ClinicApi
 {
     private sealed record PrintReply(string? MediaType, byte[]? DataBase64, long PrintCount,
-        string? PreviewVersion, bool Issued, bool Reprint, string? Paper);
+        string? PreviewVersion, bool Issued, bool Reprint, string? Paper, string? Form03SetCode);
 
     private static string PrintCode(PrintKind kind) => kind switch
     {
@@ -84,9 +86,18 @@ public sealed partial class ClinicApi
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
-    private static PrintTicket Verified(PrintKind kind, long id, PrintPaper? expected, PrintReply reply, long? prior)
+    private static PrintTicket Verified(PrintKind kind, long id, PrintPaper? expected, PrintReply reply, long? prior, string? previewSetCode = null)
     {
         var data = reply.DataBase64;
+        if (kind == PrintKind.KskForm03 &&
+            (reply.Form03SetCode is not { Length: 32 } code ||
+             !code.All(c => c is (>= '0' and <= '9') or (>= 'A' and <= 'F')) || code == previewSetCode))
+        {
+            if (data is not null) CryptographicOperations.ZeroMemory(data);
+            throw new DocumentPrintError(prior.HasValue
+                ? "Không xác nhận được mã bộ Mẫu 03 đã cấp. Kiểm tra lượt in trước khi xem lại."
+                : "Bản xem trước Mẫu 03 thiếu mã bộ hợp lệ. Hãy tải lại.");
+        }
         if (PaperSizes.Parse(reply.Paper) is not PrintPaper paper || (expected.HasValue && paper != expected) ||
             data is null || data.Length is < 8 or > 5 * 1024 * 1024 ||
             !data.AsSpan().StartsWith("%PDF-"u8) || reply.MediaType != "application/pdf" ||
@@ -100,7 +111,7 @@ public sealed partial class ClinicApi
                 ? "Không xác nhận được bản đã cấp hoặc khổ giấy. Kiểm tra lượt in trước khi xem lại."
                 : "PDF, khổ giấy hoặc lượt in không hợp lệ. Hãy xem trước lại.");
         }
-        return new(kind, id, paper, data, reply.PrintCount, reply.PreviewVersion, reply.Issued, reply.Reprint);
+        return new(kind, id, paper, data, reply.PrintCount, reply.PreviewVersion, reply.Issued, reply.Reprint, reply.Form03SetCode);
     }
 
     private void CheckGroupPrintRole(PrintKind kind)
@@ -139,6 +150,6 @@ public sealed partial class ClinicApi
         var result = await session.CallAsync<PrintReply>(HttpMethod.Post, "printing/issue",
             new { kind = PrintCode(preview.Kind), id = preview.Id, paper = preview.Paper.ToString(), expected_count = preview.Count,
                 preview_version = preview.Version, reprint = preview.Count > 0 }, null, ct);
-        return Verified(preview.Kind, preview.Id, preview.Paper, result, preview.Count);
+        return Verified(preview.Kind, preview.Id, preview.Paper, result, preview.Count, preview.Form03SetCode);
     }
 }

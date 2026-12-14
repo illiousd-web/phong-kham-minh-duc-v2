@@ -233,7 +233,10 @@ internal static class K21Cases
                     p.Count == previous && !p.Issued && p.Paper == PrintPaper.A4 && mock.Writes == previous,
                     "member ID only, fixed A4 preview");
                 using var issued = await api.IssuePrintAsync(p, default);
-                Check(issued.Paper == PrintPaper.A4 && issued.Reprint == (previous > 0) &&
+                Check(p.Form03SetCode is { Length: 32 } && p.AcceptsPageCount(4) &&
+                    !p.AcceptsPageCount(3) && !issued.AcceptsPageCount(5) &&
+                    issued.Form03SetCode is { Length: 32 } && issued.Form03SetCode != p.Form03SetCode &&
+                    issued.Paper == PrintPaper.A4 && issued.Reprint == (previous > 0) &&
                     mock.Body.GetProperty("kind").GetString() == "ksk_form03" &&
                     mock.Body.GetProperty("id").GetInt64() == 37 &&
                     mock.Body.GetProperty("paper").GetString() == "A4" &&
@@ -272,11 +275,22 @@ internal static class K21Cases
         await Reject<ArgumentException>(() => printer.SavePaperDefaultsAsync([new(PrintKind.KskForm03, PrintPaper.F4)], default));
         await Reject<DocumentPrintError>(() => printer.PreviewPrintAsync(PrintKind.KskForm03, 37, default));
         manager.WrongPaper = false;
+        manager.MissingSetCode = true;
+        await Reject<DocumentPrintError>(() => printer.PreviewPrintAsync(PrintKind.KskForm03, 37, default));
+        manager.MissingSetCode = false;
+        manager.BadSetCode = true;
+        await Reject<DocumentPrintError>(() => printer.PreviewPrintAsync(PrintKind.KskForm03, 37, default));
+        manager.BadSetCode = false;
         using var p = await printer.PreviewPrintAsync(PrintKind.KskForm03, 37, default);
-        manager.Fail = 409;
-        await Reject<ClinicProblem>(() => printer.IssuePrintAsync(p, default));
+        manager.ReusePreviewSetCode = true;
         await Reject<DocumentPrintError>(() => printer.IssuePrintAsync(p, default));
-        Check(manager.Writes == 1 && manager.Patches == 0 &&
+        await Reject<DocumentPrintError>(() => printer.IssuePrintAsync(p, default));
+        manager.ReusePreviewSetCode = false;
+        using var retry = await printer.PreviewPrintAsync(PrintKind.KskForm03, 37, default);
+        manager.Fail = 409;
+        await Reject<ClinicProblem>(() => printer.IssuePrintAsync(retry, default));
+        await Reject<DocumentPrintError>(() => printer.IssuePrintAsync(retry, default));
+        Check(manager.Writes == 2 && manager.Patches == 0 &&
             new ClinicProblem(409, new ApiProblem { Code = "KSK_FORM03_AGE" }).UserMessage.Contains("18 tuổi"),
             "mismatched PDF, stale preview, actionable age error");
     }
@@ -329,7 +343,7 @@ internal static class K21Cases
         internal readonly Dictionary<string, string> Defaults = Sources
             .Where(code => code is not ("service_refund" or "drug_refund"))
             .ToDictionary(code => code, _ => "A4");
-        internal bool BadPdf, WrongPaper;
+        internal bool BadPdf, WrongPaper, MissingSetCode, BadSetCode, ReusePreviewSetCode;
 
         private static HttpResponseMessage Reply(object value, int status = 200) => new((HttpStatusCode)status)
             { Content = new StringContent(JsonSerializer.Serialize(value, ClinicApi.Json)) };
@@ -371,7 +385,9 @@ internal static class K21Cases
             var kind = issued ? Body.GetProperty("kind").GetString()! : query[0].Split("kind=")[1].Split('&')[0];
             var paper = issued ? Body.GetProperty("paper").GetString() : query.Length == 2 ? query[1] :
                 Defaults[kind is "drug_refund" or "service_refund" ? "refund" : kind];
-            return Reply(new { media_type = "application/pdf", data_base64 = BadPdf ? new byte[10] : Bytes,
+            var setCode = kind != "ksk_form03" || MissingSetCode ? null :
+                BadSetCode ? new string('Z', 32) : new string(issued && !ReusePreviewSetCode ? 'A' : 'B', 32);
+            return Reply(new { form03_set_code = setCode, media_type = "application/pdf", data_base64 = BadPdf ? new byte[10] : Bytes,
                 paper = WrongPaper ? "F4" : paper,
                 print_count = Count, preview_version = new string('a',64), issued, reprint = issued && Count > 1 });
         }

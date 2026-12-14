@@ -108,8 +108,10 @@ internal static class DocumentPdfPreview
         }
         memory.Seek(0);
         var pdf = await PdfDocument.LoadFromStreamAsync(memory);
-        if (pdf.IsPasswordProtected || pdf.PageCount is 0 or > 48)
-            throw new DocumentPrintError("PDF không hợp lệ hoặc vượt giới hạn số trang.");
+        if (pdf.IsPasswordProtected || !ticket.AcceptsPageCount(pdf.PageCount))
+            throw new DocumentPrintError(ticket.Form03SetCode is not null
+                ? "Mẫu 03 không hợp lệ hoặc không đủ đúng 4 trang."
+                : "PDF không hợp lệ hoặc vượt giới hạn số trang.");
         var pages = new List<BitmapImage>();
         for (uint i = 0; i < pdf.PageCount; i++)
         {
