@@ -275,6 +275,8 @@ impl Session<'_> {
     pub async fn preview(&self, p: Preview) -> Result<Value> {
         self.require(Permission::StockWrite)?;
         let stock = self.lock_stock(&p.drug_code).await?;
+        self.check_controlled_issue(&stock.code, positive(p.quantity, "quantity")?)
+            .await?;
         let plan = stock.allocate(p.quantity)?;
         let mac = stock.confirmation(self.user.id, p.quantity, &plan)?;
         let lines = allocation_lines(&plan);

@@ -6,6 +6,8 @@ pub mod auth;
 pub mod backup;
 pub mod clinic;
 #[cfg(test)]
+mod controlled_migration_tests;
+#[cfg(test)]
 mod group_exam_migration_tests;
 mod local;
 pub mod practitioner;
@@ -53,6 +55,7 @@ const STEPS: &[&str] = &[
         include_str!("../migrations/026_k25_money.sql"),
         include_str!("../migrations/026_k25_print.sql"),
     ),
+    include_str!("../migrations/027.sql"),
 ];
 
 pub async fn connect(url: &str) -> Result<Client, &'static str> {

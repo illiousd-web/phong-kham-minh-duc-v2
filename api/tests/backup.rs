@@ -371,6 +371,18 @@ impl Fixture {
           "document":"K14-BACKUP-GIA-NHAP","source":"Nguồn kho giả"}),
         )
         .await;
+        // K24: synthetic policy in two versions, activated after the K14
+        // receipt. Its opening is 18, not the final quantity 10 at backup.
+        for (version, max_quantity) in [(0, None), (1, Some(5))] {
+            send(
+                &manager_token,
+                "POST",
+                "controlled-stock/policy",
+                json!({"drug_code":"FAKE01","version":version,"group_code":"restricted",
+                    "max_quantity":max_quantity,"reason":"Cấu hình GIẢ cho K10"}),
+            )
+            .await;
+        }
         let plan = send(
             &keeper_token,
             "POST",
@@ -728,6 +740,8 @@ impl Fixture {
             "stock_documents",
             "stock_entries",
             "stock_approvals",
+            "controlled_policies",
+            "controlled_ledger",
             "drug_price_books",
             "drug_prices",
             "drug_discounts",
@@ -788,6 +802,7 @@ impl Fixture {
             "stock_lots",
             "stock_documents",
             "stock_entries",
+            "controlled_ledger",
             "drug_discounts",
             "drug_sales",
             "drug_return_requests",
@@ -1142,6 +1157,23 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
     restored
         .db
         .query_one(
+            "SELECT FROM v2.controlled_ledger o
+             JOIN v2.controlled_ledger i ON i.lot_id=o.lot_id AND i.kind='issue'
+             JOIN v2.stock_entries e ON e.id=i.entry_id
+             JOIN v2.stock_sale_issues s ON s.document_id=e.document_id
+             WHERE o.kind='opening' AND o.balance=18 AND o.policy_version=1
+               AND i.balance=10 AND i.policy_version=2
+               AND (SELECT count(*) FROM v2.controlled_ledger)=4
+               AND v2.controlled_issue_status('FAKE01',6)='CONTROLLED_LIMIT'
+               AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='v2.controlled_policies'::regclass
+                           AND tgname='open_controlled_lots' AND tgenabled='O')",
+            &[],
+        )
+        .await
+        .unwrap();
+    restored
+        .db
+        .query_one(
             "SELECT FROM v2.ksk_members m
          JOIN v2.visits v ON v.id=m.visit_id AND v.patient_id=m.patient_id
          JOIN v2.ksk_events e ON e.action='ksk.admit' AND e.entity_id=m.id
@@ -1177,6 +1209,8 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
     assert_eq!(blocked.code().unwrap().code(), "MD016");
     for table in [
         "audit_log",
+        "controlled_policies",
+        "controlled_ledger",
         "appointments",
         "appointment_events",
         "ksk_companies",

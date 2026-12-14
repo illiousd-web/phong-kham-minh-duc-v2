@@ -17,7 +17,7 @@ public delegate Task<bool> StockConfirm(string title, string details, string act
 
 // One screen, one outstanding operation. Confirmation gets a read-only description,
 // never the FEFO token. Nothing from the preview is retained for a later attempt.
-public sealed class StockDesk(ClinicApi api, StockConfirm confirm)
+public sealed partial class StockDesk(ClinicApi api, StockConfirm confirm)
 {
     private sealed record Allocation(long LotId, string LotNumber, DateOnly ExpiresOn, long Quantity);
     private sealed class Preview

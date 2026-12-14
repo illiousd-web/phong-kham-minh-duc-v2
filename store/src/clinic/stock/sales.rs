@@ -75,6 +75,8 @@ impl Session<'_> {
                     code: "STOCK_UNVERIFIED",
                 });
             }
+            self.check_controlled_issue(&stock.code, positive(qty, "quantity")?)
+                .await?;
             let plan = stock.allocate(qty).map_err(|error| match error {
                 Error::StockShortage => Error::SaleLine {
                     drug_code: code.clone(),

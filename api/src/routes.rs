@@ -14,6 +14,8 @@ use store::auth::{self, Error, Permission, Result, Session, User};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Endpoint {
+    ControlledStockQuery,
+    ControlledStockPolicy,
     GroupExamQuery,
     GroupExamCommand,
     AppointmentList,
@@ -149,6 +151,8 @@ impl Endpoint {
         use Permission::*;
         match self {
             GroupExamQuery | GroupExamCommand => Access::Required(GroupExam),
+            ControlledStockQuery => Access::Required(StockRead),
+            ControlledStockPolicy => Access::Required(StockApprove),
             AppointmentList
             | AppointmentSearch
             | AppointmentPatients
@@ -227,6 +231,16 @@ impl Endpoint {
 }
 
 const ROUTES: &[(MethodFilter, &str, Endpoint)] = &[
+    (
+        MethodFilter::POST,
+        "controlled-stock/query",
+        ControlledStockQuery,
+    ),
+    (
+        MethodFilter::POST,
+        "controlled-stock/policy",
+        ControlledStockPolicy,
+    ),
     (MethodFilter::POST, "group-exam/query", GroupExamQuery),
     (MethodFilter::POST, "group-exam/command", GroupExamCommand),
     (MethodFilter::GET, "appointments", AppointmentList),
@@ -635,6 +649,16 @@ fn failure(e: Error) -> Response {
                 "SALE_PRICE_INVALID" => "Kiểm tra đơn giá và thành tiền của thuốc",
                 _ => "Dòng thuốc không đúng đơn, phiếu gốc hoặc bị lặp",
             },
+        ),
+        ControlledUnconfigured => (
+            StatusCode::CONFLICT,
+            "CONTROLLED_UNCONFIGURED",
+            "Thuốc kiểm soát chưa cấu hình giới hạn; chưa được xuất hoặc cấp phát.",
+        ),
+        ControlledLimit => (
+            StatusCode::CONFLICT,
+            "CONTROLLED_LIMIT",
+            "Tổng số lượng thuốc kiểm soát trên chứng từ vượt giới hạn đã cấu hình.",
         ),
         StockInvalid(_) => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1319,6 +1343,7 @@ async fn dispatch(
             | AppointmentCancel
             | AppointmentStatus
             | GroupExamCommand
+            | ControlledStockPolicy
     ) {
         client
             .batch_execute("SET default_transaction_isolation TO 'read committed'")
@@ -1463,6 +1488,12 @@ async fn perform(
 ) -> Result<Value> {
     use store::clinic::{Creation, sales, settlement, stock};
     match op {
+        ControlledStockQuery => return session.controlled_stock(parse(body)?).await,
+        ControlledStockPolicy => {
+            return session
+                .create_record(key(headers)?, Creation::ControlledPolicy(parse(body)?))
+                .await;
+        }
         GroupExamQuery => return session.group_exam_query(parse(body)?).await,
         GroupExamCommand => {
             return session
@@ -1958,7 +1989,10 @@ fn every_route_has_an_explicit_policy() {
             "stock/receive" | "stock/preview" | "stock/issue" | "stock/request" => {
                 Access::Required(Permission::StockWrite)
             }
-            "stock/approve" => Access::Required(Permission::StockApprove),
+            "stock/approve" | "controlled-stock/policy" => {
+                Access::Required(Permission::StockApprove)
+            }
+            "controlled-stock/query" => Access::Required(Permission::StockRead),
             "health" | "login" => Access::Public,
             "session" | "password" | "logout" => Access::Required(Permission::Session),
             "queue" if method == MethodFilter::GET => Access::Required(Permission::ReadQueue),
@@ -1996,7 +2030,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 125);
+    assert_eq!(keys.len(), 127);
 }
 
 #[tokio::test]

@@ -40,7 +40,7 @@ internal sealed partial class StockPage : UserControl, IDisposable
         var toolbar = Horizontal();
         if (desk.Detailed)
         {
-            foreach (var item in new[] { "Tồn thuốc và lô", "Cảnh báo hạn dùng", "Sổ kho", "Chờ quản lý duyệt" })
+            foreach (var item in new[] { "Tồn thuốc và lô", "Cảnh báo hạn dùng", "Sổ kho", "Chờ quản lý duyệt", "Thuốc kiểm soát" })
                 view.Items.Add(item);
             view.SelectedIndex = 0;
             AutomationProperties.SetName(view, "Chế độ xem kho");
@@ -87,6 +87,7 @@ internal sealed partial class StockPage : UserControl, IDisposable
             1 => AlertsAsync(),
             2 => LedgerAsync(null),
             3 => RequestsAsync(null),
+            4 => ControlledCatalogAsync(0),
             _ => OverviewAsync()
         };
     }

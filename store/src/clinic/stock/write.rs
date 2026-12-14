@@ -207,6 +207,8 @@ impl Session<'_> {
 
     async fn issue_stock(&self, i: Issue) -> Result<(i64, String)> {
         let stock = self.lock_stock(&i.drug_code).await?;
+        self.check_controlled_issue(&stock.code, positive(i.quantity, "quantity")?)
+            .await?;
         let plan = stock.allocate(i.quantity)?;
         let token = hex::decode(&i.preview_token).map_err(|_| Error::StockStale)?;
         stock
@@ -226,6 +228,8 @@ impl Session<'_> {
         plan: &[Allocation<'_>],
         document: &str,
     ) -> Result<(i64, String)> {
+        self.check_controlled_issue(&stock.code, positive(quantity, "quantity")?)
+            .await?;
         let doc = self
             .document(
                 stock,

@@ -39,6 +39,8 @@ pub enum Error {
         code: &'static str,
     },
     StockInvalid(&'static str),
+    ControlledUnconfigured,
+    ControlledLimit,
     StockShortage,
     StockStale,
     StockDuplicate,
@@ -99,6 +101,8 @@ impl From<tokio_postgres::Error> for Error {
         match e.code() {
             Some(code) if code.code() == "MD016" => Self::SettlementClosed,
             Some(code) if code.code() == "MD017" => Self::SettlementCheck,
+            Some(code) if code.code() == "MD024" => Self::ControlledUnconfigured,
+            Some(code) if code.code() == "MD025" => Self::ControlledLimit,
             Some(&SqlState::UNIQUE_VIOLATION) => Self::Conflict,
             Some(&SqlState::CHECK_VIOLATION | &SqlState::FOREIGN_KEY_VIOLATION) => Self::Invalid,
             _ => Self::Unavailable,

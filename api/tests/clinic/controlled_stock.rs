@@ -1,0 +1,474 @@
+//! K24 on the real HTTP router and disposable v2_api_test database.
+//! All products, people, limits, documents and amounts are synthetic.
+//! The test quantities are not legal or clinical recommendations.
+use super::*;
+use drug_sales::{fixture, payment};
+
+const QUERY: &str = "controlled-stock/query";
+const POLICY: &str = "controlled-stock/policy";
+
+fn policy(version: i64, max: Option<i64>) -> Value {
+    json!({"drug_code":"FAKE01","group_code":"narcotic","max_quantity":max,
+        "version":version,"reason":"Phân loại giả K24"})
+}
+
+async fn query(a: &App, user: &str, body: Value) -> Value {
+    a.send(user, "POST", QUERY, "", body, 200).await
+}
+
+fn for_drug(action: &str) -> Value {
+    json!({"action":action,"drug_code":"FAKE01"})
+}
+
+fn qty(n: i64) -> Value {
+    json!({"drug_code":"FAKE01","quantity":n})
+}
+
+async fn issue(a: &App, k: &str, n: i64, document: &str) -> Value {
+    let p = a.send(k, "POST", "stock/preview", "", qty(n), 200).await;
+    json!({"drug_code":"FAKE01","quantity":n,"document":document,"preview_token":p["preview_token"]})
+}
+
+async fn blocked(a: &App, user: &str, path: &str, body: Value, code: &str) {
+    let r = a.send(user, "POST", path, &random(), body, 409).await;
+    assert_eq!(r["code"], code, "{path}: {r}");
+    assert!(!r["message"].as_str().unwrap().is_ascii());
+}
+
+async fn reconciled(a: &App, user: &str, expected: &[i64]) {
+    let page = query(a, user, for_drug("balance")).await;
+    let rows = page["items"].as_array().unwrap();
+    assert_eq!(rows.len(), expected.len());
+    for (lot, quantity) in rows.iter().zip(expected) {
+        assert_eq!(lot["balance"], *quantity);
+        assert_eq!(lot["ledger_balance"], *quantity);
+        assert_eq!(lot["matches"], true);
+    }
+}
+
+#[tokio::test]
+async fn k24_policy_authorization_validation_idempotency_and_audit() {
+    let f = fixture().await;
+    let (a, m) = (&f.app, &f.manager);
+    let k = a.actor("stockkeeper").await;
+    let catalog = json!({"action":"catalog","q":"FAKE01"});
+    let original = query(a, &k, catalog.clone()).await;
+    assert_eq!(original["items"][0]["status"], "ordinary");
+    assert_eq!(original["items"][0]["version"], 0);
+    assert!(original["items"][0]["max_quantity"].is_null());
+    for role in ["doctor", "reception", "pharmacy", "admin", "lab_tech"] {
+        let actor = a.actor(role).await;
+        for body in [catalog.clone(), for_drug("ledger"), for_drug("balance")] {
+            a.send(&actor, "POST", QUERY, "", body, 403).await;
+        }
+        a.send(&actor, "POST", POLICY, &random(), policy(0, None), 403)
+            .await;
+    }
+    a.send(&k, "POST", POLICY, &random(), policy(0, None), 403)
+        .await;
+    a.send(m, "POST", POLICY, "", policy(0, None), 400).await;
+    // There is no frozen stock unit before the first K14 receipt.
+    assert_eq!(
+        a.send(m, "POST", POLICY, &random(), policy(0, Some(3)), 422)
+            .await["field"],
+        "unit"
+    );
+    for (field, bad) in [
+        ("max_quantity", json!(0)),
+        ("max_quantity", json!(-1)),
+        ("reason", json!("   ")),
+        ("group_code", json!("ordinary")),
+        ("drug_code", json!("FAKE-ABSENT")),
+    ] {
+        let mut body = policy(0, None);
+        body[field] = bad;
+        assert_eq!(
+            a.send(m, "POST", POLICY, &random(), body, 422).await["field"],
+            field
+        );
+    }
+    a.check(
+        "SELECT NOT EXISTS (SELECT FROM v2.controlled_policies)
+        AND NOT EXISTS (SELECT FROM v2.audit_log WHERE action='controlled.policy')",
+    )
+    .await;
+    let key = random();
+    let saved = a.send(m, "POST", POLICY, &key, policy(0, None), 200).await;
+    assert_eq!(saved["status"], "unconfigured");
+    assert_eq!(saved["version"], 1);
+    assert_eq!(
+        a.send(m, "POST", POLICY, &key, policy(0, None), 200).await,
+        saved
+    );
+    assert_eq!(
+        a.send(m, "POST", POLICY, &key, policy(0, Some(2)), 409)
+            .await["code"],
+        "IDEMPOTENCY_CONFLICT"
+    );
+    assert_eq!(a.post(m, POLICY, policy(1, None)).await, saved);
+    assert_eq!(
+        query(a, &k, catalog.clone()).await["items"][0]["status"],
+        "unconfigured"
+    );
+    f.stock("GIA-A", "2030-05-01", 8).await;
+    let manager2 = a.actor("manager").await;
+    let (key1, key2) = (random(), random());
+    let (left, right) = tokio::join!(
+        call(&a.router, m, "POST", POLICY, &key1, policy(1, Some(4))),
+        call(
+            &a.router,
+            &manager2,
+            "POST",
+            POLICY,
+            &key2,
+            policy(1, Some(5))
+        )
+    );
+    let current = winner(left, right, "STOCK_STALE");
+    assert_eq!(current["version"], 2);
+    let updated = query(a, &k, catalog).await;
+    assert_eq!(updated["items"][0]["max_quantity"], current["max_quantity"]);
+    assert_eq!(updated["items"][0]["status"], "configured");
+    assert_eq!(updated["items"][0]["group_code"], "narcotic");
+    a.check("SELECT count(*)=2 AND bool_and(p.reason='Phân loại giả K24' AND p.created_at IS NOT NULL
+         AND EXISTS (SELECT FROM v2.user_roles u WHERE u.user_id=p.actor_id AND role_code='manager'))
+         FROM v2.controlled_policies p").await;
+    a.check(
+        "SELECT count(*)=2 AND bool_and(actor_id IS NOT NULL AND occurred_at IS NOT NULL)
+         FROM v2.audit_log WHERE action='controlled.policy'",
+    )
+    .await;
+    a.check(
+        "SELECT count(*)=1 AND bool_and(kind='receive' AND prior_balance=0 AND balance=8)
+         FROM v2.controlled_ledger",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn k24_ordinary_then_opening_per_lot_and_cap_on_whole_fefo_document() {
+    let f = fixture().await;
+    let (a, m) = (&f.app, &f.manager);
+    let k = a.actor("stockkeeper").await;
+    f.stock("GIA-XA", "2030-05-01", 6).await;
+    f.stock("GIA-GAN", "2030-03-01", 3).await;
+    a.post(&k, "stock/issue", issue(a, &k, 1, "GIA-THUONG").await)
+        .await;
+    a.check("SELECT NOT EXISTS(SELECT FROM v2.controlled_ledger)")
+        .await;
+    let old = issue(a, &k, 5, "GIA-CHO").await;
+    a.post(m, POLICY, policy(0, None)).await;
+    let initial = query(a, &k, for_drug("ledger")).await;
+    assert_eq!(initial["items"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["summary"]["opening_recorded"], "8");
+    assert_eq!(initial["summary"]["inbound"], "0");
+    assert!(
+        initial["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["kind"] == "opening"
+                && row["prior_balance"] == 0
+                && row["delta"] == row["balance"]
+                && row["document_id"].is_null()
+                && row["reason"] == "Phân loại giả K24")
+    );
+    reconciled(a, m, &[2, 6]).await;
+    // An old signed preview cannot bypass a policy added after preview.
+    for (limit, code) in [
+        (None, "CONTROLLED_UNCONFIGURED"),
+        (Some(4), "CONTROLLED_LIMIT"),
+    ] {
+        if limit.is_some() {
+            a.post(m, POLICY, policy(1, limit)).await;
+        }
+        // 2+3 is over the synthetic cap 4, even though neither lot alone is.
+        blocked(a, &k, "stock/preview", qty(5), code).await;
+        blocked(a, &k, "stock/issue", old.clone(), code).await;
+        assert_eq!(query(a, m, for_drug("ledger")).await, initial);
+        a.check(
+            "SELECT NOT EXISTS(SELECT FROM v2.stock_documents WHERE document='GIA-CHO')
+            AND (SELECT count(*)=3 FROM v2.stock_entries)
+            AND (SELECT count(*)=1 FROM v2.audit_log WHERE action='stock.issue')",
+        )
+        .await;
+    }
+    let body = issue(a, &k, 4, "GIA-DUNG-MUC").await;
+    let key = random();
+    let receipt = a
+        .send(&k, "POST", "stock/issue", &key, body.clone(), 200)
+        .await;
+    assert_eq!(
+        a.send(&k, "POST", "stock/issue", &key, body, 200).await,
+        receipt
+    );
+    reconciled(a, &k, &[0, 4]).await;
+    a.check("SELECT count(*)=2 AND count(DISTINCT e.document_id)=1 AND sum(k.delta)=-4
+        AND bool_and(k.policy_version=2 AND k.balance=e.balance AND k.prior_balance=e.prior_balance)
+        FROM v2.controlled_ledger k JOIN v2.stock_entries e ON k.entry_id=e.id WHERE k.kind='issue'").await;
+    a.post(m, POLICY, policy(2, None)).await;
+    blocked(a, &k, "stock/preview", qty(1), "CONTROLLED_UNCONFIGURED").await;
+    a.check("SELECT count(*)=2 FROM v2.controlled_ledger WHERE kind='opening'")
+        .await;
+}
+
+#[tokio::test]
+async fn k24_sale_rechecks_limit_and_late_posting_failure_rolls_back_every_lot_and_payment() {
+    let f = fixture().await;
+    let (a, m, r) = (&f.app, &f.manager, &f.reception);
+    let visit = f.visit(true, true, 6).await;
+    f.stock("GIA-GAN", "2030-03-01", 2).await;
+    f.stock("GIA-XA", "2030-05-01", 6).await;
+    f.prices(0, 125).await;
+    let p = f.preview(visit, 5).await;
+    let body = payment(&p, 5, "transfer", json!("K24-CHUYEN-GIA"));
+    let preview = json!({"visit_id":visit,"items":[qty(5)]});
+    for (version, cap, code) in [
+        (0, None, "CONTROLLED_UNCONFIGURED"),
+        (1, Some(4), "CONTROLLED_LIMIT"),
+    ] {
+        a.post(m, POLICY, policy(version, cap)).await;
+        blocked(a, r, "drug-sales/preview", preview.clone(), code).await;
+        blocked(a, r, "drug-sales/pay", body.clone(), code).await;
+    }
+    a.post(m, POLICY, policy(2, Some(5))).await;
+    let good = payment(
+        &f.preview(visit, 5).await,
+        5,
+        "transfer",
+        json!("K24-CHUYEN-GIA"),
+    );
+    // Fail only on the second FEFO posting. Verify K15 money, stock, audit
+    // and the first lot's K24 posting roll back before retrying the same key.
+    a.db.batch_execute(
+        "CREATE TRIGGER fail_second_k24 BEFORE INSERT ON v2.controlled_ledger
+        FOR EACH ROW WHEN (NEW.kind='issue' AND NEW.delta=-3)
+        EXECUTE FUNCTION v2.reject_record_change()",
+    )
+    .await
+    .unwrap();
+    let key = random();
+    a.send(r, "POST", "drug-sales/pay", &key, good.clone(), 503)
+        .await;
+    a.check(
+        "SELECT NOT EXISTS(SELECT FROM v2.drug_sales)
+        AND NOT EXISTS(SELECT FROM v2.transfer_references)
+        AND NOT EXISTS(SELECT FROM v2.stock_documents WHERE kind='issue')
+        AND NOT EXISTS(SELECT FROM v2.audit_log WHERE action='stock.sale_issue')
+        AND NOT EXISTS(SELECT FROM v2.controlled_ledger WHERE kind='issue')",
+    )
+    .await;
+    reconciled(a, m, &[2, 6]).await;
+    a.db.batch_execute("DROP TRIGGER fail_second_k24 ON v2.controlled_ledger")
+        .await
+        .unwrap();
+    let receipt = a
+        .send(r, "POST", "drug-sales/pay", &key, good.clone(), 200)
+        .await;
+    assert_eq!(
+        a.send(r, "POST", "drug-sales/pay", &key, good, 200).await,
+        receipt
+    );
+    reconciled(a, m, &[0, 3]).await;
+    let ledger = query(a, m, for_drug("ledger")).await;
+    let rows: Vec<_> = ledger["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["kind"] == "issue")
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["prescription_id"], visit);
+        assert_eq!(row["sale_id"], receipt["sale_id"]);
+        assert!(row["prescription_version"].is_number());
+        assert!(row.get("patient_id").is_none());
+    }
+    a.check("SELECT count(*)=1 FROM v2.audit_log WHERE action='stock.sale_issue'")
+        .await;
+}
+
+#[tokio::test]
+async fn k24_count_reverse_expired_disposal_and_report_at_vietnam_midnight() {
+    let f = fixture().await;
+    let (a, m) = (&f.app, &f.manager);
+    let k = a.actor("stockkeeper").await;
+    a.post(m, POLICY, policy(0, None)).await;
+    f.stock("GIA-HAN", "2030-01-01", 7).await;
+    f.stock("GIA-CON", "2030-01-20", 9).await;
+    let lots = a.get(&k, "stock/lots?drug_code=FAKE01").await;
+    let id = &lots["items"][0]["lot_id"];
+    let period = json!({"action":"ledger","drug_code":"FAKE01","lot_id":id,
+        "from":"2030-01-02","to":"2030-01-02","limit":1});
+    let today = query(a, m, period.clone()).await;
+    assert_eq!(today["items"], json!([]));
+    assert_eq!(today["summary"]["opening"], "7");
+    a.db.batch_execute(
+        "CREATE OR REPLACE FUNCTION v2.clinic_now() RETURNS timestamptz
+        LANGUAGE sql STABLE AS $$ SELECT TIMESTAMPTZ '2030-01-01 17:00:00+00' $$",
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.get(&k, "stock/alerts").await["items"][0]["days_left"], -1);
+    let mut original = None;
+    let mut original_ledger = Value::Null;
+    for (kind, count, before, after) in [
+        ("adjust", Some(5), 7, 5),
+        ("reverse", None, 5, 7),
+        ("dispose", Some(7), 7, 0),
+    ] {
+        let lot = a.get(&k, "stock/lots?drug_code=FAKE01").await;
+        let mut request = json!({"kind":kind,"lot_id":id,"version":lot["items"][0]["version"],
+            "quantity":count,"original_id":original,"document":format!("GIA-{kind}"),
+            "reason":"Kiểm tra giả K24"});
+        if kind == "dispose" {
+            request["quantity"] = json!(8);
+            blocked(a, &k, "stock/request", request.clone(), "STOCK_SHORTAGE").await;
+            request["quantity"] = json!(count);
+        }
+        a.send(m, "POST", "stock/request", &random(), request.clone(), 403)
+            .await;
+        a.post(&k, "stock/request", request).await;
+        let pending = a.get(m, "stock/requests").await;
+        let approve = json!({"request_id":pending["items"][0]["request_id"]});
+        a.send(&k, "POST", "stock/approve", &random(), approve.clone(), 403)
+            .await;
+        reconciled(a, &k, &[before, 9]).await;
+        a.post(m, "stock/approve", approve).await;
+        reconciled(a, m, &[after, 9]).await;
+        let report = query(a, m, period.clone()).await;
+        let row = &report["items"][0];
+        assert_eq!(row["kind"], kind);
+        assert_eq!(row["lot_id"], *id);
+        assert_eq!(row["prior_balance"], before);
+        assert_eq!(row["balance"], after);
+        assert_eq!(row["delta"], after - before);
+        assert_eq!(row["reason"], "Kiểm tra giả K24");
+        assert!(row["actor_id"].is_number() && row["occurred_at"].is_string());
+        if kind == "adjust" {
+            original = a.get(&k, "stock/ledger?kind=adjust").await["items"][0]["id"].as_i64();
+            assert!(original.is_some());
+            original_ledger = row["id"].clone();
+        } else if kind == "reverse" {
+            assert_eq!(row["original_id"], json!(original));
+            assert_eq!(row["original_ledger_id"], original_ledger);
+            original = None;
+        }
+    }
+    let first = query(a, &k, period.clone()).await;
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        first["summary"],
+        json!({"opening":"7","opening_recorded":"0",
+        "inbound":"2","outbound":"9","closing":"0"})
+    );
+    let mut next = period;
+    next["offset"] = first["next_offset"].clone();
+    let second = query(a, &k, next).await;
+    assert_eq!(second["summary"], first["summary"]);
+    assert_eq!(second["items"][0]["kind"], "reverse");
+    let prior = query(
+        a,
+        m,
+        json!({"action":"ledger","drug_code":"FAKE01",
+        "from":"2030-01-01","to":"2030-01-01"}),
+    )
+    .await;
+    assert_eq!(prior["items"].as_array().unwrap().len(), 2);
+    assert_eq!(prior["summary"]["inbound"], "16");
+    assert_eq!(prior["summary"]["closing"], "16");
+    assert_eq!(prior["items"][0]["source"], "Nguồn hàng giả");
+    assert_eq!(
+        query(a, m, json!({"action":"ledger","drug_code":"FAKE02"})).await["items"],
+        json!([])
+    );
+    a.check(
+        "SELECT count(*)=3 FROM v2.audit_log au
+             JOIN v2.stock_approvals ap ON au.stock_document_id=ap.document_id
+             JOIN v2.audit_log req ON req.stock_document_id=ap.document_id
+             WHERE au.action='stock.approve' AND au.actor_id=ap.manager_id
+             AND req.action='stock.request' AND req.actor_id=ap.requester_id",
+    )
+    .await;
+    a.check("SELECT count(*)=5 AND count(DISTINCT entry_id)=5 FROM v2.controlled_ledger")
+        .await;
+    for table in ["controlled_policies", "controlled_ledger"] {
+        for sql in [
+            format!("UPDATE v2.{table} SET drug_code=drug_code"),
+            format!("DELETE FROM v2.{table}"),
+            format!("TRUNCATE v2.{table} CASCADE"),
+        ] {
+            assert!(a.db.batch_execute(&sql).await.is_err(), "{sql}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn k24_two_stockkeepers_cannot_overdraw_or_duplicate_issue() {
+    let f = fixture().await;
+    let a = &f.app;
+    let left = a.actor("stockkeeper").await;
+    let right = a.actor("stockkeeper").await;
+    a.post(&f.manager, POLICY, policy(0, None)).await;
+    f.stock("GIA-TRANH", "2030-04-01", 7).await;
+    a.post(&f.manager, POLICY, policy(1, Some(8))).await;
+    blocked(a, &left, "stock/preview", qty(8), "STOCK_SHORTAGE").await;
+    let x = issue(a, &left, 5, "GIA-KHO-A").await;
+    let y = issue(a, &right, 5, "GIA-KHO-B").await;
+    let (key1, key2) = (random(), random());
+    // Both transactions must actually contend on the K14 lock. Release
+    // when PostgreSQL reports both blocked (no timing/sleep assumption).
+    let locker = store::connect(&std::env::var("V2_API_TEST_URL").unwrap())
+        .await
+        .unwrap();
+    locker.batch_execute("BEGIN").await.unwrap();
+    let pid: i32 = locker
+        .query_one(
+            "SELECT pg_backend_pid() FROM v2.drugs WHERE code='FAKE01' FOR NO KEY UPDATE",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let (one, two, ()) = tokio::join!(
+        call(&a.router, &left, "POST", "stock/issue", &key1, x),
+        call(&a.router, &right, "POST", "stock/issue", &key2, y),
+        async {
+            let observed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    let blocked: bool =
+                        a.db.query_one(
+                            "WITH RECURSIVE waiting(pid) AS (
+                        SELECT $1::int UNION SELECT a.pid FROM pg_stat_activity a
+                        JOIN waiting w ON w.pid=ANY(pg_blocking_pids(a.pid))
+                        WHERE a.datname=current_database())
+                        SELECT count(*)>=3 FROM waiting",
+                            &[&pid],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if blocked {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            locker.batch_execute("COMMIT").await.unwrap();
+            observed.expect("both K24 issues must queue on the same drug");
+        }
+    );
+    winner(one, two, "STOCK_SHORTAGE");
+    reconciled(a, &left, &[2]).await;
+    a.check(
+        "SELECT count(*)=1 AND bool_and(e.delta=-5 AND k.prior_balance=7 AND k.balance=2)
+        FROM v2.controlled_ledger k JOIN v2.stock_entries e ON k.entry_id=e.id
+        JOIN v2.audit_log au ON au.stock_document_id=e.document_id
+        WHERE k.kind='issue' AND au.action='stock.issue'",
+    )
+    .await;
+    a.check("SELECT count(*)=1 FROM v2.request_receipts WHERE operation='stock.issue'")
+        .await;
+}

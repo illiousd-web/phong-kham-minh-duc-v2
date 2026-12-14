@@ -114,6 +114,7 @@ public static class StockRules
         if (problem.Status is 401 or 403) return new(problem.UserMessage);
         return problem.Problem?.Code switch
         {
+            "CONTROLLED_UNCONFIGURED" or "CONTROLLED_LIMIT" => new(ControlledDrug.Blocked(problem.Problem.Code), "quantity"),
             "STOCK_SHORTAGE" => new("Không đủ tồn khả dụng. Kiểm tra tồn mới nhất.", "quantity"),
             "STOCK_STALE" or "STALE_VERSION" => new("Tồn hoặc lô đã thay đổi. Tải lại và kiểm tra trước khi xác nhận.", "version"),
             "STOCK_DUPLICATE" or "IDEMPOTENCY_CONFLICT" => new("Chứng từ đã được sử dụng. Đối chiếu sổ trước khi tiếp tục.", "document"),
@@ -122,6 +123,8 @@ public static class StockRules
             "STOCK_REVERSED" => new("Dòng sổ đã được đảo.", "original_id"),
             "STOCK_INVALID" => new(problem.Problem.Field switch
             {
+                "group_code" => "Chọn đúng nhóm thuốc kiểm soát.",
+                "max_quantity" => "Kiểm tra đơn vị kho và giới hạn nguyên dương theo chứng từ.",
                 "expires_on" => "Kiểm tra hạn dùng. Không nhận thuốc hết hạn.",
                 "received_on" => "Ngày nhập không được ở tương lai.",
                 "quantity" => "Số lượng không hợp lệ đối với lô và thao tác này.",

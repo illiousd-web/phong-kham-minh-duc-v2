@@ -15,7 +15,6 @@ async fn k25_upgrade_026_keeps_k22_appointments_and_rolls_back_failed_upgrade() 
     db.batch_execute("DROP SCHEMA IF EXISTS v2 CASCADE")
         .await
         .unwrap();
-    assert_eq!(LATEST, 26);
     apply(&mut db, &STEPS[..25]).await.unwrap();
     db.batch_execute(
         "INSERT INTO v2.users(username,display_name,password_hash) VALUES ('gia_k25','Người GIẢ','$argon2id$fixture');
@@ -32,8 +31,8 @@ async fn k25_upgrade_026_keeps_k22_appointments_and_rolls_back_failed_upgrade() 
     assert!(apply(&mut db, &steps).await.is_err());
     assert_eq!(version(&db).await.unwrap(), 25);
     assert!(db.query_one("SELECT to_regclass('v2.ksk_companies') IS NULL AND to_regclass('v2.ksk_postings') IS NULL",&[]).await.unwrap().get::<_,bool>(0));
-    migrate(&mut db).await.unwrap();
-    migrate(&mut db).await.unwrap();
+    apply(&mut db, &STEPS[..26]).await.unwrap();
+    apply(&mut db, &STEPS[..26]).await.unwrap();
     assert_eq!(version(&db).await.unwrap(), 26);
     assert!(
         db.query_one(
