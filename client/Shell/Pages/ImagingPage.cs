@@ -12,7 +12,7 @@ using WinRT.Interop;
 
 namespace MinhDuc.Shell.Pages;
 
-internal sealed class ImagingPage : UserControl, IDisposable
+internal sealed partial class ImagingPage : UserControl, IDisposable
 {
     internal long? PrintId => !IsWorking && desk.Selected is { Official: not null } d ? d.Id : null;
 
@@ -125,6 +125,7 @@ internal sealed class ImagingPage : UserControl, IDisposable
     {
         Heading();
         var info = desk.Selected!;
+        EcgFiles(info);
         if (!review)
         {
             detail.Children.Add(ActionButton("Tải ảnh JPEG / PNG lên", UploadAsync, true));
@@ -148,7 +149,8 @@ internal sealed class ImagingPage : UserControl, IDisposable
             Version(current, info.Official is null ? "Bản mới nhất" : "Điều chỉnh · Chưa thay bản chính thức");
             if (desk.CanApprove)
             {
-                approveButton = ActionButton($"Duyệt bản #{current.Id}", async () =>
+                var action = desk.IsSelfApproval ? "Tự duyệt siêu âm" : "Duyệt";
+                approveButton = ActionButton($"{action} · Bản #{current.Id}", async () =>
                 {
                     if (await desk.ApproveAsync(scope) is long id) await RefreshAsync($"Đã duyệt bản #{id}.");
                 }, true);
@@ -180,7 +182,7 @@ internal sealed class ImagingPage : UserControl, IDisposable
     private void Version(ImagingVersion version, string label)
     {
         var card = new StackPanel { Spacing = 6 };
-        card.Children.Add(Title(label));
+        card.Children.Add(Title(version.Snapshot?.SelfApproved == true ? $"{label} · TỰ DUYỆT" : label));
         if (version.Snapshot is { } snapshot) card.Children.Add(Text(snapshot.Label));
         card.Children.Add(Text(version.Audit));
         foreach (var section in version.Template.Sections)
@@ -207,13 +209,15 @@ internal sealed class ImagingPage : UserControl, IDisposable
         detail.Children.Add(Text("* Bắt buộc khi gửi duyệt. Có thể lưu nháp khi chưa đủ mục hoặc ảnh."));
         if (draft.RequiresReason)
         {
-            detail.Children.Add(Text("Bản đã duyệt giữ hiệu lực đến khi bác sĩ khác duyệt bản điều chỉnh."));
+            detail.Children.Add(Text("Bản đã duyệt giữ hiệu lực đến khi bản điều chỉnh được duyệt."));
             detail.Children.Add(Input("Lý do điều chỉnh (bắt buộc)", "", value => draft.Reason = value));
         }
         else if (desk.Selected?.Pending?.Reason is string reason) detail.Children.Add(Text("Lý do điều chỉnh: " + reason));
         foreach (var section in template.Sections)
             detail.Children.Add(Input(section.Label + (section.Mandatory ? " *" : ""),
                 draft.Fields.GetValueOrDefault(section.Key, ""), value => draft.Fields[section.Key] = value));
+        if (desk.Selected is { Modality: "ecg" } info)
+            detail.Children.Add(Text($"Đã gắn {info.EcgFiles.Length} PDF điện tim. Lưu nháp rồi quay lại chỉ định nếu cần tải thêm."));
         var photos = new StackPanel { Spacing = 6 };
         detail.Children.Add(photos);
         Attachments(photos, draft);
@@ -380,7 +384,7 @@ internal sealed class ImagingPage : UserControl, IDisposable
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or
             System.Runtime.InteropServices.COMException or NotSupportedException)
         {
-            Notify("Không mở được ảnh. Kiểm tra tệp và quyền truy cập.", InfoBarSeverity.Error);
+            Notify("Không mở được tệp. Kiểm tra định dạng và quyền truy cập.", InfoBarSeverity.Error);
         }
         finally
         {

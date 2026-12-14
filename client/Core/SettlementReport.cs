@@ -92,6 +92,8 @@ public sealed record SettlementDay
     public required string Version { get; init; }
     public required bool Stale { get; init; }
     public long? AssignedTo { get; init; }
+    public long? PreviousReceptionistId { get; init; }
+    public long? ResponsibleId { get; init; }
     public long? AssignedBy { get; init; }
     public DateTimeOffset? AssignedAt { get; init; }
     public string? AssignmentReason { get; init; }
@@ -154,7 +156,9 @@ public sealed record SettlementDay
     {
         if (AssignedTo.HasValue)
         {
-            yield return $"Lễ tân phụ trách: TK #{AssignedTo}";
+            yield return PreviousReceptionistId.HasValue
+                ? $"Lễ tân phụ trách: TK #{PreviousReceptionistId} → TK #{AssignedTo}"
+                : $"Lễ tân phụ trách: TK #{AssignedTo}";
             if (AssignedBy.HasValue) yield return $"Phân công: TK #{AssignedBy} · {BillingRules.Time(AssignedAt)} · {AssignmentReason}";
         }
         if (HandoverId.HasValue)
@@ -211,4 +215,16 @@ public sealed record SettlementReport(SettlementDay[] Days)
         yield return $"THUỐC THEO LÔ ({d.Lots.Length})";
         foreach (var lot in d.Lots) yield return lot.Describe();
     }
+}
+
+public sealed record CorrectionHistory(CorrectionEvent[] Entries, [property: JsonRequired] bool More);
+
+[JsonNumberHandling(JsonNumberHandling.Strict)]
+public sealed record CorrectionEvent(long Id, DateOnly Day, DateOnly OriginalDay, long ActorId,
+    DateTimeOffset At, string Reason, long Amount, [property: JsonRequired] long AmountBefore,
+    [property: JsonRequired] long AmountAfter)
+{
+    public string Describe() => $"#{Id} · {BillingRules.Time(At)} · TK #{ActorId} · " +
+        $"{SettlementReport.Dong(AmountBefore)} → {SettlementReport.Dong(AmountAfter)} " +
+        $"({SettlementReport.Dong(Amount)}) · {Reason}";
 }

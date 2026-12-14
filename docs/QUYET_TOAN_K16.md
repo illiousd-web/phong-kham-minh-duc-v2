@@ -100,17 +100,17 @@ rằng họ được đọc mọi kỳ. Khi chưa có bản bàn giao, quyền p
 đến từ phân công của quản lý hoặc bằng chứng người đó là người duy
 nhất thực ghi thu của ngày. Ngày có nhiều người thu, không có lượt thu,
 hoặc chỉ có khoản hoàn cần quản lý phân công. Phân công chỉ xác lập
-người phụ trách, không nhập hộ tiền đếm. Sau khi đã có bàn giao, khâu
-trả lại vẫn để người đứng tên gửi lại; quản lý không sửa số đã gửi. Phân
-công một lần trước bàn giao; bản này chưa có quy trình đổi người sau
-phân công hoặc sau khi tài khoản người đứng tên bị khóa.
+người phụ trách, không nhập hộ tiền đếm. Từ KN1 có thể đổi người khi kỳ
+đang mở hoặc sau khi trả lại bản bàn giao, kể cả khi người cũ đã bị khóa.
+Quản lý không được sửa số đã gửi.
 Tài khoản bác sĩ/thủ kho không thể dùng đường dẫn trực tiếp để xem tiền.
 
 | Tuyến dưới `/api/v2/settlement` | Hành vi chính |
 | --- | --- |
 | GET `?day=YYYY-MM-DD` | Đọc kỳ Việt Nam (bỏ ngày để dùng ngày máy chủ). Kỳ đóng đọc ảnh chụp; lễ tân chỉ có dữ liệu bàn giao cần thiết. |
 | GET `/reports?from=YYYY-MM-DD&to=YYYY-MM-DD` | Quản lý đọc khoảng ngày tối đa 31 ngày, gồm cả hai mốc. |
-| POST `/assign` | Quản lý phân công lễ tân đang hoạt động: `day,version,receptionist_id,reason`. |
+| GET `/corrections?source=service&record_id=…&after_id=…` | Quản lý tra lịch sử điều chỉnh theo phiếu gốc (`service` hoặc `drug`). |
+| POST `/assign` | Quản lý phân công hoặc đổi lễ tân đang hoạt động: `day,version,receptionist_id,reason`. |
 | POST `/handover` | Lễ tân gửi `day,version,counted_cash`; máy chủ chụp sổ và danh sách chờ thu/chuyển khoản. |
 | POST `/match` | Đánh dấu từng mã `day,version,code_key,matched`, kể cả đã đối chiếu nhưng chưa khớp. |
 | POST `/return` | Quản lý trả `day,version,handover_id,reason`; không sửa bản cũ. |
@@ -141,8 +141,62 @@ nguồn/giới hạn hoặc phiếu đang có điều chỉnh), `SETTLEMENT_DAY`
 lý do, ngày hoặc tham chiếu trả lỗi gắn trường; máy trạm không tự
 phân quyền lại và không tự chốt khi nhấn Enter.
 
-Ảnh chụp kỳ giữ giới hạn dòng mã hóa K10; toàn bộ phản hồi báo cáo khoảng ngày
-cũng có giới hạn khoảng 32 MiB. Nếu vượt ngưỡng, máy chủ từ
-chối bàn giao/chốt với lỗi kiểm số liệu; không lưu bản không thể sao lưu
-và không cắt bỏ một phần chứng từ để làm báo cáo vừa giới hạn. Bản in A4
-không thay thế chứng từ thuế trong triển khai thực.
+Bản in A4 không thay thế chứng từ thuế trong triển khai thực.
+
+## KN1 · Năm điểm K16.1
+
+Căn cứ: Q1–Q7 ở trên, [PR #17](https://github.com/illiousd-web/phong-kham-minh-duc-v2/pull/17),
+migration 015/018, truy vấn `store/src/clinic/settlement/report.sql`, giới hạn sao lưu K10
+và yêu cầu KN1. Không thấy ghi chú riêng mang tên K16.1 trong base sau PR #22.
+Chi tiết dưới đây là cách thực hiện trên hợp đồng đã có, không thay quy tắc ghi doanh thu.
+Chạy migration 024 thủ công theo hướng dẫn triển khai sau khi sao lưu.
+
+**(a) Đổi người phụ trách.** Trên Quyết toán ngày, quản lý chọn một lễ tân khác
+đang hoạt động, không chọn chính mình, nêu lý do, kiểm tra người cũ → mới và xác nhận.
+Kỳ đã bàn giao phải trả lại trước; kỳ đã chốt không được đổi. Người cũ mất quyền
+bàn giao/đối chiếu của kỳ đó; người mới tự đếm và gửi bản mới. Quyền quản lý độc lập
+không thay đổi. Lưu thêm một dòng vào `settlement_assignments`, nối audit
+`settlement.assign` bằng `settlement_id`: người cũ (kể cả khi suy từ người thu duy nhất),
+người mới, quản lý, thời gian, lý do. Không sửa lịch sử. K10 phát lại theo ID.
+Khóa ghi độc quyền và kiểm `version` có ID phân công ngăn ghi đè, kể cả đổi A→B→A.
+Nếu tài khoản đích đang được quản trị, tải lại thay vì chờ khóa chéo.
+
+**(b) Khóa đọc.** GET ngày, báo cáo và lịch sử dùng cùng ảnh chụp PostgreSQL
+`REPEATABLE READ` từ khi kiểm phiên đến hết phản hồi dữ liệu và khóa giao dịch
+chia sẻ `(20261212,16)` sau khóa người dùng. Các quầy vẫn có thể ghi sổ đồng thời;
+báo cáo hoặc thấy toàn bộ lần ghi, hoặc không thấy lần ghi đó. Không khóa từng phiếu,
+không nâng cấp khóa. POST quyết toán giữ `READ COMMITTED` với khóa độc quyền
+trước khi đọc. Thu hồi quyền/phiên cạnh tranh không trả dữ liệu cũ; xung đột
+`40001` khi kiểm phiên đọc trả `STALE_VERSION`, không tự thử lại.
+
+**(c) Chỉ mục 024.** Các chỉ mục cũ theo ngày thu, hoàn, hủy, hoàn tất lượt của
+015/017 vẫn còn. Bổ sung cho những truy vấn chưa có thứ tự/cột lọc phù hợp:
+
+| Chỉ mục | Truy vấn |
+| --- | --- |
+| `settlement_assignment_latest(day,id DESC)` | Người phụ trách mới nhất của ngày. |
+| `settlement_receipt_history(source,record_id,id)` | Điều chỉnh theo phiếu, đúng thứ tự ghi; thay `settlement_source` cùng tiền tố. |
+| `settlement_discounts(created_at)` | Giảm giá thuốc trong ngày. |
+| `settlement_stock_entries(created_at)` | Hủy kho/đảo hủy theo kỳ. |
+| `settlement_disposals(created_at)` | Xác nhận xử lý thuốc trả trong kỳ. |
+| `settlement_cls_orders(created_at)` | Chỉ định CLS trước mốc cuối ngày, gồm số dư chờ thu. |
+| `settlement_cls_approved(decided_at) WHERE decision='approve'` | Chỉ xét quyết định CLS đã duyệt trước mốc cuối ngày. |
+
+**(d) Lịch sử điều chỉnh.** Quản lý mở ngày gốc đã chốt → Lịch sử điều chỉnh →
+chọn phiếu → Xem lịch sử. Trả theo ID tăng dần, 100 dòng/trang; nếu `more=true`
+chọn Xem tiếp, truyền ID cuối làm `after_id`. Mỗi dòng có thời điểm, tài khoản, lý do,
+ngày gốc, ngày ghi, mức điều chỉnh và số tiền trước/sau. Tính từ tiền thu bất biến cộng
+dồn các dòng đã ghi theo ID, kể cả dữ liệu trước KN1. Các lần mới còn ghi số trước/sau
+vào audit cùng giao dịch. Lịch sử độc lập với bản chụp đã chốt. Không áp dụng cho
+điều chỉnh CLS vốn có luồng K18 riêng.
+
+**(e) Trần ảnh chụp.** Tối đa **8.300.000 byte** một ngày theo độ dài
+`to_json(snapshot::text)::text` của PostgreSQL như 015 (để chừa chỗ cho cả dòng
+K10 dưới 8 MiB). Đọc từng nhóm 256 dòng và kiểm tra cả bản mã hóa cuối cùng.
+Tối đa **32 MiB** cho JSON báo cáo nhiều ngày, kể cả vỏ và dấu phân cách.
+Vượt giới hạn trả **422 SETTLEMENT_SNAPSHOT_LIMIT**, không trả số liệu cắt ngắn,
+không ghi bàn giao/chốt/điều chỉnh dở dang. Thử khoảng ngày ngắn hơn nếu cả báo
+cáo quá lớn; nếu chính một ngày vượt trần, giữ nguyên sổ và báo quản trị.
+
+Kiểm chứng: `api/tests/clinic/settlement.rs` (kể cả cạnh tranh bằng khóa PostgreSQL
+thật và thu hồi phiên), `client/Tests/K16Cases.cs` (đổi ca, phân quyền và lịch sử).

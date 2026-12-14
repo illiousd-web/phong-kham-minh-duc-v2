@@ -449,3 +449,6 @@ async fn designated_performed_service_without_template_needs_import() {
     a.check("SELECT NOT EXISTS(SELECT FROM v2.imaging_reports)")
         .await;
 }
+
+#[path = "imaging/ultrasound.rs"]
+mod ultrasound;

@@ -62,7 +62,7 @@ struct Template {
 #[derive(Default)]
 struct Batch {
     // An empty set means an explicit designation without any template.
-    services: BTreeMap<String, HashSet<String>>,
+    services: BTreeMap<String, (String, HashSet<String>)>,
     templates: Vec<Template>,
     issues: Vec<Value>,
 }
@@ -76,12 +76,16 @@ impl Batch {
         if !digits(service, 7) || !active.contains(service) {
             return Err("service_code");
         }
-        if &row[1] != "imaging" {
+        let modality = &row[1];
+        if !matches!(modality, "imaging" | "ultrasound" | "ecg") {
             return Err("modality");
         }
         let code = &row[2];
         let empty = row.iter().skip(2).all(str::is_empty);
-        if let Some(codes) = self.services.get(service) {
+        if let Some((declared, codes)) = self.services.get(service) {
+            if declared != modality {
+                return Err("modality");
+            }
             if empty || codes.is_empty() {
                 return Err("duplicate_service_declaration");
             }
@@ -90,7 +94,8 @@ impl Batch {
             }
         }
         if empty {
-            self.services.insert(service.to_owned(), HashSet::new());
+            self.services
+                .insert(service.to_owned(), (modality.to_owned(), HashSet::new()));
             return Ok(());
         }
         if !(1..=40).contains(&code.len())
@@ -111,7 +116,8 @@ impl Batch {
         });
         self.services
             .entry(service.to_owned())
-            .or_default()
+            .or_insert_with(|| (modality.to_owned(), HashSet::new()))
+            .1
             .insert(code.to_owned());
         Ok(())
     }
@@ -195,19 +201,28 @@ impl Session<'_> {
         let mut versions: Vec<i64> = Vec::new();
         if !dry_run {
             let count = i32::try_from(
-                batch.templates.len() + batch.services.values().filter(|s| s.is_empty()).count(),
+                batch.templates.len()
+                    + batch
+                        .services
+                        .values()
+                        .filter(|(_, codes)| codes.is_empty())
+                        .count(),
             )
             .map_err(|_| invalid("count"))?;
             let id: i64 = self.tx.query_one(
                 "INSERT INTO v2.imaging_imports(source_doc,effective_from,imported_by,row_count,sha256)
                  VALUES($1,$2,$3,$4,$5) RETURNING id",
                 &[&source,&effective,&self.user.id,&count,&sha]).await?.get(0);
-            let codes: Vec<_> = batch.services.keys().collect();
+            let (codes, modalities): (Vec<_>, Vec<_>) = batch
+                .services
+                .iter()
+                .map(|(code, (modality, _))| (code, modality))
+                .unzip();
             self.tx
                 .execute(
-                    "INSERT INTO v2.imaging_services(import_id,service_code)
-                 SELECT $1,unnest($2::text[])",
-                    &[&id, &codes],
+                    "INSERT INTO v2.imaging_services(import_id,service_code,modality)
+                 SELECT $1,* FROM unnest($2::text[],$3::text[])",
+                    &[&id, &codes, &modalities],
                 )
                 .await?;
             self.tx

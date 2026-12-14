@@ -9,12 +9,17 @@ internal static class K20Cases
     public static IEnumerable<(string, Func<Task>)> All()
     {
         yield return ("K20: imaging_tech / doctor enter; review restricted to doctors; PDF navigation scoped", Roles);
+        yield return ("KN1: ECG-only confirmed PDF upload, boundaries and lock after submission", EcgUpload);
+        yield return ("KN1: ECG PDF audited view/download, hash mismatch denies approval", EcgRead);
         yield return ("K20: bounded upload via HTTPS; no file name, payment check or client hash", Upload);
         yield return ("K20: audited, uncached preview requires matching image, server verdict and SHA-256", Preview);
         yield return ("K20: no invented template; partial draft saved with no image; exact sections", Draft);
         yield return ("K20: submit requires conclusion, mandatory sections and same-order images", Submit);
         yield return ("K20: original template after reimport, ordering, detach and version guards", Images);
         yield return ("K20: review by separate doctor only, including prior editors", Review);
+        yield return ("KN1: self-approval only for the submitting ultrasound doctor when enabled", Ultrasound);
+        yield return ("KN1: self-approved label comes from the historical snapshot, not today's switch", UltrasoundLabel);
+        yield return ("KN1: manager-only ultrasound switch with version-checked confirmation", UltrasoundManager);
         yield return ("K20: adjustment reason, historical snapshot and unmodified official", Adjust);
         yield return ("K20: cancel, lost reply, double click and stale write never replay", Conflict);
         yield return ("K20: WinUI preview in memory, safe confirmation, dirty guard, no local print rendering", Layout);
@@ -50,6 +55,45 @@ internal static class K20Cases
             else await Reject<ImagingError>(() => desk.LoadAsync(false, null, default));
             Check(server.Writes == 0 && NavigationPolicy.CanPrint(Screen.Imaging, [role]) == (role is "doctor" or "imaging_tech"), role);
         }
+    }
+
+    private static async Task EcgUpload()
+    {
+        using var server = new Server();
+        var desk = await server.Open("imaging_tech");
+        await Select(desk);
+        await Reject<ImagingError>(() => desk.UploadEcgAsync(Fake, "gia.pdf", default));
+        server.Modality = "ecg";
+        await Select(desk);
+        await Reject<ImagingError>(() => desk.UploadEcgAsync(Fake, "gia.exe", default));
+        await Reject<ImagingError>(() => desk.UploadEcgAsync(new byte[ImagingDesk.MaxEcg + 1], "gia.pdf", default));
+        server.Accept = false;
+        Check(await desk.UploadEcgAsync(Fake, "gia.pdf", default) == null && server.Writes == 0, "cancel");
+        server.Accept = true;
+        Check(await desk.UploadEcgAsync(Fake, "gia.pdf", default) == A && server.Last == "imaging/ecg" &&
+            server.Body.GetProperty("file_name").GetString() == "gia.pdf" &&
+            server.Body.GetProperty("declared_mime").GetString() == "application/pdf", "PDF upload");
+        server.Stage = "submitted";
+        await Select(desk);
+        await Reject<ImagingError>(() => desk.UploadEcgAsync(Fake, "gia.pdf", default));
+        Check(server.Writes == 1, "no late uploads or retries");
+    }
+
+    private static async Task EcgRead()
+    {
+        using var server = new Server { Modality = "ecg", Stage = "submitted", HasEcgFile = true };
+        var desk = await server.Open("doctor");
+        var detail = await Select(desk, true);
+        var file = detail.EcgFiles.Single();
+        await Reject<ImagingError>(() => desk.ReadEcgAsync(file with { OrderId = 99 }, false, default));
+        server.ViewMode = "wrong bytes";
+        await Reject<ImagingError>(() => desk.ReadEcgAsync(file, false, default));
+        Check(!desk.CanApprove, "integrity failure");
+        server.ViewMode = "verified";
+        foreach (bool download in new[] { false, true })
+            Check((await desk.ReadEcgAsync(file, download, default)).SequenceEqual(Fake) &&
+                server.Last.EndsWith(download ? "purpose=download" : "purpose=view"), "private PDF link");
+        Check(desk.CanApprove && server.Views == 3 && server.Writes == 0, "audited preview / download");
     }
 
     private static async Task Upload()
@@ -178,6 +222,62 @@ internal static class K20Cases
         }
     }
 
+    private static async Task Ultrasound()
+    {
+        foreach (var (role, modality, enabled, author, prior, self) in new[] {
+            ("doctor","ultrasound",true,1,false,true), ("doctor","ultrasound",false,1,false,false),
+            ("doctor","ultrasound",true,2,true,false), ("doctor","imaging",true,1,false,false),
+            ("doctor","ecg",true,1,false,false), ("imaging_tech","ultrasound",true,1,false,false) })
+        {
+            using var server = new Server { Stage = "submitted", Author = author, PriorEditor = prior,
+                Modality = modality, UltrasoundEnabled = enabled };
+            var desk = await server.Open(role);
+            await Select(desk, role == "doctor");
+            Check(desk.IsSelfApproval == self && desk.CanApprove == self, "doctor + own + ultrasound + enabled");
+            if (self)
+            {
+                server.Accept = false;
+                Check(await desk.ApproveAsync(default) is null && server.Writes == 0, "cancel safe");
+                server.Accept = true;
+                Check(await desk.ApproveAsync(default) == 35 && server.Confirmation.Contains("TỰ DUYỆT") &&
+                    server.Body.EnumerateObject().Count() == 2 && server.Writes == 1,
+                    "explicit confirmation; no client-provided approval flags");
+            }
+            else await Reject<ImagingError>(() => desk.ApproveAsync(default));
+        }
+    }
+
+    private static async Task UltrasoundLabel()
+    {
+        foreach (var self in new[] { false, true })
+        {
+            using var server = new Server { Official = true, SelfApproved = self, Modality = "ultrasound",
+                UltrasoundEnabled = !self };
+            var detail = await Select(await server.Open("doctor"));
+            Check(detail.Official!.Audit.Contains("TỰ DUYỆT") == self &&
+                detail.History.Single().Audit.Contains("TỰ DUYỆT") == self, "pinned approval label");
+        }
+        using var invalid = new Server { Official = true, SelfApproved = true, Modality = "imaging" };
+        await Reject<JsonException>(async () => await Select(await invalid.Open("doctor")));
+    }
+
+    private static async Task UltrasoundManager()
+    {
+        using var server = new Server();
+        var api = await server.OpenApi("manager");
+        var flag = await api.UltrasoundSettingsAsync(default);
+        var changed = await api.ChangeUltrasoundSettingsAsync(flag, default);
+        Check(flag.Enabled && !changed.Enabled && server.Body.GetProperty("expected_version").GetInt64() == 1 &&
+            !server.Body.GetProperty("enabled").GetBoolean() && server.Writes == 1, "turn off by revision");
+        var doctor = await server.OpenApi("doctor");
+        await Reject<ClinicProblem>(() => doctor.ChangeUltrasoundSettingsAsync(flag,default));
+        Check(server.Writes == 1, "no doctor write");
+        var page = File.ReadAllText("client/Shell/Pages/PracticePage.cs");
+        Check(page.Contains("SuppressEnter(ultrasound)") && page.Contains("ConfigureUltrasoundAsync") &&
+            page.Contains("AccountConfirmation.ShowAsync") && page.Contains("ChangeUltrasoundSettingsAsync"),
+            "manager control uses explicit confirmation");
+    }
+
     private static async Task Adjust()
     {
         using var server = new Server { Official = true };
@@ -256,7 +356,9 @@ internal static class K20Cases
     {
         private string role = "";
         public string? Stage;
-        public bool MissingTemplate, Official, PriorEditor;
+        public bool HasEcgFile;
+        public bool MissingTemplate, Official, PriorEditor, SelfApproved, UltrasoundEnabled;
+        public string Modality = "imaging", Confirmation = "";
         public int Author = 2, Writes, Views, Fail;
         public string Last = "", ViewMode = "verified";
         public bool Accept = true;
@@ -264,15 +366,24 @@ internal static class K20Cases
         public TaskCompletionSource<bool>? Block;
         private readonly HashSet<string> keys = [];
 
-        public async Task<ImagingDesk> Open(string role)
+        public async Task<ImagingDesk> Open(string role) =>
+            new(await OpenApi(role), (title, message, action) =>
+            {
+                Confirmation = title + message + action;
+                return Block?.Task ?? Task.FromResult(Accept);
+            });
+
+        public async Task<ClinicApi> OpenApi(string role)
         {
             this.role = role;
             var session = new ClinicSession(new Uri("https://clinic.invalid"), this);
             await session.SignInAsync("synthetic", "synthetic-only", default);
-            return new ImagingDesk(new ClinicApi(session), (_, _, _) => Block?.Task ?? Task.FromResult(Accept));
+            return new ClinicApi(session);
         }
 
         private static object Image(string id) => new { id, mime = "image/png", width = 2, height = 3, sha256 = Hash };
+        private static object Ecg() => new { id = B, order_id = 3, file_name = "gia.pdf",
+            byte_size = Fake.Length, pages = 1, sha256 = Hash };
         private object Detail()
         {
             object Template(string label) => new { code = "FAKE", name = label,
@@ -282,14 +393,15 @@ internal static class K20Cases
             object Version(int id, string status, int author) => new
             {
                 id, status, template = Template("GIẢ CŨ"), fields = new { first = "GIẢ A", conclusion = "GIẢ" },
-                image_ids = new[] { A }, entered_by = author, entered_at = 100,
-                approved_by = status == "approved" ? 3 : (int?)null,
+                image_ids = HasEcgFile ? Array.Empty<string>() : [A], entered_by = author, entered_at = 100,
+                approved_by = status == "approved" ? (SelfApproved ? author : 3) : (int?)null,
                 approved_at = status == "approved" ? 200 : (int?)null,
                 snapshot = status == "approved" ? new
                 {
                     patient = new { code = "BN-GIA", full_name = "GIẢ CŨ" },
                     order = new { id = 3, visit_id = 9, service_code = "0000001", service_name = "CĐHA GIẢ" },
-                    images = new[] { Image(A) }
+                    self_approved = SelfApproved, modality = Modality,
+                    ultrasound_self_approval_enabled = SelfApproved, images = new[] { Image(A) }
                 } : null
             };
             var official = Official ? Version(30, "approved", 2) : null;
@@ -301,6 +413,8 @@ internal static class K20Cases
             return new
             {
                 id = 3, visit_id = 9, service_code = "0000001", service_name = "CĐHA GIẢ", patient_name = "BN GIẢ",
+                modality = Modality, ultrasound_self_approval_enabled = UltrasoundEnabled,
+                ecg_files = HasEcgFile ? new[] { Ecg() } : Array.Empty<object>(),
                 templates = MissingTemplate ? Array.Empty<object>() : [Template("GIẢ MỚI")],
                 images = new[] { Image(A), Image(B) }, official, pending, history
             };
@@ -318,11 +432,18 @@ internal static class K20Cases
             if (Last == "session") return Reply(new { id = 1, display_name = "GIẢ", roles = new[] { role }, locked = false });
             if (req.Method == HttpMethod.Get)
             {
+                if (Last == "imaging/ultrasound-settings") return Reply(new { enabled = true, version = 1 });
                 if (Last == "imaging/orders?queue=entry&limit=30" ||
                     role == "doctor" && Last == "imaging/orders?queue=review&limit=30")
                     return Reply(new { items = new[] { new { id = 3, visit_id = 9, patient_name = "BN GIẢ",
                         service_code = "0000001", service_name = "CĐHA GIẢ", pending = Stage == "submitted" } } });
                 if (Last == "imaging/order?order_id=3") return Reply(Detail());
+                if (Last.StartsWith($"imaging/ecg-file?file_id={B}&purpose="))
+                {
+                    Views++;
+                    return Reply(new { integrity = "verified", file = Ecg(),
+                        data_base64 = ViewMode == "wrong bytes" ? new byte[] { 1 } : Fake });
+                }
                 Check(Last == $"imaging/image?image_id={A}&purpose=view", "view purpose");
                 Views++;
                 if (ViewMode == "corrupt") return Reply(new { integrity = "corrupt" });
@@ -336,7 +457,8 @@ internal static class K20Cases
             Body = doc.RootElement.Clone();
             if (Fail == 409) return Reply(new { code = "IMAGING_TEMPLATE_CHANGED" }, 409);
             if (Fail == 503) throw new HttpRequestException();
-            if (Last == "imaging/images") return Reply(new { id = A });
+            if (Last == "imaging/ultrasound-settings") return Reply(new { enabled = false, version = 2 });
+            if (Last is "imaging/images" or "imaging/ecg") return Reply(new { id = A });
             return Reply(new { id = Last == "imaging/approve" ? 35 : 45 });
         }
     }

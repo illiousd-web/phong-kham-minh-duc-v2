@@ -56,6 +56,17 @@ internal sealed class PracticePage : UserControl, IDisposable
             if (await CanReplaceAsync()) await LoadAsync();
         });
         toolbar.Children.Add(refresh);
+        if (!practitioners)
+        {
+            var ultrasound = new Button { Content = "Cấu hình tự duyệt siêu âm",
+                VerticalAlignment = VerticalAlignment.Bottom };
+            PrescriptionWarningDialog.SuppressEnter(ultrasound);
+            ultrasound.Click += async (_, _) =>
+            {
+                if (!dialogs.IsOpen) await RunAsync(ConfigureUltrasoundAsync);
+            };
+            toolbar.Children.Add(ultrasound);
+        }
         column.Children.Add(toolbar);
         column.Children.Add(form);
         PrescriptionWarningDialog.SuppressEnter(save);
@@ -146,6 +157,20 @@ internal sealed class PracticePage : UserControl, IDisposable
         Add("issued_on", "Ngày cấp (YYYY-MM-DD)", row.IssuedOn);
         Add("issued_at", "Nơi cấp", row.IssuedAt);
         form.Children.Add(save);
+    }
+
+    private async Task ConfigureUltrasoundAsync()
+    {
+        var current = await api.UltrasoundSettingsAsync(scope);
+        var action = current.Enabled ? "Tắt tự duyệt" : "Bật tự duyệt";
+        var message = current.Enabled
+            ? "Đang bật. Nếu tắt, bác sĩ không được duyệt phiếu siêu âm do mình soạn."
+            : "Đang tắt. Nếu bật, bác sĩ được duyệt phiếu siêu âm của mình. Phiếu và bản in sẽ ghi TỰ DUYỆT.";
+        if (!await AccountConfirmation.ShowAsync(dialogs, XamlRoot, "Tự duyệt kết quả siêu âm",
+            message + " Không thay đổi kết quả đã duyệt, kỹ thuật khác hoặc xét nghiệm.", action, scope))
+            return;
+        var result = await api.ChangeUltrasoundSettingsAsync(current, scope);
+        Show(result.Enabled ? "Đã bật tự duyệt siêu âm." : "Đã tắt tự duyệt siêu âm.", InfoBarSeverity.Success);
     }
 
     private async Task SaveAsync()

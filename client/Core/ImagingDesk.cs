@@ -17,6 +17,8 @@ public sealed class ImagingError(string message) : Exception(message)
     public static string Explain(Exception e) => e switch
     {
         ImagingError input => input.Message,
+        ClinicProblem { Problem: { Code: string code, Message: string message } }
+            when code.StartsWith("ECG_", StringComparison.Ordinal) => message,
         ClinicProblem { Problem.Code: "IMAGING_SELF_APPROVAL" } => "Cần một bác sĩ không tham gia soạn bản này duyệt.",
         ClinicProblem { Problem.Code: "IMAGING_NOT_ELIGIBLE" } => "Chỉ nhận chỉ định chẩn đoán hình ảnh đã thực hiện.",
         ClinicProblem { Problem.Code: "IMAGING_TEMPLATE_CHANGED" } =>
@@ -36,7 +38,7 @@ public sealed class ImagingError(string message) : Exception(message)
     };
 }
 
-public sealed class ImagingDesk(ClinicApi api, Func<string, string, string, Task<bool>> confirm)
+public sealed partial class ImagingDesk(ClinicApi api, Func<string, string, string, Task<bool>> confirm)
 {
     private sealed record Queue(ImagingOrder[] Items, long? Next);
     private sealed record Upload(string Id);
@@ -151,8 +153,8 @@ public sealed class ImagingDesk(ClinicApi api, Func<string, string, string, Task
         var detail = Current();
         if (!ReferenceEquals(detail, draft.Source)) throw Denied();
         draft.Validate(submit);
-        if (submit && draft.ImageIds.Any(id => Integrity(id) == false))
-            throw new ImagingError("Không thể gửi duyệt khi có ảnh lỗi SHA-256.");
+        if (submit && (draft.ImageIds.Any(id => Integrity(id) == false) || detail.EcgFiles.Any(f => Integrity(f.Id) == false)))
+            throw new ImagingError("Không thể gửi duyệt khi có tệp lỗi SHA-256.");
         var reason = draft.RequiresReason ? draft.Reason.Trim() : null;
         var body = new
         {
@@ -163,7 +165,7 @@ public sealed class ImagingDesk(ClinicApi api, Func<string, string, string, Task
         };
         var action = submit ? "Gửi duyệt" : "Lưu nháp";
         var response = await SendAsync<Receipt>(action + "?", $"{detail.Summary}\nMẫu: {draft.Template.Name} · " +
-            $"{body.image_ids.Length} ảnh\nKết luận: {body.fields.GetValueOrDefault("conclusion")}" +
+            $"{body.image_ids.Length} ảnh{EcgCount(detail)}\nKết luận: {body.fields.GetValueOrDefault("conclusion")}" +
             (reason is null ? "" : $"\nLý do: {reason}") +
             (detail.Official is null ? "" : "\nBản chính thức hiện tại vẫn có hiệu lực đến khi duyệt lại."),
             action, "reports", body, ct);
@@ -171,19 +173,28 @@ public sealed class ImagingDesk(ClinicApi api, Func<string, string, string, Task
         return response?.Id;
     }
 
+    private static string EcgCount(ImagingDetail detail) => detail.Modality == "ecg" ? $" · {detail.EcgFiles.Length} PDF điện tim" : "";
+
+    public bool IsSelfApproval => Doctor && !NeedsReload &&
+        Selected is { Modality: "ultrasound", UltrasoundSelfApprovalEnabled: true,
+            Pending: { Status: "submitted" } version } && version.EnteredBy == api.User.Id;
+
     public bool CanApprove => Doctor && !NeedsReload && Selected is { Pending: { Status: "submitted" } pending } detail &&
-        pending.EnteredBy != api.User.Id && !detail.History.Any(x =>
-            x.Id > (detail.Official?.Id ?? 0) && x.EnteredBy == api.User.Id) &&
-        !pending.ImageIds.Any(id => Integrity(id) == false);
+        (IsSelfApproval || pending.EnteredBy != api.User.Id && !detail.History.Any(x =>
+            x.Id > (detail.Official?.Id ?? 0) && x.EnteredBy == api.User.Id)) &&
+        !pending.ImageIds.Any(id => Integrity(id) == false) && !detail.EcgFiles.Any(f => Integrity(f.Id) == false);
 
     public async Task<long?> ApproveAsync(CancellationToken ct)
     {
         if (!CanApprove) throw Denied();
         var detail = Current();
         var version = detail.Pending!;
-        var response = await SendAsync<Receipt>("Duyệt phiếu chẩn đoán hình ảnh?",
-            $"{detail.Summary}\n{version.Audit}\n{version.ImageIds.Length} ảnh\nKết luận: {version.Fields["conclusion"]}\n" +
-            "Bản này sẽ trở thành phiếu chính thức.", "Xác nhận duyệt", "approve",
+        var title = IsSelfApproval ? "Tự duyệt kết quả siêu âm của bạn?" : "Duyệt phiếu chẩn đoán hình ảnh?";
+        var action = IsSelfApproval ? "Xác nhận tự duyệt" : "Xác nhận duyệt";
+        var response = await SendAsync<Receipt>(title,
+            $"{detail.Summary}\n{version.Audit}\n{version.ImageIds.Length} ảnh{EcgCount(detail)}\nKết luận: {version.Fields["conclusion"]}\n" +
+            "Bản này sẽ trở thành phiếu chính thức." +
+            (IsSelfApproval ? " Phiếu và bản in sẽ ghi TỰ DUYỆT." : ""), action, "approve",
             new { order_id = detail.Id, version_id = version.Id }, ct);
         if (response?.Id is <= 0) throw new JsonException();
         return response?.Id;

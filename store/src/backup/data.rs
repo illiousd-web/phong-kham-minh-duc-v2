@@ -59,7 +59,7 @@ const TABLES: &[Table] = &[
     ),
     Table(
         "imaging_services",
-        "import_id:int8 service_kind:text service_code:text",
+        "import_id:int8 service_kind:text service_code:text modality:text",
     ),
     Table(
         "imaging_templates",
@@ -152,6 +152,10 @@ const TABLES: &[Table] = &[
         "imaging_images",
         "id:text order_id:int8 position:int4 mime:text width:int4 height:int4 sha256:text uploaded_by:int8 uploaded_at:timestamptz",
     ),
+    Table(
+        "ecg_files",
+        "id:text order_id:int8 position:int4 file_name:text byte_size:int4 pages:int4 sha256:text uploaded_by:int8 uploaded_at:timestamptz data_base64:text",
+    ),
     Table("imaging_blobs", "image_id:text bytes:bytea"),
     Table(
         "imaging_reports",
@@ -161,6 +165,7 @@ const TABLES: &[Table] = &[
         "imaging_report_images",
         "version_id:int8 order_id:int8 image_id:text position:int4",
     ),
+    Table("ultrasound_settings", "id:int2 enabled:bool version:int8"),
     Table(
         "imaging_approvals",
         "version_id:int8 entered_by:int8 approved_by:int8 approved_at:timestamptz snapshot:jsonb",
@@ -255,7 +260,7 @@ const TABLES: &[Table] = &[
     ),
     Table(
         "settlement_assignments",
-        "!id:int8 day:date receptionist_id:int8 actor_id:int8 created_at:timestamptz reason:text",
+        "!id:int8 day:date receptionist_id:int8 actor_id:int8 created_at:timestamptz reason:text previous_receptionist_id:int8",
     ),
     Table(
         "settlement_handovers",
@@ -296,7 +301,7 @@ const TABLES: &[Table] = &[
     ),
     Table(
         "audit_log",
-        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8 imaging_import_id:int8 imaging_image_id:text document_print_id:int8 print_paper_change_id:int8",
+        "!id:int8 occurred_at:timestamptz actor_id:int8 action:text target_id:int8 patient_id:int8 visit_id:int8 reviewed_patient_ids:_int8 cancel_role:text from_status:text to_status:text cancel_reason:text transfer_from_id:int8 transfer_to_id:int8 transfer_reason:text prescription_id:int8 rx_override:jsonb rx_review:jsonb bill_id:int8 amount_before:int8 amount_after:int8 billing_reason:text price_version:int8 print_number:int8 stock_document_id:int8 drug_sale_id:int8 drug_refund_id:int8 drug_price_version:int8 drug_discount_id:int8 drug_request_id:int8 drug_print_count:int8 settlement_id:int8 catalog_import_id:int8 lab_import_id:int8 imaging_import_id:int8 imaging_image_id:text document_print_id:int8 print_paper_change_id:int8 ultrasound_event:jsonb ecg_file_id:text",
     ),
     // Install closed-day fences last: old receipts, completion events and
     // adjustments load with their original timestamps and guards enabled.
@@ -331,10 +336,11 @@ impl Table {
             .map(|(name, _)| format!(r#""{name}"::text"#))
             .collect::<Vec<_>>()
             .join(",");
-        let order = if self.0 == "schema_migrations" {
-            "ORDER BY version"
-        } else {
-            ""
+        let order = match self.0 {
+            "schema_migrations" => "ORDER BY version",
+            // The assignment trigger validates each transition against its predecessor.
+            "settlement_assignments" => "ORDER BY id",
+            _ => "",
         };
         // Limit the encoded row in the server before transferring it to RAM.
         format!(
@@ -465,7 +471,7 @@ pub(super) async fn drop_schema(tx: &Transaction<'_>) -> Result<()> {
                        v2.phone_key(text), v2.clinic_now(),
                        v2.require_transfer(), v2.require_stock_postings(), v2.guard_cls_payment(),
                        v2.guard_cls_adjustment_decision(),
-                       v2.settlement_gate(date), v2.guard_settlement_write() RESTRICT;
+                       v2.settlement_gate(date), v2.guard_settlement_write(), v2.guard_settlement_assignment() RESTRICT;
          DROP SCHEMA v2 RESTRICT;"
     ))
     .await
@@ -637,12 +643,30 @@ pub(super) fn validate(input: &mut dyn BufRead) -> Result<()> {
     end(input)
 }
 
+async fn check_ultrasound_settings(tx: &Transaction<'_>) -> Result<()> {
+    let present: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT FROM v2.ultrasound_settings WHERE id=1)",
+            &[],
+        )
+        .await
+        .map_err(|_| DB)?
+        .get(0);
+    if !present {
+        return Err("Thiếu cấu hình tự duyệt siêu âm. Hủy sao lưu/khôi phục.".into());
+    }
+    Ok(())
+}
+
 /// Image bytes and their metadata are in the same snapshot / restore transaction.
 /// A missing blob or a byte/hash mismatch invalidates the whole backup.
 async fn check_imaging(tx: &Transaction<'_>) -> Result<()> {
     let corrupt: bool = tx.query_one(
         "SELECT EXISTS(SELECT FROM v2.imaging_images i LEFT JOIN v2.imaging_blobs b ON b.image_id=i.id
              WHERE encode(sha256(b.bytes),'hex') IS DISTINCT FROM i.sha256)
+         OR EXISTS(SELECT FROM v2.ecg_files e JOIN v2.imaging_cases c USING(order_id)
+             JOIN v2.imaging_services s USING(import_id,service_code)
+             WHERE s.modality<>'ecg' OR encode(sha256(decode(e.data_base64,'base64')),'hex')<>e.sha256)
          OR EXISTS(SELECT FROM v2.imaging_approvals a WHERE a.snapshot->'images'
              IS DISTINCT FROM coalesce((SELECT jsonb_agg(jsonb_build_object(
                    'id',i.id,'mime',i.mime,'width',i.width,'height',i.height,'sha256',i.sha256) ORDER BY ri.position)
@@ -663,6 +687,7 @@ pub(super) async fn dump(tx: &Transaction<'_>, out: &mut dyn Write) -> Result<()
         .await
         .map_err(|_| LAYOUT)?;
     check_schema(tx).await?;
+    check_ultrasound_settings(tx).await?;
     check_imaging(tx).await?;
     write_mark(out, &HEADER)?;
     for &table in TABLES {
@@ -723,7 +748,7 @@ pub(super) async fn load(tx: &Transaction<'_>, input: &mut dyn BufRead) -> Resul
     }
     // The archive is authoritative for seeded roles and per-document settings.
     // schema_migrations itself is populated from the contiguous frame below.
-    tx.batch_execute("DELETE FROM v2.roles; DELETE FROM v2.print_paper_defaults")
+    tx.batch_execute("DELETE FROM v2.roles; DELETE FROM v2.print_paper_defaults; DELETE FROM v2.ultrasound_settings")
         .await
         .map_err(|_| DB)?;
     for &table in TABLES {
@@ -749,8 +774,13 @@ pub(super) async fn load(tx: &Transaction<'_>, input: &mut dyn BufRead) -> Resul
         .await
         .map_err(|_| DB)?;
     check_schema(tx).await?;
+    check_ultrasound_settings(tx).await?;
     check_imaging(tx).await
 }
+
+#[cfg(test)]
+#[path = "../../tests/fixtures/ecg_pdf.rs"]
+mod synthetic;
 
 #[cfg(test)]
 mod tests {
@@ -865,12 +895,17 @@ mod tests {
             INSERT INTO v2.cls_performed(order_id,actor_id) VALUES(1,1);
             INSERT INTO v2.imaging_imports(source_doc,effective_from,imported_by,row_count,sha256)
                VALUES('Mẫu GIẢ','2020-01-01',1,1,repeat('c',64));
-            INSERT INTO v2.imaging_services(import_id,service_code) VALUES(1,'9900020');
+            INSERT INTO v2.imaging_services(import_id,service_code,modality) VALUES(1,'9900020','ecg');
             INSERT INTO v2.imaging_cases VALUES(1,1,'9900020');
             INSERT INTO v2.imaging_images(id,order_id,position,mime,width,height,sha256,uploaded_by)
                 VALUES(repeat('d',32),1,1,'image/png',1,1,encode(sha256(decode('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082','hex')),'hex'),1);
             INSERT INTO v2.imaging_blobs VALUES(repeat('d',32),decode('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6310f6ac0400014800d6a6fca5a90000000049454e44ae426082','hex'));
         "#).await.unwrap();
+        let pdf = synthetic::blank_pdf(20, 5 * 1024 * 1024);
+        db.execute(
+            "INSERT INTO v2.ecg_files(id,order_id,position,file_name,byte_size,pages,sha256,uploaded_by,data_base64)
+            SELECT repeat('b',32),1,1,'dien-tim-GIA.pdf',octet_length($1::bytea),20,
+               encode(sha256($1),'hex'),1,replace(encode($1,'base64'),chr(10),'')", &[&pdf]).await.unwrap();
         let mut bytes = Vec::new();
         let tx = db.transaction().await.unwrap();
         dump(&tx, &mut bytes).await.unwrap();
@@ -893,7 +928,9 @@ mod tests {
         assert!(found);
         let missing = missing.join("\n") + "\n";
         db.batch_execute("DROP SCHEMA v2 CASCADE").await.unwrap();
-        for bad in [corrupt, missing] {
+        let bad_pdf = good.replacen("JVBERi0xLj", "AVBERi0xLj", 1);
+        assert_ne!(good, bad_pdf);
+        for bad in [corrupt, missing, bad_pdf] {
             validate(&mut bad.as_bytes()).unwrap();
             let tx = db.transaction().await.unwrap();
             assert!(
@@ -918,6 +955,11 @@ mod tests {
                 .unwrap()
                 .get::<_, bool>(0)
         );
+        let restored = tx
+            .query_one("SELECT decode(data_base64,'base64') FROM v2.ecg_files", &[])
+            .await
+            .unwrap();
+        assert_eq!(restored.get::<_, &[u8]>(0), pdf);
         tx.rollback().await.unwrap();
     }
 

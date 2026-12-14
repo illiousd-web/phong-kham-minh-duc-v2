@@ -96,6 +96,7 @@ async fn bad_row_invalid_section_and_late_failure_never_partially_import_or_echo
     let row = IMAGING.lines().nth(1).unwrap().replace("FAKE_A", "FAKE_B");
     let batches = [
         (row.replace("imaging", "other"), "modality"),
+        (row.replace("imaging", "ultrasound"), "modality"),
         (row.replace("FAKE_B", "FAKE_A"), "duplicate_template"),
         (row.replace("Mẫu GIẢ A", ""), "name"),
         (row.replace("conclusion", "absent"), "conclusion_required"),

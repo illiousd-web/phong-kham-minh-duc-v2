@@ -1,4 +1,6 @@
 //! K20. Per-order transactions; originals (including metadata) never enter the store.
+pub mod ecg;
+mod ultrasound;
 use super::{Error, Permission, Result, Session, page, page_size};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -9,7 +11,7 @@ const CURRENT: &str = "(SELECT id FROM v2.imaging_imports
     WHERE effective_from <= (v2.clinic_now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
     ORDER BY effective_from DESC,id DESC LIMIT 1)";
 const ORDER_JSON: &str = "jsonb_build_object('id',o.id,'visit_id',v.id,
-    'patient_name',p.full_name,'service_code',o.code,'service_name',o.name)";
+    'patient_name',p.full_name,'service_code',o.code,'service_name',o.name,'modality',service.modality)";
 const IMAGE_JSON: &str = "jsonb_build_object('id',i.id,'mime',i.mime,
     'width',i.width,'height',i.height,'sha256',i.sha256)";
 const LIMIT: usize = 16;
@@ -70,15 +72,19 @@ pub struct Upload {
 #[derive(Serialize)]
 pub enum Command {
     Upload(Upload),
+    Ecg(ecg::Pdf),
     Report(Report),
     Approve(Approval),
+    Settings(ultrasound::Change),
 }
 impl Command {
     pub(super) fn policy(&self) -> (&'static str, Permission) {
         match self {
+            Self::Ecg(_) => ("imaging.ecg", Permission::ImagingEntry),
             Self::Upload(_) => ("imaging.upload", Permission::ImagingEntry),
             Self::Report(_) => ("imaging.save", Permission::ImagingEntry),
             Self::Approve(_) => ("imaging.approve", Permission::ImagingApprove),
+            Self::Settings(_) => ("imaging.settings", Permission::ProfileManage),
         }
     }
 }
@@ -142,12 +148,13 @@ impl Session<'_> {
             "SELECT {ORDER_JSON} || jsonb_build_object('pending',coalesce(last.stage='submitted' AND last.approved IS NULL,false))
              FROM v2.cls_performed f JOIN v2.cls_orders o ON o.id=f.order_id
              JOIN v2.visits v ON v.id=o.visit_id JOIN v2.patients p ON p.id=v.patient_id
+             LEFT JOIN v2.imaging_cases c ON c.order_id=o.id
+             JOIN v2.imaging_services service ON service.service_code=o.code
+                 AND service.import_id=coalesce(c.import_id,{CURRENT})
              LEFT JOIN LATERAL (SELECT r.stage,a.version_id AS approved FROM v2.imaging_reports r
                   LEFT JOIN v2.imaging_approvals a ON a.version_id=r.id WHERE r.order_id=o.id
                   ORDER BY r.id DESC LIMIT 1) last ON true
              WHERE o.id>$1 AND (NOT $2 OR (last.stage='submitted' AND last.approved IS NULL))
-              AND (EXISTS(SELECT FROM v2.imaging_services s WHERE s.import_id={CURRENT} AND s.service_code=o.code)
-                   OR EXISTS(SELECT FROM v2.imaging_cases c WHERE c.order_id=o.id))
              ORDER BY o.id LIMIT $3"),
             &[&after,&review,&(limit+1)]).await?;
         Ok(page(
@@ -162,20 +169,26 @@ impl Session<'_> {
         let row = self.tx.query_opt(&format!(
             "SELECT {ORDER_JSON},o.code FROM v2.cls_performed f JOIN v2.cls_orders o ON o.id=f.order_id
              JOIN v2.visits v ON v.id=o.visit_id JOIN v2.patients p ON p.id=v.patient_id
-             WHERE o.id=$1 AND
-              (EXISTS(SELECT FROM v2.imaging_services s WHERE s.import_id={CURRENT} AND s.service_code=o.code)
-               OR EXISTS(SELECT FROM v2.imaging_cases c WHERE c.order_id=o.id)) FOR SHARE OF o"),
+             LEFT JOIN v2.imaging_cases c ON c.order_id=o.id
+             JOIN v2.imaging_services service ON service.service_code=o.code
+                 AND service.import_id=coalesce(c.import_id,{CURRENT})
+             WHERE o.id=$1 FOR SHARE OF o"),
             &[&req.order_id]).await?.ok_or(error("IMAGING_NOT_ELIGIBLE"))?;
         let mut detail: Value = row.get(0);
         let service: &str = row.get(1);
+        let modality = detail["modality"]
+            .as_str()
+            .ok_or(Error::Unavailable)?
+            .to_owned();
         let templates = self
             .tx
             .query(
                 &format!(
                     "SELECT jsonb_build_object('code',code,'name',name,'sections',sections,'import_id',import_id)
-             FROM v2.imaging_templates WHERE service_code=$1 AND import_id={CURRENT} ORDER BY code"
+             FROM v2.imaging_templates JOIN v2.imaging_services USING(import_id,service_code)
+             WHERE service_code=$1 AND import_id={CURRENT} AND modality=$2 ORDER BY code"
                 ),
-                &[&service],
+                &[&service,&modality],
             )
             .await?;
         let images = self.tx.query(&format!(
@@ -206,8 +219,17 @@ impl Session<'_> {
             .filter(|r| r["status"] != "approved")
             .cloned()
             .unwrap_or(Value::Null);
+        if modality == "ultrasound" {
+            detail["ultrasound_self_approval_enabled"] = Value::Bool(
+                self.tx
+                    .query_one("SELECT enabled FROM v2.ultrasound_settings WHERE id=1", &[])
+                    .await?
+                    .get(0),
+            );
+        }
         detail["history"] = Value::Array(history);
         detail["templates"] = Value::Array(templates.into_iter().map(|r| r.get(0)).collect());
+        detail["ecg_files"] = ecg::ecg_files(&self.tx, req.order_id).await?;
         detail["images"] = Value::Array(images.into_iter().map(|r| r.get(0)).collect());
         Ok(detail)
     }
@@ -297,9 +319,11 @@ impl Session<'_> {
     pub(super) async fn change_imaging(&self, cmd: Command) -> Result<Value> {
         self.require(cmd.policy().1)?;
         match cmd {
+            Command::Ecg(input) => self.ecg_upload(input).await,
             Command::Upload(input) => self.imaging_upload(input).await,
             Command::Report(input) => self.imaging_save(input).await,
             Command::Approve(input) => self.imaging_approve(input).await,
+            Command::Settings(input) => self.set_ultrasound_settings(input).await,
         }
     }
 
@@ -367,7 +391,7 @@ impl Session<'_> {
         {
             return Err(Error::Field("image_ids"));
         }
-        if ids.is_empty() && completing {
+        if completing && self.verified_ecg_count(order).await? == 0 && ids.is_empty() {
             return Err(error("IMAGING_INCOMPLETE"));
         }
         let rows=self.tx.query(&format!(
@@ -447,8 +471,11 @@ impl Session<'_> {
                     .await?;
                 self.tx.query_opt(
                     "SELECT jsonb_build_object('code',code,'name',name,'sections',sections,'import_id',import_id)
-                     FROM v2.imaging_templates WHERE import_id=$1 AND service_code=$2 AND code=$3",
-                    &[&expected, &service, &input.template_code],
+                     FROM v2.imaging_templates JOIN v2.imaging_services USING(import_id,service_code)
+                     WHERE import_id=$1 AND service_code=$2 AND code=$3 AND modality=(
+                        SELECT s.modality FROM v2.imaging_cases c JOIN v2.imaging_services s
+                         USING(import_id,service_code) WHERE c.order_id=$4)",
+                    &[&expected, &service, &input.template_code, &input.order_id],
                 ).await?.ok_or(error("IMAGING_TEMPLATE_MISSING"))?.get(0)
             }
         };
@@ -529,9 +556,15 @@ impl Session<'_> {
              AND mine.id>coalesce((SELECT max(r.id) FROM v2.imaging_reports r JOIN v2.imaging_approvals a
                    ON a.version_id=r.id WHERE r.order_id=$1),0))",
             &[&input.order_id,&self.user.id]).await?.get(0);
-        if own {
+        // K20 still excludes a co-author from independently approving
+        // someone else's submission, including on an ultrasound order.
+        let self_approval = if last.get::<_, i64>(4) == self.user.id {
+            Some(self.authorize_self_approval(input.order_id).await?)
+        } else if own {
             return Err(error("IMAGING_SELF_APPROVAL"));
-        }
+        } else {
+            None
+        };
         let template: Value = last.get(2);
         let fields: Value = last.get(3);
         check_fields(
@@ -555,12 +588,34 @@ impl Session<'_> {
              JOIN v2.patients p ON p.id=v.patient_id WHERE o.id=$1",&[&input.order_id]).await?.get(0);
         snapshot["template"] = template;
         snapshot["fields"] = fields;
+        if let Some(version) = self_approval {
+            snapshot["modality"] = json!("ultrasound");
+            snapshot["self_approved"] = json!(true);
+            snapshot["ultrasound_self_approval_enabled"] = json!(true);
+            snapshot["ultrasound_settings_version"] = json!(version);
+        }
         snapshot["images"] = Value::Array(images);
+        snapshot["ecg_files"] = ecg::ecg_files(&self.tx, input.order_id).await?;
         self.tx.execute(
             "INSERT INTO v2.imaging_approvals(version_id,entered_by,approved_by,snapshot) VALUES($1,$2,$3,$4)",
             &[&input.version_id,&last.get::<_,i64>(4),&self.user.id,&snapshot]).await?;
-        self.log_clinic("imaging.approve", None, Some(visit))
-            .await?;
+        if let Some(version) = self_approval {
+            self.tx
+                .execute(
+                    "INSERT INTO v2.audit_log(actor_id,action,visit_id,ultrasound_event)
+                 VALUES($1,'imaging.self_approve',$2,$3)",
+                    &[
+                        &self.user.id,
+                        &visit,
+                        &json!({"enabled":true,"version":version,
+                    "order_id":input.order_id,"version_id":input.version_id}),
+                    ],
+                )
+                .await?;
+        } else {
+            self.log_clinic("imaging.approve", None, Some(visit))
+                .await?;
+        }
         Ok(json!({"id":input.version_id}))
     }
 }

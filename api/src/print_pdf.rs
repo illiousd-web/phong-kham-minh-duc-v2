@@ -1,13 +1,55 @@
 //! K21: deterministic, offline PDF from trusted server-only document lines.
 use pdf_writer::{
-    Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr,
+    Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr,
     types::{CidFontType, FontFlags, SystemInfo},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, io::Write, sync::OnceLock};
 use store::auth::{Error, Result};
 use store::clinic::printing::{Document, Paper};
 use ttf_parser::{Face, GlyphId};
 use unicode_normalization::UnicodeNormalization;
+
+// The approved print logo from the Minh Đức project assets; never use a
+// request-controlled image or the workstation's logo path.
+const CLINIC_LOGO: &[u8] = include_bytes!("../assets/minh-duc-print-logo.png");
+const LOGO_RESOURCE: Name<'static> = Name(b"ClinicLogo");
+const LOGO_WIDTH: f32 = 68.0;
+const LOGO_BOTTOM: f32 = 73.0;
+const LOGO_GAP: f32 = 12.0;
+
+struct PrintLogo {
+    width: i32,
+    height: i32,
+    compressed: Vec<u8>,
+}
+
+fn print_logo() -> Result<&'static PrintLogo> {
+    static LOGO: OnceLock<Option<PrintLogo>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        let pixels = image::load_from_memory_with_format(CLINIC_LOGO, image::ImageFormat::Png)
+            .ok()?
+            .into_rgba8();
+        let mut rgb = Vec::with_capacity(pixels.len() / 4 * 3);
+        for p in pixels.pixels() {
+            let alpha = u32::from(p[3]);
+            for channel in &p.0[..3] {
+                // Composite transparent pixels on white paper, preserving
+                // the approved colors of all opaque pixels.
+                rgb.push(((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8);
+            }
+        }
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&rgb).ok()?;
+        Some(PrintLogo {
+            width: pixels.width().try_into().ok()?,
+            height: pixels.height().try_into().ok()?,
+            compressed: encoder.finish().ok()?,
+        })
+    })
+    .as_ref()
+    .ok_or(Error::Unavailable)
+}
 
 const FONT: &[u8] = include_bytes!("../assets/clinic-print-latin.ttf");
 const MARGIN: f32 = 35.0;
@@ -107,17 +149,23 @@ fn text(
 pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> Result<Vec<u8>> {
     let (w, h) = paper.size_mm();
     let (width, height) = (w * 72.0 / 25.4, h * 72.0 / 25.4);
-    let first_line = FIRST_LINE + if doc.visit_cancelled { 16.0 } else { 0.0 };
+    let first_line =
+        FIRST_LINE + 16.0 * (u8::from(doc.visit_cancelled) + u8::from(doc.self_approved)) as f32;
     let lines_per_page = ((height - first_line - LAST_LINE) / LINE_HEIGHT).floor() as usize + 1;
     let f = Face::parse(FONT, 0).map_err(|_| Error::Unavailable)?;
     let lines = wrap(&f, &doc.lines, width, lines_per_page * MAX_PAGES)?;
     let title_width: f32 = doc.title.nfc().map(|ch| units(&f, glyph(&f, ch).0)).sum();
-    let title_size = 17.0_f32.min((width - 2.0 * MARGIN) / title_width);
+    let header_width = width - 2.0 * MARGIN - LOGO_WIDTH - LOGO_GAP;
+    let title_size = 17.0_f32.min(header_width / title_width);
+    let issue_width: f32 = issue.nfc().map(|ch| units(&f, glyph(&f, ch).0)).sum();
+    let issue_size = BODY_SIZE.min(header_width / issue_width);
+    let logo = print_logo()?;
     let mut pdf = Pdf::new();
     let [root, pages, font, cid, descriptor, font_data, unicode] =
         [1, 2, 3, 4, 5, 6, 7].map(Ref::new);
     pdf.catalog(root).pages(pages).lang(TextStr("vi"));
     let n = lines.len().div_ceil(lines_per_page) as i32;
+    let logo_id = Ref::new(8 + 2 * n);
     pdf.pages(pages)
         .kids((0..n).map(|i| Ref::new(8 + 2 * i)))
         .count(n);
@@ -125,17 +173,32 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
     for (i, rows) in lines.chunks(lines_per_page).enumerate() {
         let page = Ref::new(8 + 2 * i as i32);
         let body = Ref::new(9 + 2 * i as i32);
-        pdf.page(page)
+        let mut sheet = pdf.page(page);
+        sheet
             .parent(pages)
             .media_box(Rect::new(0.0, 0.0, width, height))
-            .contents(body)
-            .resources()
-            .fonts()
-            .pair(TEXT, font);
+            .contents(body);
+        {
+            let mut resources = sheet.resources();
+            resources.fonts().pair(TEXT, font);
+            resources.x_objects().pair(LOGO_RESOURCE, logo_id);
+        }
+        sheet.finish();
         let mut c = Content::new();
+        c.save_state()
+            .transform([
+                LOGO_WIDTH,
+                0.0,
+                0.0,
+                LOGO_WIDTH * logo.height as f32 / logo.width as f32,
+                width - MARGIN - LOGO_WIDTH,
+                height - LOGO_BOTTOM,
+            ])
+            .x_object(LOGO_RESOURCE)
+            .restore_state();
         c.set_fill_rgb(0.04, 0.22, 0.28);
         text(&mut c, &f, &mut used, height - 45.0, title_size, &doc.title);
-        text(&mut c, &f, &mut used, height - 64.0, BODY_SIZE, issue);
+        text(&mut c, &f, &mut used, height - 64.0, issue_size, issue);
         if !mark.label().is_empty() {
             c.set_fill_rgb(0.58, 0.10, 0.12);
             text(&mut c, &f, &mut used, height - 83.0, 14.0, mark.label());
@@ -143,6 +206,11 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
         if doc.visit_cancelled {
             c.set_fill_rgb(0.58, 0.10, 0.12);
             text(&mut c, &f, &mut used, height - 102.0, 13.0, "LƯỢT ĐÃ HỦY");
+        }
+        if doc.self_approved {
+            let offset = if doc.visit_cancelled { 118.0 } else { 102.0 };
+            c.set_fill_rgb(0.04, 0.22, 0.28);
+            text(&mut c, &f, &mut used, height - offset, 13.0, "TỰ DUYỆT");
         }
         c.set_fill_rgb(0.05, 0.08, 0.11);
         for (row, line) in rows.iter().enumerate() {
@@ -165,6 +233,14 @@ pub(crate) fn render(doc: &Document, paper: Paper, mark: Mark, issue: &str) -> R
         );
         pdf.stream(body, &c.finish());
     }
+    let mut image = pdf.image_xobject(logo_id, &logo.compressed);
+    image.filter(Filter::FlateDecode);
+    image
+        .width(logo.width)
+        .height(logo.height)
+        .bits_per_component(8);
+    image.color_space().device_rgb();
+    image.finish();
     pdf.type0_font(font)
         .base_font(FONT_NAME)
         .encoding_predefined(Name(b"Identity-H"))
