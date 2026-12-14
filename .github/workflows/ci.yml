@@ -103,6 +103,7 @@ jobs:
           ./deploy/windows/tests/Test-Packages.ps1 -PackageDir "$env:RUNNER_TEMP/md-packages"
           ./deploy/windows/tests/Test-ReadOnly.ps1
       - name: Verify packaged KE1 bootstrap with dedicated synthetic PostgreSQL
+        timeout-minutes: 4
         shell: pwsh
         run: |
           $pg = Get-ChildItem 'C:/Program Files/PostgreSQL' -Directory | Sort-Object { [int]($_.Name.Split('.')[0]) } | Select-Object -Last 1

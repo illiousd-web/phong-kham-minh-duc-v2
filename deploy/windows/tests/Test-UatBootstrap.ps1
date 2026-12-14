@@ -18,6 +18,36 @@ function Assert-Uat([bool]$Ok, [string]$Name) {
 function New-RandomHex {
     [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 }
+# Do not put pg_ctl in a PowerShell native pipeline. On Windows the server
+# it starts can inherit pipe handles; waiting for EOF can outlive pg_ctl.
+# Close stdin, drain both streams independently, and wait only for the
+# named process with a deadline. Do not emit raw fixture diagnostics.
+function Invoke-UatFixture([string]$Program, [string[]]$Arguments, [string]$Phase, [int]$TimeoutSeconds) {
+    Write-Host "KE1 fixture: $Phase"
+    $spec = [Diagnostics.ProcessStartInfo]::new($Program)
+    $spec.UseShellExecute = $false
+    $spec.CreateNoWindow = $true
+    $spec.RedirectStandardInput = $true
+    $spec.RedirectStandardOutput = $true
+    $spec.RedirectStandardError = $true
+    foreach ($arg in $Arguments) { $spec.ArgumentList.Add($arg) }
+    $proc = [Diagnostics.Process]::Start($spec)
+    try {
+        $proc.StandardInput.Close()
+        $null = $proc.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $null = $proc.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        if (!$proc.WaitForExit($TimeoutSeconds * 1000)) {
+            if (!$proc.HasExited) { $proc.Kill($true); $null = $proc.WaitForExit(3000) }
+            throw "KE1 fixture: $Phase timed out."
+        }
+        if ($proc.ExitCode -ne 0) { throw "KE1 fixture: $Phase failed with exit code $($proc.ExitCode)." }
+    } finally {
+        $proc.StandardOutput.Dispose()
+        $proc.StandardError.Dispose()
+        $proc.Dispose()
+    }
+}
+
 $binSuffix = if ($IsWindows) { '.exe' } else { '' }
 $initdb = Join-Path $PgBin "initdb$binSuffix"
 $pgCtl = Join-Path $PgBin "pg_ctl$binSuffix"
@@ -55,13 +85,13 @@ try {
     [IO.File]::WriteAllText($pwfile, $rawDba + "`n")
     try {
         if (!$IsWindows) { [IO.File]::SetUnixFileMode($pwfile, 'UserRead, UserWrite') }
-        & $initdb -D $cluster -U postgres -A scram-sha-256 -E UTF8 --locale=C "--pwfile=$pwfile" | Out-Null
-        if ($LASTEXITCODE) { throw 'Synthetic initdb failed.' }
+        Invoke-UatFixture $initdb @('-D',$cluster,'-U','postgres','-A','scram-sha-256',
+            '-E','UTF8','--locale=C',"--pwfile=$pwfile") 'initdb' 45
     } finally { [IO.File]::Delete($pwfile) }
     $pgOptions = '-h 127.0.0.1 -p 55445'
     if (!$IsWindows) { $pgOptions += " -c unix_socket_directories=" }
-    & $pgCtl -D $cluster -l (Join-Path $testRoot.FullName 'pg.log') -o $pgOptions -w start | Out-Null
-    if ($LASTEXITCODE) { throw 'Could not start dedicated synthetic worker on 55445; no existing cluster will be reused.' }
+    Invoke-UatFixture $pgCtl @('-D',$cluster,'-l',(Join-Path $testRoot.FullName 'pg.log'),
+        '-o',$pgOptions,'-w','-t','25','start') 'start PostgreSQL' 35
     $started = $true
     $psql = Join-Path $PgBin "psql$binSuffix"
     $other = Join-Path $testRoot.FullName 'not-connected'
@@ -124,8 +154,13 @@ END $guard$;
         }
     }
 } finally {
-    if ($started) { & $pgCtl -D $cluster -w -m fast stop | Out-Null }
-    foreach ($secret in $dba,$owner,$app,$key) { $secret.Dispose() }
-    $testRoot.Delete($true)
+    try {
+        if ($started -or (Test-Path -LiteralPath (Join-Path $cluster 'postmaster.pid'))) {
+            Invoke-UatFixture $pgCtl @('-D',$cluster,'-w','-t','15','-m','fast','stop') 'stop PostgreSQL' 20
+        }
+    } finally {
+        foreach ($secret in $dba,$owner,$app,$key) { $secret.Dispose() }
+        $testRoot.Delete($true)
+    }
 }
 Write-Output "KE1 UAT bootstrap: $passes/$passes passed"
