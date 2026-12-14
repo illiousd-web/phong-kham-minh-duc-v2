@@ -1784,6 +1784,13 @@ fn every_route_has_an_explicit_policy() {
     for &(method, path, op) in ROUTES {
         assert!(keys.insert((format!("{method:?}"), path)));
         let expected = match path {
+            "appointments"
+            | "appointments/search"
+            | "appointments/patients"
+            | "appointments/{id}"
+            | "appointments/{id}/reschedule"
+            | "appointments/{id}/cancel"
+            | "appointments/{id}/status" => Access::Required(Permission::ManageAppointments),
             "printing/preview" | "printing/issue" => Access::Required(Permission::Session),
             "printing/paper-defaults" | "imaging/ultrasound-settings" => {
                 Access::Required(Permission::ProfileManage)
@@ -1874,7 +1881,7 @@ fn every_route_has_an_explicit_policy() {
         };
         assert_eq!(op.access(), expected);
     }
-    assert_eq!(keys.len(), 115);
+    assert_eq!(keys.len(), 123);
 }
 
 #[tokio::test]
