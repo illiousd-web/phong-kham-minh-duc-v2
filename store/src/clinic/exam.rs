@@ -1,6 +1,7 @@
 use super::{visits::VisitAction, *};
 use domain::clinic::{bmi_tenths, clean, search_key};
-use std::collections::HashSet;
+mod icd;
+pub use icd::{IcdIssue, IcdValidation, validate_icd_standalone_csv};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,55 +109,12 @@ fn validate(content: &Value, complete: bool) -> Result<(Vec<String>, Option<i64>
     Ok((codes, bmi))
 }
 
-impl Session<'_> {
-    pub async fn import_icd(&self, bytes: &[u8]) -> Result<()> {
-        self.require(Permission::Admin)?;
-        let mut csv = csv::ReaderBuilder::new()
-            .trim(csv::Trim::All)
-            .from_reader(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(bytes));
-        if !csv
-            .headers()
-            .map_err(|_| Error::Invalid)?
-            .iter()
-            .eq(["code", "name", "parent"])
-        {
-            return Err(Error::Invalid);
-        }
-        self.tx
-            .batch_execute("LOCK TABLE v2.icd IN SHARE ROW EXCLUSIVE MODE")
-            .await?;
-        let mut seen = HashSet::new();
-        let stmt=self.tx.prepare("INSERT INTO v2.icd(code,name,search_name,parent) VALUES ($1,$2,$3,$4)
-            ON CONFLICT(code) DO UPDATE SET name=excluded.name,search_name=excluded.search_name,parent=excluded.parent").await?;
-        for row in csv.deserialize::<(String, String, Option<String>)>() {
-            let (code, name, parent) = row.map_err(|_| Error::Invalid)?;
-            let name = clean(&name);
-            if !seen.insert(code.clone()) || name.is_empty() {
-                return Err(Error::Invalid);
-            }
-            self.tx
-                .execute(&stmt, &[&code, &name, &search_key(&name), &parent])
-                .await?;
-        }
-        // Only nodes reachable from a root are valid. Also rejects missing parents.
-        if seen.is_empty()
-            || !self
-                .tx
-                .query_one(
-                    "WITH RECURSIVE tree AS (
-           SELECT code FROM v2.icd WHERE parent IS NULL UNION ALL
-           SELECT i.code FROM v2.icd i JOIN tree t ON i.parent=t.code)
-           SELECT (SELECT count(*) FROM tree)=(SELECT count(*) FROM v2.icd)",
-                    &[],
-                )
-                .await?
-                .get::<_, bool>(0)
-        {
-            return Err(Error::Invalid);
-        }
-        self.log_clinic("icd.import", None, None).await
-    }
+/// Apply the same lexical cleanup as the ICD importer to a converted name.
+pub fn normalize_icd_conversion_name(value: &str) -> String {
+    domain::clinic::clean(value)
+}
 
+impl Session<'_> {
     pub async fn icd(
         &self,
         q: Option<&str>,

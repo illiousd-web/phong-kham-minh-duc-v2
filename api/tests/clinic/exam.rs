@@ -330,3 +330,52 @@ async fn k17_exam_draft_reads_live_administrative_data_only_for_active_owner() {
         "FORBIDDEN"
     );
 }
+
+#[tokio::test]
+async fn icd_dry_run_checks_installed_parents_without_writes_or_audit() {
+    let mut a = App::start().await;
+    let admin = a.actor("admin").await;
+    let s = Session::begin(&mut a.db, &admin, Permission::Admin)
+        .await
+        .unwrap();
+    s.import_icd("code,name,parent\nFAKE0,Nhóm GIẢ,\n".as_bytes())
+        .await
+        .unwrap();
+    s.commit().await.unwrap();
+
+    let s = Session::begin(&mut a.db, &admin, Permission::Session)
+        .await
+        .unwrap();
+    let report = s
+        .stage_icd_csv("code,name,parent\nFAKE1,Chẩn đoán GIẢ,FAKE0\n".as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(report.input_rows, 1);
+    assert!(report.issues.is_empty());
+    s.rollback().await.unwrap();
+    a.check(
+        "SELECT (SELECT count(*) FROM v2.icd)=1 AND
+            (SELECT count(*) FROM v2.audit_log WHERE action='icd.import')=1",
+    )
+    .await;
+
+    let s = Session::begin(&mut a.db, &admin, Permission::Session)
+        .await
+        .unwrap();
+    let report = s
+        .stage_icd_csv("code,name,parent\nFAKE1,GIẢ,FAKE0\nFAKE2,GIẢ,MISSING\n".as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(report.issues.len(), 1);
+    let issue = &report.issues[0];
+    assert_eq!(
+        (issue.line, issue.column, issue.code),
+        (3, "parent", "missing_parent")
+    );
+    s.rollback().await.unwrap();
+    a.check(
+        "SELECT (SELECT count(*) FROM v2.icd)=1 AND
+            (SELECT count(*) FROM v2.audit_log WHERE action='icd.import')=1",
+    )
+    .await;
+}

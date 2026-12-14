@@ -1,4 +1,5 @@
 mod catalog_cli;
+mod convert_v1;
 #[cfg(any(windows, test))]
 mod service;
 mod tls;
@@ -22,7 +23,7 @@ fn bind(value: Result<String, env::VarError>) -> Result<SocketAddr, &'static str
 }
 
 enum Catalog {
-    Icd,
+    Icd { dry_run: bool },
     Drugs,
 }
 
@@ -36,6 +37,9 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "convert-v1") {
+        return convert_v1::run(&args[1..]);
+    }
     if args.first().is_some_and(|a| catalog_cli::accepts(a)) {
         return catalog_cli::run(&args).await;
     }
@@ -97,7 +101,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Command::Serve(addr, tls::load(addr.ip())?)
         }
         Some("bootstrap-admin") => Command::Bootstrap,
-        Some("import-icd") if args.len() == 2 => Command::Import(Catalog::Icd),
+        Some("import-icd") if args.as_slice() == ["import-icd", "--help"] => {
+            println!(
+                "Cú pháp: api import-icd <tệp.csv> [--dry-run]\nChạy thử kiểm mã cha với danh mục hiện có và hoàn tác toàn bộ."
+            );
+            return Ok(());
+        }
+        Some("import-icd") if args.len() == 2 && !args[1].starts_with("--") => {
+            Command::Import(Catalog::Icd { dry_run: false })
+        }
+        Some("import-icd") if args.len() == 3 && args[2] == "--dry-run" => {
+            Command::Import(Catalog::Icd { dry_run: true })
+        }
+        Some("import-icd") => return Err("Cú pháp: api import-icd <tệp.csv> [--dry-run]".into()),
         Some("import-drugs") if args.len() == 2 => Command::Import(Catalog::Drugs),
         Some("migrate") => Command::Migrate,
         _ => return Err(USAGE.into()),
@@ -112,11 +128,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             let token = rpassword::prompt_password("Token phiên quản trị: ")?;
             let bytes = std::fs::read(&args[1]).map_err(|_| "Không đọc được tệp CSV")?;
-            let session = Session::begin(&mut client, token.trim(), Permission::Admin)
+            let dry_run = matches!(catalog, Catalog::Icd { dry_run: true });
+            let permission = if dry_run {
+                Permission::Session
+            } else {
+                Permission::Admin
+            };
+            let session = Session::begin(&mut client, token.trim(), permission)
                 .await
                 .map_err(|_| "Cần phiên quản trị hợp lệ")?;
             match catalog {
-                Catalog::Icd => session
+                Catalog::Icd { dry_run: true } => {
+                    let report = session.stage_icd_csv(&bytes).await;
+                    session
+                        .rollback()
+                        .await
+                        .map_err(|_| "Không hoàn tác được lần chạy thử ICD")?;
+                    let report =
+                        report.map_err(|_| "Không chạy thử được ICD; kiểm tra quyền và CSDL")?;
+                    println!("{}", serde_json::to_string(&report)?);
+                    return if report.issues.is_empty() {
+                        Ok(())
+                    } else {
+                        Err("Tệp CSV không hợp lệ; xem dòng/cột trong báo cáo chạy thử ICD".into())
+                    };
+                }
+                Catalog::Icd { dry_run: false } => session
                     .import_icd(&bytes)
                     .await
                     .map_err(|_| "Không nhập được ICD. Kiểm tra CSV, mã trùng và mã cha")?,

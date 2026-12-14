@@ -10,6 +10,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod imaging;
 mod input;
 mod lab;
+pub use imaging::{IMAGING_CONVERT_HEADER, compact_imaging_sections, validate_imaging_conversion};
+pub use lab::{LAB_CONVERT_HEADER, validate_lab_conversion};
+
+// Only provisional seven-digit service keys for offline validation. Never
+// used for an import or a PostgreSQL dry run; those use the actual catalogue.
+fn candidate_codes(bytes: &[u8]) -> HashSet<String> {
+    csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .from_reader(bytes)
+        .records()
+        .filter_map(std::result::Result::ok)
+        .filter_map(|row| row.get(0).filter(|s| digits(s, 7)).map(str::to_owned))
+        .collect()
+}
 pub use input::MAX_BYTES;
 
 #[derive(Deserialize)]
