@@ -90,6 +90,35 @@ fn glyph(face: &Face<'_>, ch: char) -> (GlyphId, char) {
         .or_else(|| face.glyph_index('?').map(|id| (id, '?')))
         .unwrap_or((GlyphId(0), '?'))
 }
+
+// Mẫu 03 contains identity-bearing names. Use the same embedded font and
+// canonical normalization as `text`, but never its replacement glyph or
+// dropped controls. This renderer does not shape residual combining marks.
+pub(crate) fn validate_form03_text(doc: &Document) -> Result<()> {
+    let font = Face::parse(FONT, 0).map_err(|_| Error::Unavailable)?;
+    for ch in doc
+        .title
+        .nfc()
+        .chain(doc.lines.iter().flat_map(|line| line.nfc()))
+    {
+        let printable = !ch.is_control()
+            && !matches!(ch, '\u{00ad}' | '\u{fffd}')
+            && !unicode_normalization::char::is_combining_mark(ch)
+            && font.glyph_index(ch).is_some_and(|id| {
+                id.0 != 0
+                    && font.glyph_hor_advance(id).unwrap_or(0) > 0
+                    && (ch == ' '
+                        || font
+                            .glyph_bounding_box(id)
+                            .is_some_and(|b| b.x_min < b.x_max && b.y_min < b.y_max))
+            });
+        if !printable {
+            return Err(Error::Print("KSK_FORM03_PRINT_TEXT"));
+        }
+    }
+    Ok(())
+}
+
 fn units(face: &Face<'_>, g: GlyphId) -> f32 {
     f32::from(face.glyph_hor_advance(g).unwrap_or(face.units_per_em()))
         / f32::from(face.units_per_em())

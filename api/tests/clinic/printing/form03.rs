@@ -29,7 +29,7 @@ fn inspect(v: &Value) -> String {
     assert_eq!(text.matches(WARNING).count(), 4);
     for part in [
         "MẪU 03",
-        "Họ và tên: NGƯỜI GIẢ MỘT",
+        "Họ và tên: Người GIẢ Một",
         "29/02/2000",
         "Đơn vị tổ chức: Đơn vị giả",
         "Cơ sở khám: Cơ sở GIẢ K26",
@@ -255,4 +255,98 @@ async fn k26_pending_missing_birth_and_vietnam_visit_date_age_boundary() {
     assert!(text.contains("Tuổi: 18") && text.contains("01/03/2018"));
     a.check("SELECT NOT EXISTS(SELECT FROM v2.document_prints)")
         .await;
+}
+
+#[tokio::test]
+async fn k26_bad_print_name_rejected_before_reserving_an_issue_number() {
+    let a = App::start().await;
+    let u = a.actor("ksk").await;
+    let (member, _) = setup(&a, &u).await;
+    let prior_preview = a.get(&u, &path(KIND, member)).await;
+    async fn add_fake(a: &App, actor: &str, suffix: i64, name: &str) -> i64 {
+        let id = a.db.query_one("INSERT INTO v2.ksk_members(batch_id,member_code,full_name,search_name,birth_date,amount)
+          SELECT id,$1,$2,$1,'2000-02-29',amount FROM v2.ksk_batches RETURNING id",
+          &[&format!("GIA{suffix}"),&name]).await.unwrap().get(0);
+        a.post(
+            actor,
+            "group-exam/command",
+            json!({"action":"admit","member_id":id}),
+        )
+        .await;
+        id
+    }
+    // 例 used to fall back to '?'; a zero-width space used to disappear.
+    for (suffix, invalid) in [
+        (3, "Người GIẢ 例"),
+        (4, "Người GIẢ\u{200b} Bốn"),
+        (5, "Người GIẢ\u{00ad} Năm"),
+        (6, "Người GIẢ ﬃ"),
+    ] {
+        let id = add_fake(&a, &u, suffix, invalid).await;
+        let url = path(KIND, id);
+        let req = issue(KIND, id, &prior_preview);
+        for (method, route, body) in [("GET", url.as_str(), Value::Null), ("POST", ISSUE, req)] {
+            let error = a.send(&u, method, route, "", body, 409).await;
+            assert_eq!(error["code"], "KSK_FORM03_PRINT_TEXT");
+            assert!(error.get("data_base64").is_none());
+            assert!(!error.to_string().contains(invalid));
+        }
+        a.check(
+            "SELECT NOT EXISTS(SELECT FROM v2.document_prints)
+          AND NOT EXISTS(SELECT FROM v2.audit_log WHERE action IN ('print.issue','print.reissue'))
+          AND NOT (SELECT is_called FROM v2.document_prints_id_seq)",
+        )
+        .await;
+    }
+    // Decomposed Vietnamese is equivalent to NFC and must not lose its accent.
+    let id = add_fake(&a, &u, 7, "Người GIẢ Bảy?").await;
+    let preview = a.get(&u, &path(KIND, id)).await;
+    let first = a.post(&u, ISSUE, issue(KIND, id, &preview)).await;
+    assert_eq!(first["print_count"], 1);
+    let text = text_from_pdf(&first);
+    assert_eq!(first["paper"], "A4");
+    assert_eq!(text.matches(WARNING).count(), 4);
+    assert!(text.contains("Họ và tên: Người GIẢ Bảy?"));
+    a.check("SELECT count(*)=1 AND min(id)=1 FROM v2.document_prints")
+        .await;
+}
+
+#[tokio::test]
+async fn k26_frozen_bad_name_cannot_be_reprinted_using_current_source() {
+    let a = App::start().await;
+    let u = a.actor("manager").await;
+    let (member, visit) = setup(&a, &u).await;
+    let url = path(KIND, member);
+    let preview = a.get(&u, &url).await;
+    let snapshot = json!({"title":"MẪU 03", "lines":["Họ và tên: Người GIẢ 例"],
+        "visit_cancelled":false,"self_approved":false,"appointment_cancelled":false,"provisional_ksk":true});
+    a.db.execute("INSERT INTO v2.document_prints(kind,document_id,visit_id,revision,print_number,actor_id,snapshot,paper)
+      VALUES('ksk_form03',$1,$2,$3,1,1,$4,'A4')", &[&member,&visit,&format!("k26-v1/{visit}"),&snapshot]).await.unwrap();
+    let mut req = issue(KIND, member, &preview);
+    req["expected_count"] = json!(1);
+    req["reprint"] = json!(true);
+    for cancelled in [false, true] {
+        if cancelled {
+            a.db.execute(
+                "UPDATE v2.visits SET status='cancelled' WHERE id=$1",
+                &[&visit],
+            )
+            .await
+            .unwrap();
+        }
+        for (method, route, body) in [
+            ("GET", url.as_str(), Value::Null),
+            ("POST", ISSUE, req.clone()),
+        ] {
+            let error = a.send(&u, method, route, "", body, 409).await;
+            assert_eq!(error["code"], "KSK_FORM03_PRINT_TEXT");
+            assert!(error.get("data_base64").is_none());
+        }
+    }
+    a.check(
+        "SELECT (SELECT count(*)=1 FROM v2.document_prints)
+      AND NOT EXISTS(SELECT FROM v2.audit_log WHERE action IN ('print.issue','print.reissue'))
+      AND (SELECT last_value=1 FROM v2.document_prints_id_seq)",
+    )
+    .await;
 }

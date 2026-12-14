@@ -893,6 +893,9 @@ fn failure(e: Error) -> Response {
                 "KSK_FORM03_SOURCE" => {
                     "Có thông tin không phù hợp trong tên trên hồ sơ nguồn. Cần kiểm tra lại trước khi in Mẫu 03."
                 }
+                "KSK_FORM03_PRINT_TEXT" => {
+                    "Mẫu 03 có ký tự trong tên không thể hiển thị nguyên vẹn bằng phông chữ PDF. Cần đối chiếu tên trong hồ sơ hoặc bản đã cấp. Không có bản in mới được cấp."
+                }
                 "PRINT_CHANGED" => "Chứng từ hoặc lượt in đã thay đổi. Hãy xem trước lại.",
                 "PRINT_TOO_LONG" => {
                     "Chứng từ vượt số trang cho phép. Không có bản in nào được cấp."
@@ -1580,7 +1583,7 @@ async fn perform(
         PrintPaperRead => return session.print_paper_defaults().await,
         PrintPaperChange => return session.change_print_paper_defaults(parse(body)?).await,
         PrintPreview | PrintIssue => {
-            use crate::print_pdf::{Mark, render};
+            use crate::print_pdf::{Mark, render, validate_form03_text};
             use store::clinic::printing::{Issue, Kind, Target};
             let request: Option<Issue> = if op == PrintIssue {
                 Some(parse(body)?)
@@ -1597,7 +1600,9 @@ async fn perform(
                 query(uri)?
             };
             let appointment = matches!(target.kind, Kind::Appointment);
-            let packet = session.document_print(target, request).await?;
+            let packet = session
+                .document_print(target, request, validate_form03_text)
+                .await?;
             let (mark, heading) = if let Some(at) = &packet.printed_at {
                 (
                     if packet.count > 1 {

@@ -141,7 +141,7 @@ impl Session<'_> {
             .get::<_, Option<i32>>(2)
             .filter(|years| *years >= 18)
             .ok_or(Error::Print("KSK_FORM03_AGE"))?;
-        let name = form_name(r.get(0))?.to_uppercase();
+        let name = form_name(r.get(0))?;
         let company = form_name(r.get(4))?;
         let clinic = form_name(r.get::<_, Option<&str>>(5).unwrap_or("Chưa cấu hình cơ sở"))?;
         Ok(Document {

@@ -592,7 +592,12 @@ impl Session<'_> {
         })
     }
 
-    pub async fn document_print(&self, target: Target, issue: Option<Issue>) -> Result<Packet> {
+    pub async fn document_print(
+        &self,
+        target: Target,
+        issue: Option<Issue>,
+        validate_form03_text: fn(&Document) -> Result<()>,
+    ) -> Result<Packet> {
         if !(matches!(target.kind, Kind::Lab | Kind::Imaging)
             && Permission::Reception.allows(&self.user.roles))
         {
@@ -746,6 +751,11 @@ impl Session<'_> {
         }
         if let Some(state) = &src.state {
             document.lines.push(state.clone());
+        }
+        // Both source data and frozen snapshots use this gate. Check before
+        // inserting the print record: sequence values would survive rollback.
+        if document.provisional_ksk {
+            validate_form03_text(&document)?;
         }
         let fingerprint_for = |doc: &Document| -> Result<String> {
             Ok(hex::encode(Sha256::digest(
