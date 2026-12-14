@@ -299,10 +299,12 @@ internal static class K25Cases
         return Task.CompletedTask;
     }
 
-    private sealed class Server(params string[] roles) : HttpMessageHandler
+    internal sealed class Server(params string[] roles) : HttpMessageHandler
     {
         public int Calls, Prompts;
         public bool Confirm = true, Fail;
+        public HttpStatusCode ReplyStatus = HttpStatusCode.OK;
+        public string Summary = "";
         public object Reply = new { id = 1 };
         public JsonElement Body;
         public readonly HashSet<string> Keys = [];
@@ -312,7 +314,12 @@ internal static class K25Cases
         {
             Session = new ClinicSession(new Uri("https://clinic.invalid"), this);
             await Session.SignInAsync("demo", "synthetic-only", default);
-            return new GroupExamDesk(new ClinicApi(Session), (_, _, _) => { Prompts++; return Task.FromResult(Confirm); });
+            return new GroupExamDesk(new ClinicApi(Session), (_, summary, _) =>
+            {
+                Prompts++;
+                Summary = summary;
+                return Task.FromResult(Confirm);
+            });
         }
 
         public string? At(string field) => Body.GetProperty(field).GetString();
@@ -341,7 +348,9 @@ internal static class K25Cases
                 Check(Keys.Add(request.Headers.GetValues("Idempotency-Key").Single()), "unique key");
             else Check(!request.Headers.Contains("Idempotency-Key"), "read-only query");
             if (Fail) throw new HttpRequestException();
-            return Json(Reply);
+            var response = Json(Reply);
+            response.StatusCode = ReplyStatus;
+            return response;
         }
     }
 }

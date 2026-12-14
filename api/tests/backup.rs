@@ -297,6 +297,25 @@ impl Fixture {
               VALUES('ksk_receipt',1,'1',1,2,'{"title":"K25 GIẢ","lines":["Thu GIẢ"]}','A4');
             INSERT INTO v2.audit_log(actor_id,action,document_print_id)
               SELECT 2,'print.issue',id FROM v2.document_prints WHERE kind='ksk_receipt';
+            -- K27 synthetic snapshot from before the refund. Restore the
+            -- confirmed values, not a fresh calculation from the live ledger.
+            UPDATE v2.ksk_contracts SET status='closed',version=version+1 WHERE id=1;
+            INSERT INTO v2.ksk_contract_settlements(contract_id,actor_id,snapshot,source_version)
+              VALUES(1,2,'{"company_id":1,"contract_number":"HD-GIA","planned_count":1,
+                "admitted_count":1,"examined_count":0,"unit_price":250,"due":250,
+                "collected":200,"refunded":0,"cancelled":0,"paid":200,"remaining":50}',repeat('a',64));
+            INSERT INTO v2.ksk_events(actor_id,action,entity_id,details)
+              SELECT actor_id,'ksk.confirm_settlement',contract_id,
+                jsonb_build_object('source_version',source_version,'from','draft','to','confirmed')
+              FROM v2.ksk_contract_settlements;
+            INSERT INTO v2.audit_log(actor_id,action) VALUES(2,'ksk.confirm_settlement');
+            INSERT INTO v2.request_receipts
+              SELECT actor_id,'ksk.confirm_settlement',decode(repeat('66',32),'hex'),
+                decode(repeat('77',32),'hex'),jsonb_build_object(
+                'contract_id',contract_id,'status','confirmed','snapshot',snapshot,
+                'confirmed_by',actor_id,'confirmed_at',confirmed_at,
+                'can_confirm',false,'source_version',source_version)
+              FROM v2.ksk_contract_settlements;
             SELECT setval('v2.ksk_postings_id_seq',81,false);
         "#).await.unwrap();
         // Physical order is not a replay order. Rebuild the heap so the
@@ -718,6 +737,7 @@ impl Fixture {
             "ksk_members",
             "ksk_events",
             "ksk_postings",
+            "ksk_contract_settlements",
             "queue_counters",
             "request_receipts",
             "icd",
@@ -1236,6 +1256,20 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         )
         .await
         .expect("K25 must restore admission, frozen package, transfer, reversal, print and audit");
+    restored
+        .db
+        .query_one(
+            "SELECT FROM v2.ksk_contract_settlements s
+         JOIN v2.ksk_events e ON e.action='ksk.confirm_settlement' AND e.entity_id=s.contract_id
+         JOIN v2.audit_log a ON a.action=e.action AND a.actor_id=s.actor_id
+         JOIN v2.request_receipts r ON r.operation=e.action AND r.actor_id=s.actor_id
+         WHERE s.actor_id=e.actor_id AND s.source_version=e.details->>'source_version'
+           AND s.snapshot=r.receipt->'snapshot' AND s.snapshot->>'paid'='200'
+           AND s.snapshot->>'remaining'='50' AND s.contract_id=1",
+            &[],
+        )
+        .await
+        .expect("K27 must restore the immutable confirmation, event, audit and replay receipt");
     // The restored closure is still effective even for direct SQL writes.
     let blocked = restored
         .db
@@ -1261,6 +1295,7 @@ async fn cli_roundtrip_refusals_and_recovery_from_the_automatic_safety_backup() 
         "ksk_members",
         "ksk_events",
         "ksk_postings",
+        "ksk_contract_settlements",
         "cls_orders",
         "cls_payments",
         "cls_performed",

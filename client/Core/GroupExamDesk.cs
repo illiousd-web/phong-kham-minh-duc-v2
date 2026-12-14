@@ -139,13 +139,13 @@ public sealed partial class ClinicApi
 {
     internal Task<T> GroupQueryAsync<T>(object request, CancellationToken ct) =>
         session.CallAsync<T>(HttpMethod.Post, "group-exam/query", request, null, ct);
-    internal Task<GroupResult> GroupWriteAsync(object request, CancellationToken ct) =>
-        session.CallAsync<GroupResult>(HttpMethod.Post, "group-exam/command", request, NewKey(), ct);
+    internal Task<T> GroupWriteAsync<T>(object request, CancellationToken ct) =>
+        session.CallAsync<T>(HttpMethod.Post, "group-exam/command", request, NewKey(), ct);
 }
 
 // Selection, confirmation and the exact previewed bytes live only in this workspace.
 // The server revalidates every command (including CSV) at commit time.
-public sealed class GroupExamDesk(ClinicApi api, Func<string, string, string, Task<bool>> confirm)
+public sealed partial class GroupExamDesk(ClinicApi api, Func<string, string, string, Task<bool>> confirm)
 {
     public bool Operations => GroupRules.Operations(api.User.Roles);
     public bool Finance => GroupRules.Finance(api.User.Roles);
@@ -156,14 +156,18 @@ public sealed class GroupExamDesk(ClinicApi api, Func<string, string, string, Ta
 
     private (GroupMember Member, GroupCandidates Matches)? patients;
 
-    public void Clear() { staged = null; account = null; patients = null; }
+    public void Clear() { staged = null; account = null; patients = null; settlement = null; }
 
     private static void Require(bool allowed)
     {
         if (!allowed) throw new GroupError("Bạn không có quyền hoặc cần chọn lại đối tượng.");
     }
 
-    private async Task<GroupResult?> SendAsync(string title, string summary, string action, object request, CancellationToken ct)
+    private Task<GroupResult?> SendAsync(string title, string summary, string action, object request, CancellationToken ct) =>
+        SendAsync<GroupResult>(title, summary, action, request, ct);
+
+    private async Task<T?> SendAsync<T>(string title, string summary, string action, object request,
+        CancellationToken ct) where T : class
     {
         if (Interlocked.Exchange(ref writing, 1) != 0) throw new GroupError("Đang gửi yêu cầu.");
         try
@@ -171,8 +175,8 @@ public sealed class GroupExamDesk(ClinicApi api, Func<string, string, string, Ta
             if (!await confirm(title, summary, action)) return null;
             ct.ThrowIfCancellationRequested();
             Clear();
-            var reply = await api.GroupWriteAsync(request, ct);
-            if (reply.Id <= 0) throw new JsonException();
+            var reply = await api.GroupWriteAsync<T>(request, ct);
+            if (reply is GroupResult { Id: <= 0 }) throw new JsonException();
             return reply;
         }
         finally { Interlocked.Exchange(ref writing, 0); }

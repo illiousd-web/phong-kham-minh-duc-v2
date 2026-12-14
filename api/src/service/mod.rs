@@ -38,6 +38,7 @@ enum Event {
     SchemaLayout = 1216,
     SchemaHistory = 1217,
     SchemaForm03 = 1218,
+    SchemaGroupSettlement = 1219,
 }
 
 impl Event {
@@ -49,6 +50,7 @@ impl Event {
             StartupError::Older(_) => Self::SchemaOlder,
             StartupError::Newer(_) => Self::SchemaNewer,
             StartupError::Busy => Self::SchemaBusy,
+            StartupError::K27Layout => Self::SchemaGroupSettlement,
             StartupError::K26Layout => Self::SchemaForm03,
             StartupError::K24Layout => Self::SchemaLayout,
             StartupError::InvalidHistory => Self::SchemaHistory,
@@ -67,16 +69,19 @@ impl Event {
             Self::TlsName => "Invalid or missing V2_TLS_NAME",
             Self::Database => "Check V2_DATABASE_URL and local PostgreSQL",
             Self::Schema => {
-                "Schema incompatible or unreadable; expected migration 028. Check PostgreSQL and schema access"
+                "Schema incompatible or unreadable; expected migration 029. Check PostgreSQL and schema access"
             }
             Self::SchemaOlder => {
-                "Schema is older than required migration 028; stop service, back up, run api.exe migrate, then restart"
+                "Schema is older than required migration 029; stop service, back up, run api.exe migrate, then restart"
             }
             Self::SchemaNewer => {
-                "Schema is newer than supported migration 028; use a compatible server package"
+                "Schema is newer than supported migration 029; use a compatible server package"
             }
             Self::SchemaBusy => {
                 "Schema maintenance is in progress; wait for it to finish, then restart"
+            }
+            Self::SchemaGroupSettlement => {
+                "Migration 029 is recorded but K27 structures do not match; stop, back up and verify the group settlement schema before restarting"
             }
             Self::SchemaForm03 => {
                 "Migration 028 is recorded but K26 structures do not match; stop, back up and verify the print schema before restarting"
@@ -85,7 +90,7 @@ impl Event {
                 "Migration 027 is recorded but K24 structures do not match; back up, migrate the old 027 draft or recover a verified schema, then restart"
             }
             Self::SchemaHistory => {
-                "Migration history is invalid; expected migration 028. Back up and verify migration history before restarting"
+                "Migration history is invalid; expected migration 029. Back up and verify migration history before restarting"
             }
             Self::Tls => "TLS validation failed; check V2_TLS_DIR and V2_TLS_NAME",
             Self::Listen => "HTTPS listener failed; check V2_BIND",
@@ -223,6 +228,7 @@ mod tests {
             Event::SchemaLayout,
             Event::SchemaHistory,
             Event::SchemaForm03,
+            Event::SchemaGroupSettlement,
             Event::Tls,
             Event::Listen,
             Event::Lease,
@@ -236,6 +242,7 @@ mod tests {
         assert!(text.contains("1207 Schema incompatible"));
         assert!(text.contains("1216 Migration 027 is recorded"));
         assert!(text.contains("1218 Migration 028 is recorded"));
+        assert!(text.contains("1219 Migration 029 is recorded"));
         assert!(text.contains("1215 Schema maintenance is in progress"));
         for secret in [
             "fake-session",

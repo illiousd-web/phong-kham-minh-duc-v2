@@ -27,6 +27,7 @@ enum Query {
     Preview { batch_id: i64, csv: String },
     PatientCandidates { member_id: i64 },
     Balance(finance::Balance),
+    Settlement { contract_id: i64 },
 }
 
 // Only these closed projections are used to construct SQL. Query parameters
@@ -48,6 +49,7 @@ impl Session<'_> {
         let query: Query = serde_json::from_value(body).map_err(|_| invalid("data"))?;
         let (f,sql)=match query {
             Query::Balance(x)=>return self.ksk_balance(x).await,
+            Query::Settlement { contract_id }=>return self.ksk_contract_settlement(contract_id).await,
             Query::PatientCandidates { member_id } => return self.ksk_patient_candidates(member_id).await,
             Query::Companies(f)=>(f,"SELECT co.id,co.code,co.name,co.version,co.active,
                 CASE WHEN a.admin THEN co.tax_code END tax_code, CASE WHEN a.admin THEN co.address END address,

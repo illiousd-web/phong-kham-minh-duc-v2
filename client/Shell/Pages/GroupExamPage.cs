@@ -376,8 +376,12 @@ internal sealed partial class GroupExamPage : UserControl, IDisposable
         Edit($"Hợp đồng {row.Number} · {row.CompanyName} · {GroupRules.Status(row.Status)}");
         right.Children.Add(Text($"Ký {GroupRules.Display(row.SignedOn)} · {GroupRules.Display(row.ValidFrom)} đến {GroupRules.Display(row.ValidTo)}"));
         right.Children.Add(Link("Xem đợt khám", () => Batches(row)));
-        if (desk.Finance) right.Children.Add(Link("Đối soát hợp đồng", () =>
-            Balance(new(ContractId: row.Id), $"{row.CompanyName} · {row.Number}")));
+        if (desk.Finance)
+        {
+            right.Children.Add(Link("Đối soát hợp đồng", () =>
+                Balance(new(ContractId: row.Id), $"{row.CompanyName} · {row.Number}")));
+            right.Children.Add(Link("Quyết toán hợp đồng", () => Settlement(row)));
+        }
         if (!desk.Operations) return Task.CompletedTask;
         right.Children.Add(Text($"{row.PackageName} · v{row.PackageVersion} · {row.Amount}/người\nGiá trị: {row.Value} · {row.Terms}"));
         Snapshot(row.Items);
